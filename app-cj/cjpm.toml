@@ -1,0 +1,22 @@
+[package]
+name = "clashic"
+version = "1.0.0"
+cjc-version = "1.0.6"
+description = "CLASHIC application logic (Cangjie rewrite)"
+output-type = "static"
+src-dir = "src/cangjie"
+
+[profile.customized-option]
+debug = "-g"
+release = ""
+
+[target.aarch64-linux-ohos]
+link-option = '--sysroot "${DEVECO_OH_NATIVE_HOME}/sysroot" -B "${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin"'
+compile-option = '-B "${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin" -L "${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/aarch64-linux-ohos" -L "${DEVECO_OH_NATIVE_HOME}/llvm/lib/clang/15.0.4/lib/aarch64-linux-ohos" -L "${DEVECO_OH_NATIVE_HOME}/llvm/lib/aarch64-linux-ohos" --sysroot "${DEVECO_OH_NATIVE_HOME}/sysroot"'
+
+[target.x86_64-linux-ohos]
+link-option = '--sysroot "${DEVECO_OH_NATIVE_HOME}/sysroot" -B "${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin"'
+compile-option = '-B "${DEVECO_CANGJIE_HOME}/build-tools/third_party/llvm/bin" -L "${DEVECO_OH_NATIVE_HOME}/sysroot/usr/lib/x86_64-linux-ohos" -L "${DEVECO_OH_NATIVE_HOME}/llvm/lib/clang/15.0.4/lib/x86_64-linux-ohos" -L "${DEVECO_OH_NATIVE_HOME}/llvm/lib/x86_64-linux-ohos" --sysroot "${DEVECO_OH_NATIVE_HOME}/sysroot"'
+
+[dependencies]
+kernel_api = { path = "./kernel_api" }

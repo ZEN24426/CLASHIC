@@ -1,0 +1,9 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "clashic",
+  "version": "1.0.0",
+  "description": "CLASHIC Cangjie rewrite (HarmonyOS client)",
+  "license": "GPL-3.0",
+  "dependencies": {},
+  "devDependencies": {}
+}

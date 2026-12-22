@@ -1,0 +1,13 @@
+本目录不放二进制（仓内 `.gitignore` 排除 `*.so`），只记录放置口径。
+
+运行时放到这里（或 `third_party/quictls/`）的文件：
+
+- `arm64-v8a/libclashic_core.so` —— 由 `native/` 交叉编译产出（`cjpm.toml` 的 `output-type = "dynamic"`），
+  导出 38 个 `Clashic*` C ABI 符号；旧名 `libflclash_core.so` 已作废，且**不再放任何 Go 核心的备份件**。
+- `arm64-v8a/libssl.so.4`、`libcrypto.so.4` —— QuicTLS 交叉编译产物（OpenSSL 4 系列）。
+- `arm64-v8a/libquictlsbridge.so` —— QuicTLS C 桥的 OHOS 版；现成件在 `../third_party/quictls/ohos/`，
+  用 `sh scripts/verify-bridge.sh` 校验其符号面与内核声明一致（缺 0 个）。
+
+注意：OHOS 面目前**编不出来**——两个 Cangjie SDK 都只带 `linux_x86_64_cjnative` /
+`windows_x86_64_cjnative` 运行时，缺 `aarch64-linux-ohos`；且本机无 DevEco native SDK
+（`DEVECO_OH_NATIVE_HOME` 未设）。详见 `docs/MIGRATION.md` §5 与 `docs/mutsumi-ohos-gaps.md` §4。

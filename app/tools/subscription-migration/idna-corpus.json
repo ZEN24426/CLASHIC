@@ -1,0 +1,17 @@
+[
+  {"url":"https://bücher.example/", "hostname":"xn--bcher-kva.example"},
+  {"url":"https://BÜCHER。EXAMPLE/", "hostname":"xn--bcher-kva.example"},
+  {"url":"https://xn--bcher-kva.example/", "hostname":"xn--bcher-kva.example"},
+  {"url":"https://faß.example/", "hostname":"xn--fa-hia.example"},
+  {"url":"https://fass.example/", "hostname":"fass.example"},
+  {"url":"https://xn--fa-hia.example/", "hostname":"xn--fa-hia.example"},
+  {"url":"https://%E4%BE%8B%E5%AD%90.example/", "hostname":"xn--fsqu00a.example"},
+  {"url":"https://ＦＯＯ.example/", "hostname":"foo.example"},
+  {"url":"https://xn--.example/", "invalid":true},
+  {"url":"https://xn--not-a-label-.example/", "invalid":true},
+  {"url":"https://a\u200db.example/", "invalid":true},
+  {"url":"https://%31%32%37%2e%30%2e%30%2e%31/", "invalid":true},
+  {"url":"https://a.example./", "invalid":true},
+  {"url":"https://localhost/", "invalid":true},
+  {"url":"https://user@bücher.example/", "invalid":true}
+]

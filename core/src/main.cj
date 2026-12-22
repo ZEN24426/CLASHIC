@@ -1,0 +1,434 @@
+package clashiccore
+
+// CLASHIC Linux 内核替身（mutsumi 内核）：Unix socket JSON 帧 IPC。
+// 宿主（clashic-host.py / clashic CLI）监听 socket，本进程反向连接；
+// 帧 = 4 字节小端长度 + JSON，方法/响应/事件语义见
+// CLASHIC/docs/nova/socket-doc.md 与 app/research/ohclash/native/core/method.go。
+
+import std.collection.{ArrayList, HashMap}
+import std.convert.*
+import std.fs
+import std.net.{UnixSocket, UnixSocketAddress}
+import std.sync.Mutex
+import std.time.*
+
+import mutsumi_base.common.context
+import mutsumi_base.common.io
+import mutsumi_schema.common.json
+import mutsumi_base.common.net as mnet
+import mutsumi_base.common.observable
+import mutsumi_base.common.utils
+import mortis_ctl.config
+import mutsumi_contract.constant
+import mortis_ctl.hub
+import mortis_ctl.hub.executor
+import mortis_ctl.hub.route
+import mutsumi_log.log
+import mutsumi_core.tunnel
+import mutsumi_core.tunnel.statistic
+import mutsumi_outbound.adapter.outboundgroup
+
+let maxFrame: Int64 = 64 * 1024 * 1024
+var homeDir = ""
+var cfgOpt: Option<config.Config> = None
+var initialized = false
+var running = false
+var testURL = "https://www.gstatic.com/generate_204"
+let writeMux = Mutex()
+var logSub: Option<observable.Subscription<log.Event>> = None
+
+main(args: Array<String>): Unit {
+    if (args.size < 1) {
+        println("usage: clashic-core <unix-socket-path | tcp-port>")
+        return
+    }
+    let target = args[0]
+    let sock = UnixSocket(UnixSocketAddress(target))
+    try {
+        sock.connect()
+    } catch (e: Exception) {
+        println("clashic-core: connect ${target} failed: ${e.message}")
+        return
+    }
+    let conn = mnet.UnixConn(sock, target)
+    loop(conn)
+    conn.Close()
+}
+
+func loop(conn: mnet.Conn): Unit {
+    while (true) {
+        let lenBuf = Array<Byte>(4, repeat: 0)
+        let (_, le) = io.ReadFull(conn, lenBuf, 0, 4)
+        if (le.isSome()) {
+            return
+        }
+        let n = Int64(UInt32(lenBuf[0])) | (Int64(UInt32(lenBuf[1])) << 8) |
+            (Int64(UInt32(lenBuf[2])) << 16) | (Int64(UInt32(lenBuf[3])) << 24)
+        if (n <= 0 || n > maxFrame) {
+            return
+        }
+        let body = Array<Byte>(n, repeat: 0)
+        let (_, be) = io.ReadFull(conn, body, 0, n)
+        if (be.isSome()) {
+            return
+        }
+        handleFrame(conn, String.fromUtf8(body))
+    }
+}
+
+func sendFrame(conn: mnet.Conn, text: String): Unit {
+    let data = text.toArray()
+    writeMux.lock()
+    try {
+    let hdr = Array<Byte>(4, repeat: 0)
+    let n = UInt32(data.size)
+    hdr[0] = UInt8(n & 0xff)
+    hdr[1] = UInt8((n >> 8) & 0xff)
+    hdr[2] = UInt8((n >> 16) & 0xff)
+    hdr[3] = UInt8((n >> 24) & 0xff)
+        let _ = conn.Write(hdr, 0, 4)
+        let _ = conn.Write(data, 0, data.size)
+    } finally {
+        writeMux.unlock()
+    }
+}
+
+func sendLogEvent(conn: mnet.Conn, sub: observable.Subscription<log.Event>): Unit {
+    while (true) {
+        match (sub.Take()) {
+            case Some(ev) =>
+                let data = HashMap<String, Any>()
+                data.add("type", ev.Type())
+                data.add("payload", ev.Payload)
+                let msg = HashMap<String, Any>()
+                msg.add("type", "log")
+                msg.add("data", data)
+                let args = HashMap<String, Any>()
+                args.add("method", "message")
+                args.add("arguments", msg)
+                sendFrame(conn, json.MarshalNoEscapeHTML(args))
+            case None =>
+                return
+        }
+    }
+}
+
+func handleFrame(conn: mnet.Conn, text: String): Unit {
+    var root: Any = HashMap<String, Any>()
+    try {
+        root = json.Parse(text)
+    } catch (_: Exception) {
+        return
+    }
+    let objOpt = root as HashMap<String, Any>
+    if (objOpt.isNone()) {
+        return
+    }
+    let obj = objOpt.getOrThrow()
+    let id = strOf(obj.get("id"))
+    let method = strOf(obj.get("method"))
+    let args = obj.get("arguments")
+    var result: Any = json.Null
+    var errCode = ""
+    var errMsg = ""
+    try {
+        let (r, ec, em) = dispatch(conn, method, args)
+        result = r
+        errCode = ec
+        errMsg = em
+    } catch (e: Exception) {
+        errCode = "internal_error"
+        errMsg = e.message
+    }
+    let resp = HashMap<String, Any>()
+    if (id != "") {
+        resp.add("id", id)
+    }
+    resp.add("result", result)
+    if (errCode != "") {
+        let errObj = HashMap<String, Any>()
+        errObj.add("code", errCode)
+        errObj.add("message", errMsg)
+        errObj.add("details", json.Null)
+        resp.add("error", errObj)
+    }
+    sendFrame(conn, json.MarshalNoEscapeHTML(resp))
+}
+
+func strOf(v: Option<Any>): String {
+    if (let Some(x) <- v) {
+        if (let Some(s) <- (x as String)) {
+            return s
+        }
+    }
+    return ""
+}
+
+func boolArg(v: Option<Any>, def: Bool): Bool {
+    if (let Some(x) <- v) {
+        if (let Some(b) <- (x as Bool)) {
+            return b
+        }
+    }
+    return def
+}
+
+func intArg(v: Option<Any>, def: Int64): Int64 {
+    if (let Some(x) <- v) {
+        if (let Some(i) <- (x as Int64)) {
+            return i
+        }
+        if (let Some(f) <- (x as Float64)) {
+            return Int64(f)
+        }
+    }
+    return def
+}
+
+func objArg(v: Option<Any>): HashMap<String, Any> {
+    if (let Some(x) <- v) {
+        if (let Some(m) <- (x as HashMap<String, Any>)) {
+            return m
+        }
+    }
+    return HashMap<String, Any>()
+}
+
+func readConfigBytes(path: String): (Array<Byte>, Option<Exception>) {
+    try {
+        return (fs.File.readFrom(path), None)
+    } catch (e: Exception) {
+        return (Array<Byte>(0, repeat: 0), Some(e))
+    }
+}
+
+func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, String, String) {
+    let args = objArg(argsOpt)
+    match (method) {
+        case "getIsInit" =>
+            return (initialized, "", "")
+        case "initClash" =>
+            homeDir = strOf(args.get("home-dir"))
+            let _ = config.Init(homeDir)
+            constant.Path.SetHomeDir(homeDir)
+            initialized = true
+            return (true, "", "")
+        case "validateConfig" =>
+            let path = strOf(argsOpt)
+            let (buf, re) = readConfigBytes(path)
+            if (re.isSome()) {
+                return (json.Null, "core_error", re.getOrThrow().message)
+            }
+            let (_, err) = config.UnmarshalRawConfig(buf)
+            if (err.isSome()) {
+                return (json.Null, "core_error", err.getOrThrow().message)
+            }
+            return ("", "", "")
+        case "setupConfig" =>
+            return (setupConfig(args), "", "")
+        case "startListener" =>
+            return (startListener(), "", "")
+        case "stopListener" =>
+            executor.Shutdown()
+            running = false
+            return (true, "", "")
+        case "shutdown" =>
+            if (let Some(sub) <- logSub) {
+                log.UnSubscribe(sub)
+                logSub = None
+            }
+            executor.Shutdown()
+            running = false
+            initialized = false
+            cfgOpt = None
+            return (true, "", "")
+        case "forceGc" =>
+            return (true, "", "")
+        case "getProxies" =>
+            return (proxiesJSON(), "", "")
+        case "changeProxy" =>
+            return (changeProxy(args), "", "")
+        case "getTraffic" =>
+            let only = boolArg(args, false)
+            let _ = only
+            let (up, down) = statistic.DefaultManager.Now()
+            return (trafficJSON(up, down), "", "")
+        case "getTotalTraffic" =>
+            let (up, down) = statistic.DefaultManager.Total()
+            return (trafficJSON(up, down), "", "")
+        case "resetTraffic" =>
+            statistic.DefaultManager.ResetStatistic()
+            return (true, "", "")
+        case "asyncTestDelay" =>
+            return (delayJSON(args), "", "")
+        case "getConnections" =>
+            let snap = statistic.DefaultManager.MakeSnapshot()
+            return (route.SnapshotJSONMap(snap), "", "")
+        case "closeConnections" =>
+            return (true, "", "")
+        case "resetConnections" =>
+            return (true, "", "")
+        case "getMemory" =>
+            let out = HashMap<String, Any>()
+            out.add("inuse", Int64(statistic.DefaultManager.Memory()))
+            out.add("oslimit", Int64(0))
+            return (out, "", "")
+        case "startLog" =>
+            if (logSub.isNone()) {
+                let sub = log.Subscribe()
+                logSub = Some(sub)
+                spawn {
+                    sendLogEvent(conn, sub)
+                }
+            }
+            return (true, "", "")
+        case "stopLog" =>
+            if (let Some(sub) <- logSub) {
+                log.UnSubscribe(sub)
+                logSub = None
+            }
+            return (true, "", "")
+        case _ =>
+            return (json.Null, "not_implemented", "unknown method: ${method}")
+    }
+}
+
+func configPath(): String {
+    if (homeDir == "") {
+        return "config.yaml"
+    }
+    return "${homeDir}/config.yaml"
+}
+
+func setupConfig(args: HashMap<String, Any>): String {
+    if (!initialized) {
+        return "not initialized"
+    }
+    testURL = strOf(args.get("test-url"))
+    if (testURL == "") {
+        testURL = "https://www.gstatic.com/generate_204"
+    }
+    let path = configPath()
+    let (buf, re) = readConfigBytes(path)
+    var perr = re
+    var cfg: Option<config.Config> = None
+    if (re.isNone()) {
+        let (c, e) = config.Parse(buf)
+        cfg = c
+        perr = e
+    }
+    if (perr.isSome()) {
+        // 对照参考核 common.go applyConfigForPlatform（非 strict 面，Linux 宿主）：
+        // 读失败与 parse 失败同族——先 log.Errorln（这是 app 桥唯一到用户的面），
+        // 再退到内建默认配置让 listeners 可继续服务，result 串原样回错误。
+        let msg = perr.getOrThrow().message
+        log.Errorln("config apply failed, falling back to the built-in default - no proxies will be available: ${msg}")
+        let (fallback, ferr) = config.ParseRawConfig(config.DefaultRawConfig())
+        if (ferr.isSome()) {
+            return msg
+        }
+        cfgOpt = fallback
+        if (running) {
+            hub.ApplyConfig(fallback.getOrThrow())
+        }
+        return msg
+    }
+    cfgOpt = cfg
+    if (running) {
+        hub.ApplyConfig(cfg.getOrThrow())
+    }
+    return ""
+}
+
+func startListener(): Bool {
+    if (let Some(cfg) <- cfgOpt) {
+        running = true
+        hub.ApplyConfig(cfg)
+        return true
+    }
+    return false
+}
+
+func proxiesJSON(): Any {
+    let proxies = tunnel.Proxies()
+    let m = HashMap<String, json.RawJson>()
+    for (name in proxies.keys()) {
+        let p = proxies.get(name).getOrThrow()
+        m.add(name, json.RawJson(String.fromUtf8(p.MarshalJSON())))
+    }
+    let all = ArrayList<String>()
+    if (let Some(cfg) <- cfgOpt) {
+        for (name in cfg.Proxies.keys()) {
+            all.add(name)
+        }
+    }
+    for (name in proxies.keys()) {
+        if (!all.contains(name)) {
+            all.add(name)
+        }
+    }
+    let out = HashMap<String, Any>()
+    out.add("proxies", m)
+    out.add("all", all)
+    return out
+}
+
+func changeProxy(args: HashMap<String, Any>): String {
+    let group = strOf(args.get("group-name"))
+    let name = strOf(args.get("proxy-name"))
+    let proxies = tunnel.Proxies()
+    let proxyOpt = proxies.get(group)
+    if (proxyOpt.isNone()) {
+        return "Not found group"
+    }
+    let adapter = proxyOpt.getOrThrow().Adapter()
+    if (!(adapter is outboundgroup.SelectAble)) {
+        return "Group is not selectable"
+    }
+    let sel = (adapter as outboundgroup.SelectAble).getOrThrow()
+    if (name == "") {
+        sel.ForceSet(name)
+        return ""
+    }
+    let err = sel.Set(name)
+    if (err.isSome()) {
+        return err.getOrThrow().message
+    }
+    return ""
+}
+
+func trafficJSON(up: Int64, down: Int64): Any {
+    let out = HashMap<String, Any>()
+    out.add("up", up)
+    out.add("down", down)
+    return out
+}
+
+func delayJSON(args: HashMap<String, Any>): Any {
+    let name = strOf(args.get("proxy-name"))
+    var url = strOf(args.get("test-url"))
+    if (url == "") {
+        url = testURL
+    }
+    var timeout = intArg(args.get("timeout"), 5000)
+    if (timeout <= 0) {
+        timeout = 5000
+    }
+    var value: Int64 = -1
+    if (let Some(p) <- tunnel.Proxies().get(name)) {
+        let (ctx, cancel) = context.WithTimeout(context.Background(), Duration.millisecond * timeout)
+        try {
+            let d = p.URLTest(ctx, url, utils.NewUInt16Ranges(""))
+            if (d != 0) {
+                value = Int64(d)
+            }
+        } finally {
+            cancel()
+        }
+    }
+    let out = HashMap<String, Any>()
+    out.add("url", url)
+    out.add("name", name)
+    out.add("value", value)
+    return out
+}

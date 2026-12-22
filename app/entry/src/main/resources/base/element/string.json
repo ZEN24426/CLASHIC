@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "CLASHIC VPN"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "导入配置并管理 VPN 连接"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "CLASHIC"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "libclashic_core_info.so",
+  "version": "1.0.0",
+  "types": "./index.d.ts"
+}

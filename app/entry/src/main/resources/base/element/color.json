@@ -1,0 +1,16 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#FFFFFF"
+    },
+    { "name": "clashic_canvas", "value": "#F1F4F7" },
+    { "name": "clashic_card", "value": "#FFFFFF" },
+    { "name": "clashic_text", "value": "#142833" },
+    { "name": "clashic_secondary", "value": "#415763" },
+    { "name": "clashic_muted", "value": "#526A76" },
+    { "name": "clashic_line", "value": "#E0E8EA" },
+    { "name": "clashic_brand", "value": "#006674" },
+    { "name": "clashic_tint", "value": "#E7F4F6" }
+  ]
+}

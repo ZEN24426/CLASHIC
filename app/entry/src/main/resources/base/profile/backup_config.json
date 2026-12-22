@@ -1,0 +1,11 @@
+{
+  "allowToBackupRestore": true,
+  "excludes": [
+    "data/storage/el1/base/files/clashic-vault/",
+    "data/storage/el2/base/files/clashic-vault/",
+    "data/storage/el1/base/haps/entry/files/clashic-vault/",
+    "data/storage/el2/base/haps/entry/files/clashic-vault/",
+    "data/storage/el5/base/files/clashic-vault/",
+    "data/storage/el5/base/haps/entry/files/clashic-vault/"
+  ]
+}

@@ -1,0 +1,1460 @@
+#!/usr/bin/env python3
+"""clashic — CLASHIC Linux 客户端 CLI。
+
+易用设计：
+  * 配置（profile）管理：导入本地文件或订阅 URL（导入即用真实内核校验）
+  * 后台守护：clashic start -d 拉起守护进程，管理内核生命周期
+  * 节点操作：nodes / select / auto / test 一条龙
+  * 状态：status / traffic / logs / env
+
+架构：
+  clashic start → 守护进程（本文件 _daemon 模式）
+      ├─ 监听 control.sock（CLI 命令入口，帧协议同内核）
+      └─ 拉起 clashic-core（反向连接 core.sock）
+  clashic <其他命令> → 连接 control.sock 下发命令
+
+目录布局（XDG）：
+  ~/.config/clashic/settings.json      默认 profile 等设置
+  ~/.config/clashic/profiles/*.yaml    已导入的配置
+  ~/.local/share/clashic/core-home/    内核 home（config.yaml 由守护复制）
+  ~/.local/share/clashic/run/          control.sock / core.sock / daemon.pid / daemon.log
+"""
+import argparse
+import collections
+import concurrent.futures
+import difflib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CLASHIC_ROOT = os.path.join(HERE, "..", "..", "..")
+DEFAULT_CORE = os.environ.get("CLASHIC_CORE") or os.path.join(CLASHIC_ROOT, "build-linux", "clashic-core")
+
+_spec = importlib.util.spec_from_file_location("clashic_host", os.path.join(HERE, "clashic-host.py"))
+_clashic_host = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_clashic_host)
+CoreSession = _clashic_host.CoreSession
+recv_frame = _clashic_host.recv_frame
+send_frame = _clashic_host.send_frame
+
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "clashic")
+PROFILES_DIR = os.path.join(CONF_DIR, "profiles")
+SETTINGS = os.path.join(CONF_DIR, "settings.json")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "clashic")
+CORE_HOME = os.path.join(DATA_DIR, "core-home")
+RUN_DIR = os.path.join(DATA_DIR, "run")
+CONTROL_SOCK = os.path.join(RUN_DIR, "control.sock")
+CORE_SOCKET_DIR = os.path.join(RUN_DIR, "core")  # CoreSession.cleanup 只删这个子目录
+PID_FILE = os.path.join(RUN_DIR, "daemon.pid")
+SELECT_STATE = os.path.join(DATA_DIR, "select-state.json")
+DAEMON_LOG = os.path.join(RUN_DIR, "daemon.log")
+
+TEST_URL_DEFAULT = "https://www.gstatic.com/generate_204"
+LOG_RING = 1000
+SUB_UA = "clash.meta/clashic-linux"
+
+
+def _ensure_dirs():
+    os.makedirs(PROFILES_DIR, exist_ok=True)
+    os.makedirs(CORE_HOME, exist_ok=True)
+    os.makedirs(RUN_DIR, exist_ok=True)
+    os.makedirs(CORE_SOCKET_DIR, exist_ok=True)
+
+
+def _load_settings():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_settings(s):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(SETTINGS, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=2)
+
+
+def _daemon_pid():
+    try:
+        with open(PID_FILE, encoding="utf-8") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def daemon_alive():
+    pid = _daemon_pid()
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(CONTROL_SOCK)
+    except OSError:
+        return False
+    finally:
+        s.close()
+    return True
+
+
+class ControlError(Exception):
+    pass
+
+
+class ControlClient:
+    """连接守护进程控制 socket 的客户端（帧协议同内核）。"""
+
+    def __init__(self, path=CONTROL_SOCK, timeout=120):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        try:
+            self.sock.connect(path)
+        except OSError as exc:
+            raise ControlError(f"无法连接守护进程（{exc}）。先运行: clashic start") from exc
+        self._n = 0
+        self._lock = threading.Lock()
+
+    def call(self, method, arguments=None, wait=None):
+        if wait is not None:
+            self.sock.settimeout(wait)
+        with self._lock:
+            self._n += 1
+            cid = f"c{self._n}"
+        payload = {"id": cid, "method": method}
+        if arguments is not None:
+            payload["arguments"] = arguments
+        send_frame(self.sock, payload)
+        while True:
+            frame = recv_frame(self.sock)
+            msg = json.loads(frame)
+            if msg.get("id") == cid:
+                if msg.get("error"):
+                    raise ControlError(msg["error"].get("message") or json.dumps(msg["error"]))
+                return msg.get("result")
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+# ---------------------------------------------------------------- profile --
+
+
+def _download(url, dest):
+    req = urllib.request.Request(url, headers={"User-Agent": SUB_UA})
+    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as f:
+        shutil.copyfileobj(resp, f)
+
+
+def _validate_with_core(path):
+    """用真实内核解析器校验配置；返回错误串（空为通过）。"""
+    with tempfile.TemporaryDirectory(prefix="clashic-validate-") as td:
+        session = CoreSession(DEFAULT_CORE, socket_dir=td)
+        session.start()
+        try:
+            return session.call("validateConfig", path)
+        finally:
+            session.shutdown_core()
+            session.cleanup()
+
+
+def profile_add(args):
+    _ensure_dirs()
+    name = args.name
+    dest = os.path.join(PROFILES_DIR, f"{name}.yaml")
+    if os.path.exists(dest) and not args.force:
+        print(f"配置已存在: {name}（--force 覆盖）")
+        return 1
+    src = args.source
+    is_url = bool(re.match(r"^https?://", src))
+    if is_url:
+        try:
+            print(f"下载订阅: {src}")
+            _download(src, dest)
+        except Exception as exc:  # noqa: BLE001
+            print(f"下载失败: {exc}")
+            return 1
+    else:
+        src = os.path.abspath(os.path.expanduser(src))
+        if not os.path.isfile(src):
+            print(f"文件不存在: {src}")
+            return 1
+        shutil.copyfile(src, dest)
+    err = _validate_with_core(dest)
+    if err:
+        os.remove(dest)
+        print(f"配置校验失败，已移除: {err}")
+        return 1
+    settings = _load_settings()
+    settings.setdefault("default-profile", name)
+    sources = settings.setdefault("sources", {})
+    if is_url:
+        sources[name] = args.source
+    else:
+        sources.pop(name, None)
+    _save_settings(settings)
+    print(f"已导入并校验通过: {name} → {dest}")
+    if settings["default-profile"] == name:
+        print(f"当前默认配置: {name}")
+    return 0
+
+
+def profile_update(args):
+    """重新下载订阅并校验；守护运行中同配置时触发热重载（不断流）。"""
+    _ensure_dirs()
+    settings = _load_settings()
+    sources = settings.get("sources", {})
+    if args.all:
+        names = sorted(sources)
+        if not names:
+            print("没有订阅来源（仅本地导入的配置无法更新）")
+            return 0
+    else:
+        name = args.name or settings.get("default-profile")
+        if not name:
+            print("未指定配置，且没有默认配置")
+            return 1
+        if name not in sources:
+            print(f"配置 {name} 不是订阅导入的（无来源 URL）")
+            return 1
+        names = [name]
+    rc = 0
+    running_profile = None
+    if daemon_alive():
+        try:
+            cli = ControlClient()
+            running_profile = cli.call("status").get("profile")
+            cli.close()
+        except ControlError:
+            pass
+    for name in names:
+        dest = os.path.join(PROFILES_DIR, f"{name}.yaml")
+        tmp = dest + ".update.tmp"
+        try:
+            print(f"更新订阅: {name} ← {sources[name]}")
+            _download(sources[name], tmp)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  下载失败: {exc}")
+            rc = 1
+            continue
+        err = _validate_with_core(tmp)
+        if err:
+            os.remove(tmp)
+            print(f"  校验失败，保留旧配置: {err}")
+            rc = 1
+            continue
+        shutil.move(tmp, dest)
+        print(f"  已更新: {dest}")
+        if daemon_alive() and running_profile == name:
+            try:
+                cli = ControlClient()
+                cli.call("reload")
+                cli.close()
+                print("  守护进程已热重载（连接不断流）")
+            except (ControlError, OSError) as exc:
+                print(f"  热重载失败（新配置将在下次启动生效）: {exc}")
+    return rc
+
+
+def profile_ls(_args):
+    _ensure_dirs()
+    settings = _load_settings()
+    default = settings.get("default-profile")
+    profiles = sorted(f[:-5] for f in os.listdir(PROFILES_DIR) if f.endswith(".yaml"))
+    if not profiles:
+        print("暂无配置。导入: clashic profile add <名称> <文件或订阅URL>")
+        return 0
+    for name in profiles:
+        mark = " (默认)" if name == default else ""
+        print(f"  {name}{mark}")
+    return 0
+
+
+def profile_rm(args):
+    settings = _load_settings()
+    dest = os.path.join(PROFILES_DIR, f"{args.name}.yaml")
+    if not os.path.exists(dest):
+        print(f"配置不存在: {args.name}")
+        return 1
+    os.remove(dest)
+    settings.setdefault("sources", {}).pop(args.name, None)
+    if settings.get("default-profile") == args.name:
+        settings.pop("default-profile", None)
+        print("已清除默认配置标记")
+    _save_settings(settings)
+    print(f"已删除: {args.name}")
+    return 0
+
+
+def profile_use(args):
+    dest = os.path.join(PROFILES_DIR, f"{args.name}.yaml")
+    if not os.path.exists(dest):
+        print(f"配置不存在: {args.name}")
+        return 1
+    _save_settings({**_load_settings(), "default-profile": args.name})
+    print(f"默认配置已切换: {args.name}")
+    return 0
+
+
+# ----------------------------------------------------------------- daemon --
+
+
+def _parse_ports(cfg_path):
+    """从配置里取监听端口（守护 env/status 用，轻量正则即可）。"""
+    ports = {"mixed": 0, "http": 0, "socks": 0, "redir": 0, "tproxy": 0, "allow-lan": False}
+    keymap = {"mixed-port": "mixed", "port": "http", "socks-port": "socks",
+              "redir-port": "redir", "tproxy-port": "tproxy", "allow-lan": "allow-lan"}
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^(mixed-port|port|socks-port|redir-port|tproxy-port|allow-lan)\s*:\s*(\S+)", line)
+                if not m:
+                    continue
+                key, val = keymap[m.group(1)], m.group(2)
+                if key == "allow-lan":
+                    ports["allow-lan"] = val.lower() == "true"
+                else:
+                    try:
+                        ports[key] = int(val)
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return ports
+
+
+def _pick_default_group(proxies):
+    """选默认策略组：优先第一个 Selector（跳过 GLOBAL）。"""
+    all_names = proxies.get("all") or []
+    table = proxies.get("proxies") or {}
+    for name in all_names:
+        info = table.get(name) or {}
+        if name != "GLOBAL" and info.get("type") == "Selector":
+            return name
+    for name in all_names:
+        info = table.get(name) or {}
+        if info.get("type") in ("Selector", "URLTest", "Fallback"):
+            return name
+    return None
+
+
+TUN_STANZA = """
+# --- clashic TUN 模式（CLI 注入）---
+tun:
+  enable: true
+  stack: mixed
+  # MTU 压到 1400：VPN 客户端过来还要再套 ESP-in-UDP（~75B），9000 会让
+  # 内核通告过大的 MSS，下行整包超 wlan0 的 1500 被丢
+  mtu: 1400
+  gso: false
+  auto-route: true
+  auto-redirect: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+"""
+
+
+class Daemon:
+    def __init__(self, profile, tun=False):
+        self.profile = profile
+        self.tun = tun
+        self.cfg_path = os.path.join(CORE_HOME, "config.yaml")
+        self.session = None
+        self.ring = collections.deque(maxlen=LOG_RING)
+        self._drain_idx = 0
+        self.last_select = {}  # group → node，热重载/重启后恢复手动选择
+        self.stopping = False
+        self.started_at = time.time()
+        self._load_select_state()
+
+    def log(self, msg):
+        line = time.strftime("[%H:%M:%S] ") + msg
+        print(line, flush=True)
+
+    def _stage_config(self):
+        """把 profile 复制到内核 home；TUN 模式追加 tun 段。"""
+        src = os.path.join(PROFILES_DIR, f"{self.profile}.yaml")
+        if not os.path.exists(src):
+            raise ControlError(f"配置不存在: {self.profile}")
+        with open(src, encoding="utf-8") as f:
+            content = f.read()
+        if self.tun:
+            if re.search(r"(?m)^tun\s*:", content):
+                raise ControlError("配置已包含 tun 段，请去掉 --tun 或编辑配置")
+            stanza = TUN_STANZA
+            if os.environ.get("CLASHIC_TUN_AUTO_ROUTE") == "false":
+                stanza = stanza.replace("auto-route: true", "auto-route: false")
+                stanza = stanza.replace("auto-redirect: true", "auto-redirect: false")
+            content += stanza
+        # 默认只监听本机。CLASHIC_ALLOW_LAN=true 才开放到局域网，并且必须同时给
+        # CLASHIC_PROXY_AUTH=user:pass，否则局域网任何设备都能白用出口
+        lan = os.environ.get("CLASHIC_ALLOW_LAN") == "true"
+        auth = (os.environ.get("CLASHIC_PROXY_AUTH") or "").strip()
+        if lan and ":" not in auth:
+            raise ControlError("CLASHIC_ALLOW_LAN=true 需要同时设置 CLASHIC_PROXY_AUTH=user:pass")
+        # bind-address 的 '*' 在 YAML 里是别名起始，必须加引号，否则整份配置解析失败
+        for key, value in (("allow-lan", "true" if lan else "false"),
+                           ("bind-address", "'*'" if lan else "'127.0.0.1'")):
+            pattern = rf"(?m)^{key}\s*:.*$"
+            if re.search(pattern, content):
+                content = re.sub(pattern, f"{key}: {value}", content)
+            else:
+                content = f"{key}: {value}\n" + content
+        if lan and not re.search(r"(?m)^authentication\s*:", content):
+            content += f'authentication:\n    - "{auth}"\n'
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def _restore_selections(self):
+        """把 last_select 恢复到内核（启动/热重载后共用）。"""
+        proxies = self.session.call("getProxies")
+        table = proxies.get("proxies") or {}
+        for group, node in list(self.last_select.items()):
+            ginfo = table.get(group) or {}
+            if node and node in (ginfo.get("all") or []):
+                err = self.session.call("changeProxy", {"group-name": group, "proxy-name": node})
+                if not err:
+                    self.log(f"[daemon] 已恢复选择: {group} → {node}")
+            elif not node:
+                self.session.call("changeProxy", {"group-name": group, "proxy-name": ""})
+            else:
+                self.last_select.pop(group, None)
+                self._save_select_state()
+                self.log(f"[daemon] 节点 {node} 已不在组 {group}，放弃恢复")
+
+    def _load_select_state(self):
+        try:
+            with open(SELECT_STATE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self.last_select = {str(k): str(v) for k, v in data.items()}
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    def _save_select_state(self):
+        tmp = SELECT_STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.last_select, f)
+        os.replace(tmp, SELECT_STATE)
+
+    def start_core(self):
+        self._stage_config()
+        self.session = CoreSession(DEFAULT_CORE, socket_dir=CORE_SOCKET_DIR)
+        self.session.start()
+        self.session.call("initClash", {"home-dir": CORE_HOME, "version": 1})
+        self.session.call("setupConfig", {"selected-map": {}, "test-url": TEST_URL_DEFAULT})
+        self._restore_selections()
+        self.session.call("startListener")
+        threading.Thread(target=self._watch_core, daemon=True).start()
+
+    def reload_config(self):
+        """热重载：换 home 配置后重新 setupConfig，并恢复手动选择。"""
+        self._stage_config()
+        self.session.call("setupConfig", {"selected-map": {}, "test-url": TEST_URL_DEFAULT})
+        self._restore_selections()
+        return {"ok": True}
+
+    def _watch_core(self):
+        proc = self.session.proc
+        proc.wait()
+        if not self.stopping:
+            self.log(f"[daemon] 内核进程意外退出 (code={proc.returncode})")
+            os._exit(3)
+
+    def _drain_events(self):
+        events = self.session.events
+        while self._drain_idx < len(events):
+            self.ring.append(events[self._drain_idx])
+            self._drain_idx += 1
+
+    # -- 控制命令 ---------------------------------------------------------
+    def handle(self, method, args):
+        if method == "status":
+            traffic = self.session.call("getTraffic", False)
+            total = self.session.call("getTotalTraffic", False)
+            return {
+                "running": True,
+                "profile": self.profile,
+                "pid": os.getpid(),
+                "core-pid": self.session.proc.pid,
+                "uptime": int(time.time() - self.started_at),
+                "up": traffic.get("up", 0),
+                "down": traffic.get("down", 0),
+                "total-up": total.get("up", 0),
+                "total-down": total.get("down", 0),
+                "ports": _parse_ports(self.cfg_path),
+            }
+        if method == "nodes":
+            return self.session.call("getProxies")
+        if method == "select":
+            err = self.session.call("changeProxy", args)
+            ok = not err
+            if ok:
+                group, node = args.get("group-name"), args.get("proxy-name")
+                if node:
+                    self.last_select[group] = node
+                else:
+                    self.last_select.pop(group, None)
+                self._save_select_state()
+            return {"ok": ok, "error": err}
+        if method == "reload":
+            return self.reload_config()
+        if method == "test":
+            return self.session.call("asyncTestDelay", args)
+        if method == "test-group":
+            return self._test_group(args)
+        if method == "connections":
+            return self.session.call("getConnections")
+        if method == "logs":
+            self._drain_events()
+            return list(self.ring)[-args:]
+        if method == "env":
+            return _parse_ports(self.cfg_path)
+        if method == "stop":
+            self.stopping = True
+            raise _StopDaemon()
+        raise ControlError(f"未知命令: {method}")
+
+    def _test_group(self, args):
+        group = args["group"]
+        url = args.get("test-url") or TEST_URL_DEFAULT
+        timeout = args.get("timeout", 5000)
+        nodes = args["nodes"]
+        results = {}
+
+        def one(node):
+            try:
+                r = self.session.call("asyncTestDelay", {
+                    "proxy-name": node, "test-url": url, "timeout": timeout,
+                }, wait=timeout / 1000 + 30)
+                return node, r.get("value", -1)
+            except Exception as exc:  # noqa: BLE001
+                return node, str(exc)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for node, value in pool.map(one, nodes):
+                results[node] = value
+        return results
+
+    def serve(self):
+        self.log(f"[daemon] 启动 profile={self.profile} pid={os.getpid()}")
+        self.start_core()
+        self.log(f"[daemon] 内核就绪 (core-pid={self.session.proc.pid})")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if os.path.exists(CONTROL_SOCK):
+            os.unlink(CONTROL_SOCK)
+        listener.bind(CONTROL_SOCK)
+        if os.geteuid() == 0:
+            os.chmod(CONTROL_SOCK, 0o666)  # root 守护时放行普通用户 CLI
+        listener.listen(4)
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        try:
+            while not self.stopping:
+                listener.settimeout(1.0)
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    self._serve_conn(conn)
+                except _StopDaemon:
+                    conn.close()
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"[daemon] 连接处理异常: {exc}")
+        finally:
+            self.stopping = True
+            listener.close()
+            if os.path.exists(CONTROL_SOCK):
+                os.unlink(CONTROL_SOCK)
+            if os.path.exists(PID_FILE):
+                os.unlink(PID_FILE)
+            if self.session:
+                try:
+                    code = self.session.shutdown_core()
+                    self.log(f"[daemon] 内核退出 code={code}")
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"[daemon] 内核关闭异常: {exc}")
+                    self.session.terminate()
+                self.session.cleanup()
+            self.log("[daemon] 已停止")
+
+    def _serve_conn(self, conn):
+        conn.settimeout(120)
+        try:
+            while True:
+                frame = recv_frame(conn)
+                msg = json.loads(frame)
+                cid, method = msg.get("id"), msg.get("method")
+                try:
+                    result = self.handle(method, msg.get("arguments"))
+                    reply = {"id": cid, "result": result}
+                except _StopDaemon:
+                    send_frame(conn, {"id": cid, "result": {"ok": True}})
+                    raise
+                except (ControlError, TimeoutError, RuntimeError) as exc:
+                    reply = {"id": cid, "error": {"code": "error", "message": str(exc)}}
+                send_frame(conn, reply)
+        except (EOFError, OSError, json.JSONDecodeError):
+            pass
+        finally:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            conn.close()
+
+
+class _StopDaemon(Exception):
+    pass
+
+
+def cmd_daemon(args):
+    """被 start 调用的守护进程入口（前台运行）。"""
+    _ensure_dirs()
+    # systemctl stop/restart 发送 SIGTERM：转成 SIGINT 让 serve 的 finally
+    # 优雅清理（关闭内核、删除 socket/pid 文件），而非 python 默认的直接终止。
+    signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGINT))
+    Daemon(args.profile, getattr(args, "tun", False)).serve()
+    return 0
+
+
+USER_UNIT_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                             "systemd", "user")
+
+# systemd 单元不会继承 shell profile / envsetup.sh，而 clashic-core 的 RUNPATH 写的是
+# 构建机绝对路径。缺 LD_LIBRARY_PATH 时内核在 ExecStart 下起不来，表现为守护反复重启、
+# 冒烟看起来像超时（坑 386）。故在 install 阶段按内核实际 NEEDED 解析出库目录写进单元。
+_CANGJIE_RUNTIME_GUESS = [
+    os.environ.get("CANGJIE_RUNTIME_LIB", ""),
+    os.path.join(os.environ.get("CANGJIE_HOME", ""), "runtime", "lib", "linux_x86_64_cjnative"),
+    os.path.expanduser("~/cangjie/cangjie/runtime/lib/linux_x86_64_cjnative"),
+    "/usr/local/cangjie/runtime/lib/linux_x86_64_cjnative",
+    "/opt/cangjie/runtime/lib/linux_x86_64_cjnative",
+]
+
+
+def _core_needed_libs(core):
+    """内核 ELF 的 NEEDED 列表。"""
+    needed = set()
+    for argv in (["objdump", "-p", core], ["readelf", "-d", core]):
+        try:
+            out = subprocess.run(argv, capture_output=True, text=True).stdout
+        except OSError:
+            continue
+        for line in out.splitlines():
+            m = re.search(r"(?:NEEDED|Shared library:\s*\[)\s*([^\[\]\s]+)", line)
+            if m:
+                needed.add(m.group(1).strip("[]"))
+        if needed:
+            break
+    return needed
+
+
+def _sdk_runtime_dirs():
+    """从 cjc / CANGJIE_HOME 定位仓颉运行时库目录（安装 shell 里通常已配好 SDK）。"""
+    dirs = []
+    cjc = shutil.which("cjc")
+    if cjc:
+        root = os.path.dirname(os.path.dirname(os.path.realpath(cjc)))
+        dirs.append(os.path.join(root, "runtime", "lib", "linux_x86_64_cjnative"))
+    home = os.environ.get("CANGJIE_HOME", "")
+    if home:
+        dirs.append(os.path.join(home, "runtime", "lib", "linux_x86_64_cjnative"))
+    for d in _CANGJIE_RUNTIME_GUESS:
+        if d:
+            dirs.append(d)
+    return dirs
+
+
+def _core_env_lines():
+    core = os.path.abspath(DEFAULT_CORE)
+    core_dir = os.path.dirname(core)
+    needed = _core_needed_libs(core)
+    system_dirs = ("/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu")
+    # 只补"系统目录里没有"的库（libssl.so.4 之类不抢宿主版本）
+    missing = [n for n in sorted(needed)
+               if not any(os.path.exists(os.path.join(d, n)) for d in system_dirs)]
+    # ldd 在装机环境里的解析结果最可信（RUNPATH/环境变量都能吃到）
+    ldd_dirs = []
+    if missing:
+        try:
+            out = subprocess.run(["ldd", core], capture_output=True, text=True).stdout
+        except OSError:
+            out = ""
+        for line in out.splitlines():
+            m = re.search(r"=>\s+(/.*?)\s+\(0x", line)
+            if m and os.path.basename(m.group(1)) in missing:
+                d = os.path.dirname(m.group(1))
+                if d not in ldd_dirs:
+                    ldd_dirs.append(d)
+    candidates = ([os.path.join(core_dir, "lib")] + ldd_dirs + [core_dir] + _sdk_runtime_dirs())
+    dirs, seen = [], set()
+    for d in candidates:
+        d = os.path.abspath(d) if d else ""
+        if not d or d in seen or not os.path.isdir(d):
+            continue
+        seen.add(d)
+        if any(os.path.exists(os.path.join(d, n)) for n in missing):
+            dirs.append(d)
+    lines = [f"Environment=CLASHIC_CORE={core}"]
+    if dirs:
+        lines.append("Environment=LD_LIBRARY_PATH=" + ":".join(dirs))
+    elif missing:
+        lines.append("# 未能定位这些内核依赖的所在目录：" + " ".join(missing)
+                     + "，请在下面的 clashic.env 里补 LD_LIBRARY_PATH")
+    lines.append("Environment=cjHeapSize=" + os.environ.get("CLASHIC_CJ_HEAP", "2gb"))
+    # 用户覆盖文件：置于 Environment= 之后，systemd 会以文件值覆盖同名变量
+    lines.append("EnvironmentFile=-%h/.config/clashic/clashic.env")
+    return "\n".join(lines)
+
+
+
+_SERVICE_UNIT = """[Unit]
+Description=CLASHIC 代理守护
+After=network-online.target
+Wants=network-online.target
+# 永不放弃：禁用 systemd 默认的"连续 5 次重启后彻底放弃"限制
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart={clashic} _daemon{tun} {profile}
+{coreenv}
+# 任何意外退出（含 exit 0）都自动拉起；显式停止请用 clashic stop / systemctl stop
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"""
+
+_UPDATE_SERVICE = """[Unit]
+Description=CLASHIC 订阅定时更新
+
+[Service]
+Type=oneshot
+ExecStart={clashic} profile update --all
+{coreenv}
+"""
+
+_UPDATE_TIMER = """[Unit]
+Description=每日更新 CLASHIC 订阅
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+_GUARD_SERVICE = """[Unit]
+Description=CLASHIC 节点哨兵（出口失效自动切换）
+After=clashic.service
+
+[Service]
+Type=oneshot
+ExecStart={clashic} guard
+{coreenv}
+"""
+
+_GUARD_TIMER = """[Unit]
+Description=定期检查 CLASHIC 出口节点存活
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def _systemctl_user(*argv):
+    return subprocess.call(["systemctl", "--user", *argv])
+
+
+def _service_units():
+    return ["clashic.service", "clashic-update.service", "clashic-update.timer",
+            "clashic-guard.service", "clashic-guard.timer"]
+
+
+def cmd_service_install(args):
+    _ensure_dirs()
+    settings = _load_settings()
+    profile = args.profile or settings.get("default-profile")
+    if not profile:
+        print("未指定配置，且没有默认配置")
+        return 1
+    if not os.path.exists(os.path.join(PROFILES_DIR, f"{profile}.yaml")):
+        print(f"配置不存在: {profile}")
+        return 1
+    if args.guard_region:
+        settings["guard-region"] = args.guard_region
+        _save_settings(settings)
+    os.makedirs(USER_UNIT_DIR, exist_ok=True)
+    clashic_abs = os.path.abspath(__file__)
+    tun_flag = " --tun" if args.tun else ""
+    coreenv = _core_env_lines()
+    with open(os.path.join(USER_UNIT_DIR, "clashic.service"), "w", encoding="utf-8") as f:
+        f.write(_SERVICE_UNIT.format(clashic=clashic_abs, tun=tun_flag, profile=profile, coreenv=coreenv))
+    with open(os.path.join(USER_UNIT_DIR, "clashic-update.service"), "w", encoding="utf-8") as f:
+        f.write(_UPDATE_SERVICE.format(clashic=clashic_abs, coreenv=coreenv))
+    with open(os.path.join(USER_UNIT_DIR, "clashic-update.timer"), "w", encoding="utf-8") as f:
+        f.write(_UPDATE_TIMER)
+    with open(os.path.join(USER_UNIT_DIR, "clashic-guard.service"), "w", encoding="utf-8") as f:
+        f.write(_GUARD_SERVICE.format(clashic=clashic_abs, coreenv=coreenv))
+    with open(os.path.join(USER_UNIT_DIR, "clashic-guard.timer"), "w", encoding="utf-8") as f:
+        f.write(_GUARD_TIMER)
+    _systemctl_user("daemon-reload")
+    _systemctl_user("enable", "--now", "clashic.service")
+    if not args.no_timer:
+        _systemctl_user("enable", "--now", "clashic-update.timer")
+        _systemctl_user("enable", "--now", "clashic-guard.timer")
+    print(f"已安装并启动用户服务（profile={profile}{'，TUN' if args.tun else ''}）")
+    print("  状态:   systemctl --user status clashic")
+    print("  停止:   clashic stop（systemd 管理时自动转发 systemctl stop）")
+    print("  立即更新订阅: systemctl --user start clashic-update.service")
+    print("  节点哨兵:     systemctl --user start clashic-guard.service（timer 每 3 分钟）")
+    if args.tun:
+        print("注意: TUN 需要提权。首次启用请执行: sudo setcap cap_net_admin,cap_net_bind_service+ep "
+              + DEFAULT_CORE)
+    return 0
+
+
+def _clashic_env_text():
+    """把单元里的 Environment= 行换成 EnvironmentFile 的 KEY=VALUE 形式（同源，避免两处漂移）。"""
+    out = ["# clashic 内核覆盖变量。单元里的 EnvironmentFile=-%h/.config/clashic/clashic.env",
+           "# 晚于 Environment= 生效，所以这里的值会覆盖单元默认值；删掉某行即回落到默认。",
+           "# 由 `clashic service env` 生成，改完记得 systemctl --user restart clashic。"]
+    for line in _core_env_lines().splitlines():
+        # _core_env_lines 产出的是单元片段，里面的 EnvironmentFile= 是指令而非变量，必须丢掉
+        if line.startswith("EnvironmentFile="):
+            continue
+        out.append(line[len("Environment="):] if line.startswith("Environment=") else line)
+    return "\n".join(out) + "\n"
+
+
+def cmd_service_env(args):
+    text = _clashic_env_text()
+    if args.do_print:
+        sys.stdout.write(text)
+        return 0
+    path = os.path.join(CONF_DIR, "clashic.env")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    if xdg and os.path.abspath(xdg) != os.path.abspath(os.path.expanduser("~/.config")):
+        # 单元模板写的是 %h/.config（systemd 不展开 XDG_CONFIG_HOME），别让用户以为改 XDG 就够了
+        print(f"警告：单元读的是 %h/.config/clashic/clashic.env，而当前 XDG_CONFIG_HOME={xdg}")
+        print(f"     本次仍写到 {path}，如需生效请再复制一份到 ~/.config/clashic/clashic.env")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+        if old == text:
+            print(f"已是最新，无需改写：{path}")
+            return 0
+        if not args.force:
+            print(f"{path} 已有内容且与本次生成不同（加 --force 覆盖）：")
+            for line in difflib.unified_diff(old.splitlines(), text.splitlines(),
+                                             "现有", "本次生成", lineterm="", n=1):
+                print("  " + line)
+            return 1
+    _ensure_dirs()
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    print(f"已写入 {path}")
+    print("  生效：systemctl --user restart clashic（EnvironmentFile 在 ExecStart 时读取）")
+    return 0
+
+
+def cmd_service_uninstall(_args):
+    _systemctl_user("disable", "--now", *_service_units())
+    for unit in _service_units():
+        path = os.path.join(USER_UNIT_DIR, unit)
+        if os.path.exists(path):
+            os.remove(path)
+    _systemctl_user("daemon-reload")
+    print("已卸载用户服务")
+    return 0
+
+
+GUARD_STATE = os.path.join(DATA_DIR, "guard-state.json")
+
+
+def _guard_load_state():
+    try:
+        with open(GUARD_STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {"fails": 0}
+
+
+def _guard_save_state(state):
+    tmp = GUARD_STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, GUARD_STATE)
+
+
+def _guard_pick_best(cli, nodes, timeout):
+    """并发测速候选节点，返回最快存活者（无存活返回 None）。"""
+    results = cli.call("test-group", {"group": "__guard__", "nodes": nodes,
+                                      "test-url": TEST_URL_DEFAULT, "timeout": timeout},
+                       wait=timeout / 1000 * len(nodes) / 8 + 60)
+    best, best_val = None, None
+    for name, value in results.items():
+        if isinstance(value, int) and value > 0 and (best_val is None or value < best_val):
+            best, best_val = name, value
+    return best
+
+
+def cmd_guard(args):
+    """节点哨兵：出口节点失效时在目标地区内自动切换到最快存活节点。
+
+    设计配合 systemd timer 周期调用（clashic-guard.timer，每 3 分钟），
+    实现第 4 层自愈：服务进程活着、但出口节点挂了 → 自动切换。
+    """
+    settings = _load_settings()
+    region = args.region or settings.get("guard-region") or "美国"
+    if not daemon_alive():
+        # 守护不在是 clashic.service 的职责范围（Restart=always 会拉起它），哨兵只管节点
+        print("[guard] 守护进程未运行，跳过（由 systemd 负责拉起）")
+        return 0
+    cli = ControlClient()
+    try:
+        return _guard_once(cli, args, settings, region)
+    except (OSError, ControlError, TimeoutError, RuntimeError, KeyError) as exc:
+        # timer 周期任务：任何通信异常都静默跳过，下轮再查（比如 daemon 正在重启）
+        print(f"[guard] 本轮跳过（守护通信异常: {exc}）")
+        return 0
+    finally:
+        cli.close()
+
+
+def _guard_once(cli, args, settings, region):
+    proxies = cli.call("nodes")
+    group = args.group or settings.get("guard-group") or _pick_default_group(proxies)
+    if not group:
+        print("[guard] 找不到策略组，跳过")
+        return 0
+    table = proxies.get("proxies") or {}
+    ginfo = table.get(group) or {}
+    members = [m for m in (ginfo.get("all") or []) if m not in ("DIRECT", "REJECT")]
+    regional = [m for m in members if region in m]
+    if not regional:
+        print(f"[guard] 组 {group} 内没有地区「{region}」的节点，跳过")
+        return 0
+    current = ginfo.get("now") or ""
+    state = _guard_load_state()
+
+    def switch_to(node, reason):
+        r = cli.call("select", {"group-name": group, "proxy-name": node})
+        if r.get("ok"):
+            state["fails"] = 0
+            _guard_save_state(state)
+            print(f"[guard] {reason}：{group} → {node}")
+            return True
+        print(f"[guard] 切换失败: {r.get('error')}")
+        return False
+
+    # 1) 未选择、或选中节点不在目标地区（如订阅更新后回退到自动选择）→ 立即校正
+    if not current or current not in regional:
+        best = _guard_pick_best(cli, regional, args.timeout)
+        if best:
+            switch_to(best, f"选中节点「{current or '(自动)'}」不在地区「{region}」")
+        else:
+            print(f"[guard] 选中节点异常但地区「{region}」暂无存活节点，保持现状")
+        return 0
+
+    # 2) 测当前节点
+    result = cli.call("test", {"proxy-name": current,
+                               "test-url": TEST_URL_DEFAULT, "timeout": args.timeout})
+    value = result.get("value", -1)
+    if isinstance(value, int) and value > 0:
+        if state.get("fails"):
+            state["fails"] = 0
+            _guard_save_state(state)
+        print(f"[guard] {current} 存活（{value}ms）")
+        return 0
+
+    # 3) 失败计数，连续 min_fails 次后区域内重选
+    state["fails"] = state.get("fails", 0) + 1
+    _guard_save_state(state)
+    print(f"[guard] {current} 疑似失效（连续 {state['fails']} 次）")
+    if state["fails"] < args.min_fails:
+        return 0
+    best = _guard_pick_best(cli, regional, args.timeout)
+    if best and best != current:
+        switch_to(best, f"{current} 连续 {state['fails']} 次失效，自动切换")
+    elif best == current:
+        print(f"[guard] {current} 复测恢复，保持")
+        state["fails"] = 0
+        _guard_save_state(state)
+    else:
+        print(f"[guard] 地区「{region}」暂无可用替代节点，保持 {current}")
+    return 0
+
+def cmd_reload(_args):
+    if not daemon_alive():
+        print("守护进程未运行")
+        return 1
+    cli = ControlClient()
+    try:
+        cli.call("reload")
+    finally:
+        cli.close()
+    print("已热重载当前配置（连接不断流）")
+    return 0
+
+
+def _core_has_tun_caps():
+    try:
+        out = subprocess.run(["getcap", DEFAULT_CORE], capture_output=True, text=True).stdout
+    except OSError:
+        return os.geteuid() == 0
+    return "cap_net_admin" in out
+
+
+def cmd_start(args):
+    _ensure_dirs()
+    if daemon_alive():
+        print("守护进程已在运行。先执行: clashic stop")
+        return 1
+    settings = _load_settings()
+    profile = args.profile or settings.get("default-profile")
+    if not profile:
+        print("未指定配置，且没有默认配置。用法: clashic start <配置名> 或先 clashic profile add")
+        return 1
+    if not os.path.exists(os.path.join(PROFILES_DIR, f"{profile}.yaml")):
+        print(f"配置不存在: {profile}。查看: clashic profile ls")
+        return 1
+    tun = bool(getattr(args, "tun", False))
+    if tun and os.geteuid() != 0 and not _core_has_tun_caps():
+        print("TUN 模式需要内核具备网络权限（一次性操作）:")
+        print(f"  sudo setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep {DEFAULT_CORE}")
+        return 1
+    if args.foreground:
+        signal.signal(signal.SIGTERM, lambda *_: os.kill(os.getpid(), signal.SIGINT))
+        return cmd_daemon(argparse.Namespace(profile=profile, tun=tun))
+    # 后台模式：分离进程运行 _daemon
+    logf = open(DAEMON_LOG, "a", encoding="utf-8")
+    cmdv = [sys.executable, os.path.abspath(__file__), "_daemon"]
+    if tun:
+        cmdv.append("--tun")
+    cmdv.append(profile)
+    proc = subprocess.Popen(
+        cmdv,
+        stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    for _ in range(100):
+        if daemon_alive():
+            break
+        if proc.poll() is not None:
+            print(f"守护进程启动失败（exit={proc.returncode}），日志: {DAEMON_LOG}")
+            return 1
+        time.sleep(0.1)
+    else:
+        print(f"等待守护进程超时，日志: {DAEMON_LOG}")
+        return 1
+    ports = _parse_ports(os.path.join(CORE_HOME, "config.yaml"))
+    print(f"已启动: {profile}（后台，日志 {DAEMON_LOG}）")
+    _print_env_hint(ports)
+    return 0
+
+
+def _print_env_hint(ports):
+    hints = []
+    if ports["mixed"]:
+        hints.append(f"  export https_proxy=http://127.0.0.1:{ports['mixed']} http_proxy=http://127.0.0.1:{ports['mixed']}")
+    if ports["http"]:
+        hints.append(f"  export http_proxy=http://127.0.0.1:{ports['http']}")
+    if ports["socks"]:
+        hints.append(f"  export all_proxy=socks5://127.0.0.1:{ports['socks']}")
+    if hints:
+        print("代理环境变量（clashic env 可查看）:")
+        for h in hints:
+            print(h)
+
+
+def cmd_stop(_args):
+    if not daemon_alive():
+        print("守护进程未在运行")
+        return 1
+    try:
+        active = subprocess.run(["systemctl", "--user", "is-active", "clashic.service"],
+                                capture_output=True, text=True).stdout.strip()
+    except OSError:
+        active = "inactive"
+    if active in ("active", "activating", "reloading"):
+        # systemd 管理时直接转发：Restart=always 下只有 systemctl stop
+        # 是 systemd 认可的"显式停止"，不会被复活。
+        rc = _systemctl_user("stop", "clashic.service")
+        print("守护由 systemd 管理，已通过 systemctl 停止" if rc == 0
+              else "停止失败，查看: systemctl --user status clashic")
+        return rc
+    cli = ControlClient()
+    try:
+        cli.call("stop", wait=None)
+    except (ControlError, OSError):
+        pass
+    finally:
+        cli.close()
+    for _ in range(50):
+        if not daemon_alive():
+            print("已停止")
+            return 0
+        time.sleep(0.1)
+    print("停止超时，检查日志:", DAEMON_LOG)
+    return 1
+
+
+# ------------------------------------------------------------------ 查询 --
+
+
+def _fmt_bytes(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024:
+            return f"{n:.1f}{unit}" if unit != "B" else f"{n}B"
+        n /= 1024
+    return f"{n:.1f}PB"
+
+
+def cmd_status(_args):
+    if not daemon_alive():
+        pid = _daemon_pid()
+        extra = f"（残留 pid 文件 {pid}）" if pid else ""
+        print(f"未运行{extra}")
+        return 1
+    cli = ControlClient()
+    try:
+        st = cli.call("status")
+    finally:
+        cli.close()
+    up = os.times()
+    mins, secs = divmod(int(st["uptime"]), 60)
+    hours, mins = divmod(mins, 60)
+    ports = st.get("ports", {})
+    port_desc = ", ".join(f"{k}={v}" for k, v in ports.items() if v and k != "allow-lan") or "无监听端口"
+    print(f"运行中  profile={st['profile']}  pid={st['pid']}  core={st['core-pid']}  已运行 {hours}h{mins}m{secs}s")
+    print(f"速率    ↑ {_fmt_bytes(st['up'])}/s   ↓ {_fmt_bytes(st['down'])}/s")
+    print(f"累计    ↑ {_fmt_bytes(st['total-up'])}   ↓ {_fmt_bytes(st['total-down'])}")
+    print(f"监听    {port_desc}" + ("（允许局域网）" if ports.get("allow-lan") else ""))
+    return 0
+
+
+def cmd_nodes(args):
+    cli = ControlClient()
+    try:
+        proxies = cli.call("nodes")
+    finally:
+        cli.close()
+    all_names = proxies.get("all") or []
+    table = proxies.get("proxies") or {}
+
+    def delay_of(info):
+        hist = info.get("history") or []
+        return hist[-1].get("delay", 0) if hist else 0
+
+    if args.group:
+        groups = [args.group] if args.group in table else []
+        if not groups:
+            print(f"策略组不存在: {args.group}")
+            return 1
+    else:
+        groups = [n for n in all_names if n != "GLOBAL" and (table.get(n) or {}).get("all")]
+        if "GLOBAL" in all_names and (table.get("GLOBAL") or {}).get("all"):
+            groups.append("GLOBAL")
+    if not groups:
+        print("配置中没有策略组")
+        return 1
+    default_group = _pick_default_group(proxies)
+    for g in groups:
+        info = table.get(g) or {}
+        now = info.get("now", "")
+        tag = "  ← 默认组" if g == default_group else ""
+        print(f"◆ {g}  [{info.get('type','?')}]  当前: {now or '-'}{tag}")
+        for member in info.get("all") or []:
+            minfo = table.get(member) or {}
+            delay = delay_of(minfo)
+            mark = " ●" if member == now else "  "
+            d = f"{delay}ms" if delay > 0 else ("超时" if delay < 0 and minfo.get("history") else "未测")
+            alive = "" if minfo.get("alive", True) else " (不可用)"
+            print(f" {mark} {member:<32} {minfo.get('type','?'):<10} {d}{alive}")
+        print()
+    return 0
+
+
+def cmd_select(args):
+    cli = ControlClient()
+    try:
+        proxies = cli.call("nodes")
+        group = args.group or _pick_default_group(proxies)
+        if not group:
+            print("找不到策略组，用 --group 指定")
+            return 1
+        table = proxies.get("proxies") or {}
+        members = (table.get(group) or {}).get("all") or []
+        if args.node not in members:
+            print(f"节点 {args.node} 不在组 {group} 里。查看: clashic nodes")
+            return 1
+        result = cli.call("select", {"group-name": group, "proxy-name": args.node})
+    finally:
+        cli.close()
+    if result.get("ok"):
+        print(f"已切换: {group} → {args.node}")
+        return 0
+    print(f"切换失败: {result.get('error')}")
+    return 1
+
+
+def cmd_auto(args):
+    cli = ControlClient()
+    try:
+        proxies = cli.call("nodes")
+        group = args.group or _pick_default_group(proxies)
+        if not group:
+            print("找不到策略组，用 --group 指定")
+            return 1
+        cli.call("select", {"group-name": group, "proxy-name": ""})
+    finally:
+        cli.close()
+    print(f"已恢复自动选择: {group}")
+    return 0
+
+
+def cmd_test(args):
+    cli = ControlClient()
+    try:
+        proxies = cli.call("nodes")
+        if args.node:
+            result = cli.call("test", {"proxy-name": args.node,
+                                       "test-url": TEST_URL_DEFAULT, "timeout": args.timeout})
+            value = result.get("value", -1)
+            print(f"{args.node}: {value}ms" if value > 0 else f"{args.node}: 超时/失败")
+            return 0
+        group = args.group or _pick_default_group(proxies)
+        if not group:
+            print("找不到策略组，用 --group 指定")
+            return 1
+        members = (proxies.get("proxies", {}).get(group) or {}).get("all") or []
+        members = [m for m in members if m not in ("DIRECT", "REJECT")] + \
+                  [m for m in members if m in ("DIRECT", "REJECT")]
+        print(f"测速 {group}（{len(members)} 个节点）…")
+        results = cli.call("test-group", {"group": group, "nodes": members,
+                                          "timeout": args.timeout}, wait=args.timeout / 1000 * len(members) / 8 + 60)
+    finally:
+        cli.close()
+    rows = sorted(results.items(), key=lambda kv: (not isinstance(kv[1], int), kv[1] if isinstance(kv[1], int) else 0))
+    for name, value in rows:
+        if isinstance(value, int):
+            print(f"  {name:<36} {value}ms" if value > 0 else f"  {name:<36} 超时")
+        else:
+            print(f"  {name:<36} 失败: {value}")
+    return 0
+
+
+def cmd_traffic(args):
+    def once():
+        cli = ControlClient()
+        try:
+            st = cli.call("status")
+        finally:
+            cli.close()
+        print(f"\r↑ {_fmt_bytes(st['up'])}/s  ↓ {_fmt_bytes(st['down'])}/s  "
+              f"累计 ↑{_fmt_bytes(st['total-up'])} ↓{_fmt_bytes(st['total-down'])}   ",
+              end="", flush=True)
+    try:
+        if args.watch:
+            while True:
+                once()
+                time.sleep(1)
+        else:
+            once()
+            print()
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+def cmd_logs(args):
+    cli = ControlClient()
+    try:
+        logs = cli.call("logs", args.lines)
+    finally:
+        cli.close()
+    for entry in logs:
+        data = entry.get("arguments") or entry
+        print(json.dumps(data, ensure_ascii=False))
+    return 0
+
+
+def cmd_env(_args):
+    if not daemon_alive():
+        print("守护进程未运行，无法读取当前配置端口")
+        return 1
+    cli = ControlClient()
+    try:
+        ports = cli.call("env")
+    finally:
+        cli.close()
+    bind = "0.0.0.0" if ports.get("allow-lan") else "127.0.0.1"
+    if ports.get("mixed"):
+        print(f"export http_proxy=http://{bind}:{ports['mixed']}")
+        print(f"export https_proxy=http://{bind}:{ports['mixed']}")
+    if ports.get("http"):
+        print(f"export http_proxy=http://{bind}:{ports['http']}")
+    if ports.get("socks"):
+        print(f"export all_proxy=socks5://{bind}:{ports['socks']}")
+    if not any(ports.get(k) for k in ("mixed", "http", "socks")):
+        print("当前配置没有启用本地监听端口（mixed-port/port/socks-port）")
+        return 1
+    return 0
+
+
+def cmd_doctor(_args):
+    print("运行端到端冒烟测试…")
+    return subprocess.call([sys.executable, os.path.join(HERE, "clashic-host.py"), "smoke"])
+
+
+# ------------------------------------------------------------------- main --
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="clashic", description="CLASHIC Linux 客户端")
+    parser.add_argument("--core", default=DEFAULT_CORE, help="clashic-core 路径（默认 build-linux/clashic-core）")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("start", help="启动代理（默认后台）")
+    p.add_argument("profile", nargs="?", help="配置名（省略用默认）")
+    p.add_argument("-d", "--daemon", action="store_true", help="后台运行（默认）")
+    p.add_argument("-f", "--foreground", action="store_true", help="前台运行（Ctrl+C 停止）")
+    p.add_argument("--tun", action="store_true", help="TUN 模式（内核需 setcap，见提示）")
+    p.set_defaults(fn=cmd_start)
+
+    p = sub.add_parser("guard", help="节点哨兵：出口失效时在目标地区内自动切换（配合 timer 周期运行）")
+    p.add_argument("--region", help="目标地区关键字（默认 settings 的 guard-region，缺省「美国」）")
+    p.add_argument("--group", help="策略组（默认自动选取默认组）")
+    p.add_argument("--timeout", type=int, default=8000, help="单节点测速超时毫秒（默认 8000）")
+    p.add_argument("--min-fails", dest="min_fails", type=int, default=2,
+                   help="连续失败几次后切换（默认 2）")
+    p.set_defaults(fn=cmd_guard)
+
+    p = sub.add_parser("reload", help="热重载当前配置（连接不断流）")
+    p.set_defaults(fn=cmd_reload)
+
+    p = sub.add_parser("stop", help="停止代理")
+    p.set_defaults(fn=cmd_stop)
+
+    p = sub.add_parser("status", help="运行状态")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("nodes", help="列出策略组与节点")
+    p.add_argument("--group", help="只看指定策略组")
+    p.set_defaults(fn=cmd_nodes)
+
+    p = sub.add_parser("select", help="切换默认策略组的节点")
+    p.add_argument("node", help="节点名（clashic nodes 查看）")
+    p.add_argument("--group", help="指定策略组（默认自动选择）")
+    p.set_defaults(fn=cmd_select)
+
+    p = sub.add_parser("auto", help="恢复策略组自动选择")
+    p.add_argument("--group", help="指定策略组（默认自动选择）")
+    p.set_defaults(fn=cmd_auto)
+
+    p = sub.add_parser("test", help="节点测速（全部或单个）")
+    p.add_argument("node", nargs="?", help="只测该节点（省略测默认组全部）")
+    p.add_argument("--group", help="指定策略组")
+    p.add_argument("--timeout", type=int, default=5000, help="单节点超时毫秒（默认 5000）")
+    p.set_defaults(fn=cmd_test)
+
+    p = sub.add_parser("traffic", help="流量速率")
+    p.add_argument("-w", "--watch", action="store_true", help="持续刷新")
+    p.set_defaults(fn=cmd_traffic)
+
+    p = sub.add_parser("logs", help="最近内核事件日志")
+    p.add_argument("-n", "--lines", type=int, default=20)
+    p.set_defaults(fn=cmd_logs)
+
+    p = sub.add_parser("env", help="输出代理环境变量（eval $(clashic env)）")
+    p.set_defaults(fn=cmd_env)
+
+    p = sub.add_parser("doctor", help="端到端自检")
+    p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("profile", help="配置管理")
+    psub = p.add_subparsers(dest="profile_cmd", required=True)
+    pp = psub.add_parser("add", help="导入配置（本地文件或订阅 URL）")
+    pp.add_argument("name", help="配置名")
+    pp.add_argument("source", help="YAML 路径或 http(s) 订阅地址")
+    pp.add_argument("--force", action="store_true", help="覆盖同名配置")
+    pp.set_defaults(fn=profile_add)
+    pp = psub.add_parser("update", help="更新订阅（运行中自动热重载）")
+    pp.add_argument("name", nargs="?", help="配置名（省略用默认）")
+    pp.add_argument("--all", action="store_true", help="更新全部订阅来源")
+    pp.set_defaults(fn=profile_update)
+    pp = psub.add_parser("ls", help="列出配置")
+    pp.set_defaults(fn=profile_ls)
+    pp = psub.add_parser("rm", help="删除配置")
+    pp.add_argument("name")
+    pp.set_defaults(fn=profile_rm)
+    pp = psub.add_parser("use", help="设为默认配置")
+    pp.add_argument("name")
+    pp.set_defaults(fn=profile_use)
+
+    p = sub.add_parser("service", help="systemd 用户服务管理（开机自启/定时更新）")
+    ssub = p.add_subparsers(dest="service_cmd", required=True)
+    pp = ssub.add_parser("install", help="安装并启动用户服务")
+    pp.add_argument("profile", nargs="?", help="配置名（省略用默认）")
+    pp.add_argument("--no-timer", action="store_true", help="不安装每日订阅更新定时器")
+    pp.add_argument("--tun", action="store_true", help="服务以 TUN 模式运行")
+    pp.add_argument("--guard-region", dest="guard_region", default=None,
+                    help="节点哨兵的目标地区关键字（默认「美国」）")
+    pp.set_defaults(fn=cmd_service_install)
+    pp = ssub.add_parser("uninstall", help="停止并卸载用户服务")
+    pp.set_defaults(fn=cmd_service_uninstall)
+    pp = ssub.add_parser("env", help="生成/查看单元引用的 clashic.env（内核变量覆盖文件）")
+    pp.add_argument("--print", dest="do_print", action="store_true",
+                    help="只打印到标准输出，不写文件")
+    pp.add_argument("--force", action="store_true", help="覆盖已有文件（默认不同则拒绝并显示差异）")
+    pp.set_defaults(fn=cmd_service_env)
+
+    p = sub.add_parser("_daemon", help=argparse.SUPPRESS)
+    p.add_argument("profile")
+    p.add_argument("--tun", action="store_true")
+    p.set_defaults(fn=cmd_daemon)
+
+    args = parser.parse_args()
+    if not hasattr(args, "fn"):
+        parser.print_help()
+        sys.exit(2)
+    sys.exit(args.fn(args))
+
+
+if __name__ == "__main__":
+    main()
