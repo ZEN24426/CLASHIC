@@ -1,0 +1,21 @@
+# 构建产物
+/target/
+**/target/
+*.o
+*.a
+*.cjo
+*.so
+*.dylib
+*.dll
+*.exe
+
+# 缓存与日志
+.cache/
+__pycache__/
+*.log
+nohup.out
+
+# 编辑器与系统
+.idea/
+.vscode/
+.DS_Store
