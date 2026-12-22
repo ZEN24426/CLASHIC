@@ -19,3 +19,12 @@ nohup.out
 .idea/
 .vscode/
 .DS_Store
+
+# 大体量二进制数据 / 机器相关预置件（不入库，按 docs/MIGRATION.md 的口径就地生成）
+# geoip.dat 16.5M；*.so/*.a/*.o 已在上面排除，故 third_party/quictls/ 的两枚桥库也不入库。
+**/rawfile/geoip.dat
+*.dat
+*.mmdb
+build-linux/
+build-win/
+.cjpm-cache/
