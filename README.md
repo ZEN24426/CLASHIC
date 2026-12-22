@@ -1,8 +1,10 @@
-# ClashCHIC
+# CLASHIC
 
-ClashCHIC 是一个基于 [mutsumi](https://github.com/ZEN24426/mutsumi) 微内核的**独立客户端**。
+**Clash In Cangjie**
 
-当前处于**初始架构筹备阶段**，仓库暂不含可运行代码。
+CLASHIC 是一个基于 [mutsumi](https://github.com/ZEN24426/mutsumi) 仓颉微内核的**独立客户端**。
+
+当前处于**架构筹备阶段**，仓库暂不含可运行代码。
 
 ## 关系
 
@@ -11,4 +13,4 @@ ClashCHIC 是一个基于 [mutsumi](https://github.com/ZEN24426/mutsumi) 微内�
 
 ## 许可
 
-GPL-3.0，详见 [LICENSE](LICENSE)。
+GPL-3.0 开源，详见 [LICENSE](LICENSE)。
