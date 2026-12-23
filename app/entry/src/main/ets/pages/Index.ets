@@ -57,8 +57,15 @@ import { ClashicConfig } from './ClashicConfig';
 import { ClashicNodeReading, ClashicNodes } from './ClashicNodes';
 import { ClashicReadmeImport } from './ClashicReadmeImport';
 import { ClashicSettings } from './ClashicSettings';
-import { CLASHIC_BRAND, CLASHIC_CANVAS, CLASHIC_CARD, CLASHIC_MUTED, CLASHIC_SECONDARY, CLASHIC_TEXT,
-  CLASHIC_TINT } from './ClashicTheme';
+import {
+  CLASHIC_AMBIENT_ORB_A, CLASHIC_AMBIENT_ORB_B, CLASHIC_BOTTOM_INSET_KEY, CLASHIC_BP_KEY,
+  CLASHIC_BRAND, CLASHIC_BRAND_ON, CLASHIC_CANVAS, CLASHIC_CARD, CLASHIC_HERO_BORDER,
+  CLASHIC_MUTED, CLASHIC_RADIUS_CARD, CLASHIC_RADIUS_HERO, CLASHIC_RADIUS_ICON,
+  CLASHIC_RADIUS_ICON_SM, CLASHIC_RADIUS_INNER, CLASHIC_SECONDARY, CLASHIC_SHADOW,
+  CLASHIC_SURFACE_BORDER, CLASHIC_TEXT, CLASHIC_TINT, CLASHIC_TOP_INSET_KEY,
+  ClashicBreakpoint, createCardMaterial, createFloatingBarMaterial,
+  createHeroMaterial, createSidebarMaterial
+} from './ClashicTheme';
 
 // Local encrypted save and readback were verified on the target device.
 // Backup restoration and recovery after interruption remain separate limits.
@@ -145,9 +152,13 @@ struct Index {
   private importSheetClosing: boolean = false;
   private pendingImportSource: 'file' | 'qr' | undefined;
   private tabsController: TabsController = new TabsController();
-  private tabMaterial: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.THIN
-  });
+  @StorageProp(CLASHIC_BP_KEY) private breakpoint: ClashicBreakpoint = 'sm';
+  @StorageProp(CLASHIC_TOP_INSET_KEY) private topInset: number = 0;
+  @StorageProp(CLASHIC_BOTTOM_INSET_KEY) private bottomInset: number = 0;
+  private tabMaterial: uiMaterial.ImmersiveMaterial = createFloatingBarMaterial();
+  private sidebarMaterial: uiMaterial.ImmersiveMaterial = createSidebarMaterial();
+  private cardMaterial: uiMaterial.ImmersiveMaterial = createCardMaterial();
+  private heroMaterial: uiMaterial.ImmersiveMaterial = createHeroMaterial();
   private regionStore: RegionPreferenceStore | undefined;
   private listenerStore: ListenerConsentStore | undefined;
   private disabledRegions: RegionId[] = [];
@@ -1804,45 +1815,69 @@ struct Index {
   }
 
   @Builder
-  PageTitle(title: string) {
-    Text(title).width('100%')
-      .fontSize(34).fontWeight(FontWeight.Bold).fontColor(CLASHIC_TEXT)
-      .padding({ left: 2, right: 2, top: 6, bottom: 2 })
-      .accessibilityGroup(true)
+  AmbientBackdrop() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Column().width('100%').height('100%').backgroundColor(CLASHIC_CANVAS)
+      Circle().width(340).height(340).fill(CLASHIC_AMBIENT_ORB_A)
+        .blur(90).translate({ x: 96, y: -96 })
+      Circle().width(280).height(280).fill(CLASHIC_AMBIENT_ORB_B)
+        .blur(80).position({ x: -90, y: '58%' })
+    }.width('100%').height('100%').hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  PageTitle(title: string, subtitle?: string) {
+    Column({ space: 4 }) {
+      Text(title).width('100%')
+        .fontSize(this.breakpoint === 'lg' ? 32 : 34)
+        .fontWeight(FontWeight.Bold).fontColor(CLASHIC_TEXT)
+        .letterSpacing(-0.4)
+      if (subtitle && subtitle.length > 0) {
+        Text(subtitle).width('100%')
+          .fontSize(13).fontColor(CLASHIC_MUTED)
+      }
+    }.width('100%')
+    .padding({ left: 2, right: 2, top: this.breakpoint === 'sm' ? 6 : 4, bottom: 2 })
+    .accessibilityGroup(true)
   }
 
   @Builder
   ConnectionCard() {
     Stack({ alignContent: Alignment.TopEnd }) {
-      Circle().width(226).height(226).fill('#1829B1C1').translate({ x: 60, y: -62 })
-      Circle().width(148).height(148).fill('#2249CBD5').translate({ x: 38, y: -23 })
+      Circle().width(240).height(240).fill('#2029B1C1').blur(12).translate({ x: 64, y: -68 })
+      Circle().width(156).height(156).fill('#285FE0EC').blur(8).translate({ x: 34, y: -22 })
       Column({ space: 18 }) {
         Row({ space: 12 }) {
           Column({ space: 8 }) {
             Row({ space: 7 }) {
-              Circle().width(7).height(7).fill(this.statusAccent())
-              Text('VPN 连接').fontSize(13).fontWeight(FontWeight.Medium).fontColor('#C7EDF2')
+              Circle().width(8).height(8).fill(this.statusAccent())
+              Text('VPN 连接').fontSize(13).fontWeight(FontWeight.Medium).fontColor('#C9EFF4')
             }
             Text(this.vpnPhaseLabel()).width('100%')
-              .fontSize(27).fontWeight(FontWeight.Bold).fontColor('#F2FCFF')
+              .fontSize(this.breakpoint === 'lg' ? 28 : 27).fontWeight(FontWeight.Bold).fontColor('#F3FCFF')
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           Stack() {
-            Circle().width(60).height(60).fill('#2568DFE7')
+            Circle().width(62).height(62).fill('#2868DFE7')
+              .border({ width: 0.75, color: '#45B8F3FA' })
             SymbolGlyph($r('sys.symbol.lock_shield_fill')).fontSize(31).fontColor([this.statusAccent()])
-          }.width(60).height(60).accessibilityLevel('no')
+          }.width(62).height(62).accessibilityLevel('no')
         }.width('100%')
 
         Text(this.vpnPreparationStatus.length > 0 ? this.vpnPreparationStatus : this.vpnPhaseDetail())
-          .width('100%').fontSize(14).lineHeight(22).fontColor('#D7EEF3')
+          .width('100%').fontSize(14).lineHeight(22).fontColor('#D9EFF4')
 
         Button(this.primaryActionLabel(), { type: ButtonType.Capsule })
-          .width('100%').constraintSize({ minHeight: 48 })
-          .fontSize(17).fontWeight(FontWeight.Bold).fontColor('#143A45')
-          .backgroundColor('#F0FCFE').enabled(this.primaryActionEnabled())
+          .width('100%').constraintSize({ minHeight: 50 })
+          .fontSize(16).fontWeight(FontWeight.Bold).fontColor('#0F3742')
+          .backgroundColor('#F2FCFE').enabled(this.primaryActionEnabled())
+          .hoverEffect(HoverEffect.Scale)
           .onClick((): void => this.activatePrimaryAction())
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(20)
-    }.width('100%').borderRadius(24).clip(true)
-    .linearGradient({ angle: 115, colors: [['#103340', 0], ['#0E535D', 1]] })
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(22)
+    }.width('100%').borderRadius(CLASHIC_RADIUS_HERO).clip(true)
+    .border({ width: 0.75, color: CLASHIC_HERO_BORDER })
+    .linearGradient({ angle: 122, colors: [['#0D3440', 0], ['#0B5A66', 1]] })
+    .systemMaterial(this.heroMaterial)
+    .shadow({ radius: 22, color: CLASHIC_SHADOW, offsetY: 8 })
   }
 
   @Builder
@@ -1851,7 +1886,8 @@ struct Index {
       Row({ space: 12 }) {
         Row() {
           SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(21).fontColor([CLASHIC_BRAND])
-        }.width(42).height(42).justifyContent(FlexAlign.Center).backgroundColor(CLASHIC_TINT).borderRadius(13)
+        }.width(44).height(44).justifyContent(FlexAlign.Center)
+        .backgroundColor(CLASHIC_TINT).borderRadius(CLASHIC_RADIUS_ICON)
         Column({ space: 4 }) {
           Text('当前配置').fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT).width('100%')
           Text(this.savedProfileReady ? `${this.nodeCount} 个节点 · ${this.groupCount} 个策略组` :
@@ -1860,8 +1896,12 @@ struct Index {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([CLASHIC_MUTED]).accessibilityLevel('no')
       }.width('100%').padding(14)
-    }.width('100%').padding(0).borderRadius(19).backgroundColor(CLASHIC_CARD)
-    .onClick((): void => this.tabsController.changeIndex(CONFIG_TAB))
+    }.width('100%').padding(0).borderRadius(CLASHIC_RADIUS_CARD)
+    .backgroundColor(CLASHIC_CARD)
+    .border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
+    .systemMaterial(this.cardMaterial)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.switchTab(CONFIG_TAB))
   }
 
   @Builder
@@ -1870,15 +1910,20 @@ struct Index {
       Row({ space: 12 }) {
         Row() {
           SymbolGlyph($r('sys.symbol.network_acceleration')).fontSize(21).fontColor([CLASHIC_BRAND])
-        }.width(42).height(42).justifyContent(FlexAlign.Center).backgroundColor(CLASHIC_TINT).borderRadius(13)
+        }.width(44).height(44).justifyContent(FlexAlign.Center)
+        .backgroundColor(CLASHIC_TINT).borderRadius(CLASHIC_RADIUS_ICON)
         Column({ space: 4 }) {
           Text(this.proxyNodeLabel()).fontSize(13).fontColor(CLASHIC_SECONDARY).width('100%')
           Text(this.proxyNodeValue()).fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT).width('100%')
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([CLASHIC_MUTED]).accessibilityLevel('no')
       }.width('100%').padding(14)
-    }.width('100%').padding(0).borderRadius(19).backgroundColor(CLASHIC_CARD)
-    .onClick((): void => this.tabsController.changeIndex(NODES_TAB))
+    }.width('100%').padding(0).borderRadius(CLASHIC_RADIUS_CARD)
+    .backgroundColor(CLASHIC_CARD)
+    .border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
+    .systemMaterial(this.cardMaterial)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.switchTab(NODES_TAB))
   }
 
   @Builder
@@ -1900,7 +1945,42 @@ struct Index {
         Text(this.listenerConsentBusy ? '正在保存连接模式…' : this.listenerConsentStatus)
           .width('100%').fontSize(13).lineHeight(20).fontColor(CLASHIC_MUTED)
       }
-    }.width('100%').padding(16).borderRadius(19).backgroundColor(CLASHIC_CARD).alignItems(HorizontalAlign.Start)
+    }.width('100%').padding(16).borderRadius(CLASHIC_RADIUS_CARD)
+    .backgroundColor(CLASHIC_CARD)
+    .border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
+    .systemMaterial(this.cardMaterial)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  private switchTab(index: number): void {
+    this.currentTab = index;
+    if (this.breakpoint === 'sm') {
+      this.tabsController.changeIndex(index);
+    }
+  }
+
+  private contentMaxWidth(): number {
+    if (this.breakpoint === 'lg') {
+      return 1080;
+    }
+    if (this.breakpoint === 'md') {
+      return 780;
+    }
+    return 600;
+  }
+
+  private contentHorizontalPadding(): number {
+    if (this.breakpoint === 'lg') {
+      return 32;
+    }
+    if (this.breakpoint === 'md') {
+      return 24;
+    }
+    return 16;
+  }
+
+  private showProxyNodeCard(): boolean {
+    return this.vpnPhase === 'reported-active' || this.requestedNodeId !== '' || this.activeNodeId !== '';
   }
 
   @Builder
@@ -1915,16 +1995,96 @@ struct Index {
   }
 
   @Builder
+  SidebarNavItem(title: string, icon: Resource, index: number) {
+    Button({ type: ButtonType.Normal }) {
+      if (this.breakpoint === 'lg') {
+        Row({ space: 12 }) {
+          SymbolGlyph(icon).fontSize(20)
+            .fontColor([this.currentTab === index ? CLASHIC_BRAND : CLASHIC_SECONDARY])
+          Text(title).fontSize(15)
+            .fontWeight(this.currentTab === index ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.currentTab === index ? CLASHIC_BRAND : CLASHIC_TEXT)
+            .layoutWeight(1)
+        }.width('100%').padding({ left: 14, right: 14, top: 11, bottom: 11 })
+      } else {
+        Column({ space: 4 }) {
+          SymbolGlyph(icon).fontSize(21)
+            .fontColor([this.currentTab === index ? CLASHIC_BRAND : CLASHIC_SECONDARY])
+          Text(title).fontSize(11)
+            .fontWeight(this.currentTab === index ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.currentTab === index ? CLASHIC_BRAND : CLASHIC_SECONDARY)
+        }.width('100%').padding({ top: 10, bottom: 10 }).justifyContent(FlexAlign.Center)
+      }
+    }.width('100%').padding(0).borderRadius(CLASHIC_RADIUS_INNER)
+    .backgroundColor(this.currentTab === index ? CLASHIC_TINT : Color.Transparent)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick((): void => this.switchTab(index))
+  }
+
+  @Builder
+  SideNavigation() {
+    Column({ space: 8 }) {
+      if (this.breakpoint === 'lg') {
+        Row({ space: 10 }) {
+          Stack() {
+            Circle().width(36).height(36).fill(CLASHIC_TINT)
+            SymbolGlyph($r('sys.symbol.lock_shield_fill')).fontSize(20).fontColor([CLASHIC_BRAND])
+          }.width(36).height(36)
+          Column({ space: 1 }) {
+            Text('CLASHIC').fontSize(17).fontWeight(FontWeight.Bold).fontColor(CLASHIC_TEXT)
+            Text('mutsumi v1.0.0').fontSize(11).fontColor(CLASHIC_MUTED)
+          }.alignItems(HorizontalAlign.Start)
+        }.width('100%').padding({ left: 10, right: 10, top: 10, bottom: 14 })
+      } else {
+        Stack() {
+          Circle().width(38).height(38).fill(CLASHIC_TINT)
+          SymbolGlyph($r('sys.symbol.lock_shield_fill')).fontSize(20).fontColor([CLASHIC_BRAND])
+        }.width(38).height(38).margin({ top: 8, bottom: 12 })
+      }
+
+      this.SidebarNavItem('连接', $r('sys.symbol.lock_shield'), CONNECTION_TAB)
+      this.SidebarNavItem('配置', $r('sys.symbol.folder'), CONFIG_TAB)
+      this.SidebarNavItem('节点', $r('sys.symbol.list_bullet'), NODES_TAB)
+      this.SidebarNavItem('设置', $r('sys.symbol.gearshape'), SETTINGS_TAB)
+
+      Blank()
+
+      if (this.breakpoint === 'lg') {
+        Row({ space: 8 }) {
+          Circle().width(8).height(8).fill(this.statusAccent())
+          Text(this.vpnPhaseLabel()).fontSize(12).fontColor(CLASHIC_SECONDARY)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .borderRadius(CLASHIC_RADIUS_INNER)
+        .backgroundColor(CLASHIC_TINT)
+      }
+    }
+    .width(this.breakpoint === 'lg' ? 224 : 84)
+    .height('100%')
+    .padding({
+      left: 12,
+      right: 12,
+      top: Math.max(16, this.topInset + 8),
+      bottom: Math.max(16, this.bottomInset + 8)
+    })
+    .backgroundColor(CLASHIC_CARD)
+    .border({ width: { right: 0.5 }, color: CLASHIC_SURFACE_BORDER })
+    .systemMaterial(this.sidebarMaterial)
+  }
+
+  @Builder
   ImportRow(title: string, icon: Resource, action: () => void) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
         Row() {
           SymbolGlyph(icon).fontSize(19).fontColor([CLASHIC_BRAND])
-        }.width(38).height(38).borderRadius(11).backgroundColor(CLASHIC_TINT).justifyContent(FlexAlign.Center)
+        }.width(36).height(36).borderRadius(CLASHIC_RADIUS_ICON_SM).backgroundColor(CLASHIC_TINT).justifyContent(FlexAlign.Center)
         Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([CLASHIC_MUTED]).accessibilityLevel('no')
-      }.width('100%').padding({ left: 12, right: 12, top: 7, bottom: 7 })
-    }.width('100%').padding(0).borderRadius(14).backgroundColor(CLASHIC_CANVAS).onClick(action)
+      }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    }.width('100%').padding(0).borderRadius(CLASHIC_RADIUS_INNER).backgroundColor(CLASHIC_CANVAS)
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick(action)
   }
 
   @Builder
@@ -1949,7 +2109,8 @@ struct Index {
       } else {
         Text('订阅链接').width('100%').fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT)
         TextInput({ placeholder: 'https://', text: this.urlDraft })
-          .width('100%').height(48).backgroundColor(CLASHIC_CANVAS).fontColor(CLASHIC_TEXT)
+          .width('100%').height(48).borderRadius(CLASHIC_RADIUS_INNER)
+          .backgroundColor(CLASHIC_CANVAS).fontColor(CLASHIC_TEXT)
           .type(InputType.URL).enableAutoFill(false).enterKeyType(EnterKeyType.Go)
           .accessibilityText('订阅链接').onChange((value: string) => { this.urlDraft = value; this.urlError = ''; })
           .onSubmit((): void => { if (this.urlDraft.trim().length > 0) void this.importFromUrlText(this.urlDraft); })
@@ -1958,9 +2119,11 @@ struct Index {
         Row({ space: 10 }) {
           Button('返回', { type: ButtonType.Capsule }).height(45).layoutWeight(1)
             .fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
+            .hoverEffect(HoverEffect.Highlight)
             .onClick((): void => { this.urlInputVisible = false; this.urlError = ''; })
           Button('下载并保存', { type: ButtonType.Capsule }).height(45).layoutWeight(2)
-            .backgroundColor('#006674').fontColor(Color.White)
+            .backgroundColor(CLASHIC_BRAND).fontColor(CLASHIC_BRAND_ON)
+            .hoverEffect(HoverEffect.Scale)
             .enabled(this.urlDraft.trim().length > 0 && this.profileImportAvailable())
             .onClick((): void => { void this.importFromUrlText(this.urlDraft); })
         }.width('100%')
@@ -1972,113 +2135,201 @@ struct Index {
     }.width('100%').padding({ left: 20, right: 20, top: 6, bottom: 22 }).alignItems(HorizontalAlign.Start)
   }
 
-  build() {
-    Tabs({ barPosition: BarPosition.End, controller: this.tabsController }) {
-      TabContent() {
-        Scroll() {
-          Column({ space: 14 }) {
-            this.PageTitle('CLASHIC')
-            this.ConnectionCard()
-            if (this.vpnPhase === 'reported-active' || this.requestedNodeId !== '' || this.activeNodeId !== '') {
-              this.ProxyNodeCard()
-            }
+  @Builder
+  ConnectionPageContent() {
+    Scroll() {
+      Column({ space: 16 }) {
+        this.PageTitle('CLASHIC', this.breakpoint === 'sm' ? '' : 'mutsumi v1.0.0 · 代理与连接控制台')
+        if (this.breakpoint === 'lg') {
+          Row({ space: 16 }) {
+            Column({ space: 16 }) {
+              this.ConnectionCard()
+              this.ConnectionModeCard()
+            }.layoutWeight(7)
+            Column({ space: 16 }) {
+              if (this.showProxyNodeCard()) {
+                this.ProxyNodeCard()
+              }
+              this.CurrentProfileCard()
+            }.layoutWeight(5)
+          }.width('100%').alignItems(VerticalAlign.Top)
+        } else if (this.breakpoint === 'md') {
+          this.ConnectionCard()
+          if (this.showProxyNodeCard()) {
+            Row({ space: 14 }) {
+              Column() { this.ProxyNodeCard() }.layoutWeight(1)
+              Column() { this.CurrentProfileCard() }.layoutWeight(1)
+            }.width('100%').alignItems(VerticalAlign.Top)
+          } else {
             this.CurrentProfileCard()
-            this.ConnectionModeCard()
-          }.width('100%').constraintSize({ maxWidth: 612 })
-          .padding({ left: 20, right: 20, top: 13, bottom: 100 })
-        }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
-      }.tabBar(this.TabIcon('连接', $r('sys.symbol.lock_shield'), CONNECTION_TAB))
+          }
+          this.ConnectionModeCard()
+        } else {
+          this.ConnectionCard()
+          if (this.showProxyNodeCard()) {
+            this.ProxyNodeCard()
+          }
+          this.CurrentProfileCard()
+          this.ConnectionModeCard()
+        }
+      }.width('100%').constraintSize({ maxWidth: this.contentMaxWidth() })
+      .padding({
+        left: this.contentHorizontalPadding(),
+        right: this.contentHorizontalPadding(),
+        top: this.breakpoint === 'sm' ? Math.max(14, this.topInset + 8) : Math.max(20, this.topInset + 10),
+        bottom: this.breakpoint === 'sm' ? Math.max(108, this.bottomInset + 92) : Math.max(32, this.bottomInset + 20)
+      })
+    }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+  }
 
-      TabContent() {
-        Scroll() {
-          Column({ space: 14 }) {
-            this.PageTitle('配置')
-            ClashicConfig({
-              profileReady: this.savedProfileReady,
-              saveUnconfirmed: this.saveMayHaveCompleted,
-              loading: this.startupBusy,
-              importEnabled: this.profileImportAvailable(),
-              controlsEnabled: this.configControlsAvailable(),
-              nodeCount: this.nodeCount, groupCount: this.groupCount, ruleCount: this.ruleCount,
-              saveStatus: this.saveStatus,
-              inspectionStatus: this.configStatus,
-              profiles: this.profileList,
-              profileListReady: this.profileListReady,
-              trafficMap: this.trafficMap,
-              onSwitch: (id: string): void => { void this.onProfileSwitch(id); },
-              onDelete: (id: string): void => { void this.onProfileDelete(id); },
-              onImport: (): void => this.openImportSheet(),
-              onAdoptSaved: (): void => { void this.reloadSavedConfig(true); }
-            })
-          }.width('100%').constraintSize({ maxWidth: 612 })
-          .padding({ left: 20, right: 20, top: 13, bottom: 100 })
-        }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
-      }.tabBar(this.TabIcon('配置', $r('sys.symbol.folder'), CONFIG_TAB))
+  @Builder
+  ConfigPageContent() {
+    Scroll() {
+      Column({ space: 14 }) {
+        this.PageTitle('配置')
+        ClashicConfig({
+          profileReady: this.savedProfileReady,
+          saveUnconfirmed: this.saveMayHaveCompleted,
+          loading: this.startupBusy,
+          importEnabled: this.profileImportAvailable(),
+          controlsEnabled: this.configControlsAvailable(),
+          nodeCount: this.nodeCount, groupCount: this.groupCount, ruleCount: this.ruleCount,
+          saveStatus: this.saveStatus,
+          inspectionStatus: this.configStatus,
+          profiles: this.profileList,
+          profileListReady: this.profileListReady,
+          trafficMap: this.trafficMap,
+          onSwitch: (id: string): void => { void this.onProfileSwitch(id); },
+          onDelete: (id: string): void => { void this.onProfileDelete(id); },
+          onImport: (): void => this.openImportSheet(),
+          onAdoptSaved: (): void => { void this.reloadSavedConfig(true); }
+        })
+      }.width('100%').constraintSize({ maxWidth: this.contentMaxWidth() })
+      .padding({
+        left: this.contentHorizontalPadding(),
+        right: this.contentHorizontalPadding(),
+        top: this.breakpoint === 'sm' ? Math.max(14, this.topInset + 8) : Math.max(20, this.topInset + 10),
+        bottom: this.breakpoint === 'sm' ? Math.max(108, this.bottomInset + 92) : Math.max(32, this.bottomInset + 20)
+      })
+    }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+  }
 
-      TabContent() {
-        Scroll() {
-          Column({ space: 14 }) {
-            this.PageTitle('节点')
-            ClashicNodes({
-              groups: this.regionGroups,
-              revision: this.regionGroupsVersion,
-              profileReady: this.savedProfileReady,
-              settingsReady: this.regionSettingsReady,
-              settingsBusy: this.regionSettingsBusy || this.configBusy || this.nodeWorkBusy(),
-              editingAllowed: this.connectionSettingsEditable(),
-              status: this.regionSettingsStatus === '已读取本机地区设置。' ? '' : this.regionSettingsStatus,
-              nodeReadings: this.nodeReadings,
-              activeNodeId: this.activeNodeId,
-              activeNodeConfirmed: this.activeNodeConfirmed,
-              activeManualNodeId: this.activeManualNodeId,
-              requestedNodeId: this.requestedNodeId,
-              pendingNodeId: this.pendingNodeId,
-              pendingTestNodeId: this.pendingTestNodeId,
-              batchTesting: this.nodeBatchTesting && !this.nodeBatchTimedOut,
-              batchTotal: this.nodeBatchTotal,
-              selectionAllowed: this.nodeChoiceAvailable(),
-              testingAllowed: this.nodeProbeAvailable(),
-              nodeStatus: this.nodePageStatus(),
-              manualSelection: !this.panelProfileActive(),
-              onToggle: (id: RegionId, enabled: boolean): void => { void this.updateRegionEnabled(id, enabled); },
-              onImport: (): void => this.openImportSheet(),
-              onSelectNode: (id: string): void => { void this.changeNode(NODE_SELECT, id); },
-              onTestNode: (id: string): void => { void this.changeNode(NODE_PROBE, id); },
-              onTestAll: (): void => { void this.changeNode(NODE_PROBE_ALL, ''); },
-              onRestoreAutomatic: (): void => { void this.changeNode(NODE_AUTOMATIC, ''); }
-            })
-          }.width('100%').constraintSize({ maxWidth: 612 })
-          .padding({ left: 20, right: 20, top: 13, bottom: 100 })
-        }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
-      }.tabBar(this.TabIcon('节点', $r('sys.symbol.list_bullet'), NODES_TAB))
+  @Builder
+  NodesPageContent() {
+    Scroll() {
+      Column({ space: 14 }) {
+        this.PageTitle('节点')
+        ClashicNodes({
+          groups: this.regionGroups,
+          revision: this.regionGroupsVersion,
+          profileReady: this.savedProfileReady,
+          settingsReady: this.regionSettingsReady,
+          settingsBusy: this.regionSettingsBusy || this.configBusy || this.nodeWorkBusy(),
+          editingAllowed: this.connectionSettingsEditable(),
+          status: this.regionSettingsStatus === '已读取本机地区设置。' ? '' : this.regionSettingsStatus,
+          nodeReadings: this.nodeReadings,
+          activeNodeId: this.activeNodeId,
+          activeNodeConfirmed: this.activeNodeConfirmed,
+          activeManualNodeId: this.activeManualNodeId,
+          requestedNodeId: this.requestedNodeId,
+          pendingNodeId: this.pendingNodeId,
+          pendingTestNodeId: this.pendingTestNodeId,
+          batchTesting: this.nodeBatchTesting && !this.nodeBatchTimedOut,
+          batchTotal: this.nodeBatchTotal,
+          selectionAllowed: this.nodeChoiceAvailable(),
+          testingAllowed: this.nodeProbeAvailable(),
+          nodeStatus: this.nodePageStatus(),
+          manualSelection: !this.panelProfileActive(),
+          onToggle: (id: RegionId, enabled: boolean): void => { void this.updateRegionEnabled(id, enabled); },
+          onImport: (): void => this.openImportSheet(),
+          onSelectNode: (id: string): void => { void this.changeNode(NODE_SELECT, id); },
+          onTestNode: (id: string): void => { void this.changeNode(NODE_PROBE, id); },
+          onTestAll: (): void => { void this.changeNode(NODE_PROBE_ALL, ''); },
+          onRestoreAutomatic: (): void => { void this.changeNode(NODE_AUTOMATIC, ''); }
+        })
+      }.width('100%').constraintSize({ maxWidth: this.contentMaxWidth() })
+      .padding({
+        left: this.contentHorizontalPadding(),
+        right: this.contentHorizontalPadding(),
+        top: this.breakpoint === 'sm' ? Math.max(14, this.topInset + 8) : Math.max(20, this.topInset + 10),
+        bottom: this.breakpoint === 'sm' ? Math.max(108, this.bottomInset + 92) : Math.max(32, this.bottomInset + 20)
+      })
+    }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+  }
 
-      TabContent() {
-        Scroll() {
-          Column({ space: 14 }) {
-            this.PageTitle('设置')
-            ClashicSettings({
-              logLevel: this.coreSettings.logLevel,
-              ipv6: this.coreSettings.ipv6,
-              unifiedDelay: this.coreSettings.unifiedDelay,
-              tcpConcurrent: this.coreSettings.tcpConcurrent,
-              ready: this.coreSettingsReady,
-              busy: this.coreSettingsBusy,
-              status: this.coreSettingsStatus,
-              onChange: (next: CoreSettings): void => { void this.updateCoreSettings(next); }
-            })
-          }.width('100%').constraintSize({ maxWidth: 612 })
-          .padding({ left: 20, right: 20, top: 13, bottom: 100 })
-        }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
-      }.tabBar(this.TabIcon('设置', $r('sys.symbol.gearshape'), SETTINGS_TAB))
+  @Builder
+  SettingsPageContent() {
+    Scroll() {
+      Column({ space: 14 }) {
+        this.PageTitle('设置')
+        ClashicSettings({
+          logLevel: this.coreSettings.logLevel,
+          ipv6: this.coreSettings.ipv6,
+          unifiedDelay: this.coreSettings.unifiedDelay,
+          tcpConcurrent: this.coreSettings.tcpConcurrent,
+          ready: this.coreSettingsReady,
+          busy: this.coreSettingsBusy,
+          status: this.coreSettingsStatus,
+          onChange: (next: CoreSettings): void => { void this.updateCoreSettings(next); }
+        })
+      }.width('100%').constraintSize({ maxWidth: this.contentMaxWidth() })
+      .padding({
+        left: this.contentHorizontalPadding(),
+        right: this.contentHorizontalPadding(),
+        top: this.breakpoint === 'sm' ? Math.max(14, this.topInset + 8) : Math.max(20, this.topInset + 10),
+        bottom: this.breakpoint === 'sm' ? Math.max(108, this.bottomInset + 92) : Math.max(32, this.bottomInset + 20)
+      })
+    }.width('100%').height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+  }
+
+  build() {
+    Stack() {
+      this.AmbientBackdrop()
+
+      if (this.breakpoint === 'sm') {
+        Tabs({ barPosition: BarPosition.End, index: this.currentTab, controller: this.tabsController }) {
+          TabContent() { this.ConnectionPageContent() }
+            .tabBar(this.TabIcon('连接', $r('sys.symbol.lock_shield'), CONNECTION_TAB))
+          TabContent() { this.ConfigPageContent() }
+            .tabBar(this.TabIcon('配置', $r('sys.symbol.folder'), CONFIG_TAB))
+          TabContent() { this.NodesPageContent() }
+            .tabBar(this.TabIcon('节点', $r('sys.symbol.list_bullet'), NODES_TAB))
+          TabContent() { this.SettingsPageContent() }
+            .tabBar(this.TabIcon('设置', $r('sys.symbol.gearshape'), SETTINGS_TAB))
+        }
+        .width('100%').height('100%').backgroundColor(Color.Transparent)
+        .barMode(BarMode.Fixed).barHeight(60).barOverlap(true)
+        .barFloatingStyle({
+          barSideMargin: 18,
+          barBottomMargin: Math.max(12, this.bottomInset),
+          systemMaterial: this.tabMaterial
+        })
+        .onChange((index: number) => { this.currentTab = index; })
+      } else {
+        Row() {
+          this.SideNavigation()
+          Stack() {
+            if (this.currentTab === CONNECTION_TAB) {
+              this.ConnectionPageContent()
+            } else if (this.currentTab === CONFIG_TAB) {
+              this.ConfigPageContent()
+            } else if (this.currentTab === NODES_TAB) {
+              this.NodesPageContent()
+            } else {
+              this.SettingsPageContent()
+            }
+          }.layoutWeight(1).height('100%')
+        }.width('100%').height('100%')
+      }
     }
-    .width('100%').height('100%').backgroundColor(CLASHIC_CANVAS)
-    .barMode(BarMode.Fixed).barHeight(60).barOverlap(true)
-    .barFloatingStyle({ barSideMargin: 20, barBottomMargin: 12, systemMaterial: this.tabMaterial })
-    .onChange((index: number) => { this.currentTab = index; })
+    .width('100%').height('100%')
     .bindSheet($$this.importSheetVisible, this.ImportSheet(), {
-      height: SheetSize.FIT_CONTENT, preferType: SheetType.BOTTOM, showClose: true,
+      height: SheetSize.FIT_CONTENT,
+      preferType: this.breakpoint === 'sm' ? SheetType.BOTTOM : SheetType.CENTER,
+      showClose: true,
       keyboardAvoidMode: SheetKeyboardAvoidMode.TRANSLATE_AND_RESIZE,
-      title: { title: '导入配置' }, backgroundColor: CLASHIC_CARD,
+      title: { title: '导入配置' },
+      backgroundColor: CLASHIC_CARD,
       onWillDisappear: (): void => { this.importSheetClosing = true; },
       onDisappear: (): void => this.afterImportSheet()
     })

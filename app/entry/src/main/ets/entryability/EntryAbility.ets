@@ -19,16 +19,61 @@ import { window } from '@kit.ArkUI';
 import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
 import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
 import { stopVpnKeepAliveNow } from '../vpn/VpnKeepAlive';
+import {
+  CLASHIC_BOTTOM_INSET_KEY,
+  CLASHIC_BP_KEY,
+  CLASHIC_TOP_INSET_KEY,
+  resolveBreakpoint
+} from '../pages/ClashicTheme';
 
 const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
+  private mainWindow: window.Window | undefined;
+  private uiContextReady: boolean = false;
+
+  private updateBreakpoint(widthPx: number): void {
+    const widthVp = this.toVp(widthPx);
+    if (widthVp > 0) {
+      AppStorage.setOrCreate(CLASHIC_BP_KEY, resolveBreakpoint(widthVp));
+    }
+  }
+
+  private toVp(px: number): number {
+    try {
+      if (this.mainWindow && this.uiContextReady) {
+        return this.mainWindow.getUIContext().px2vp(px);
+      }
+    } catch (_) {
+    }
+    return px / 3;
+  }
+
+  private updateAvoidAreas(): void {
+    if (!this.mainWindow) {
+      return;
+    }
+    try {
+      const sysArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const topVp = Math.max(0, this.toVp(sysArea.topRect.height));
+      const bottomVp = Math.max(0, this.toVp(navArea.bottomRect.height));
+      AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, topVp);
+      AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, bottomVp);
+    } catch (err) {
+      hilog.warn(DOMAIN, 'testTag', 'Failed to read avoid area. Cause: %{public}s', JSON.stringify(err));
+    }
+  }
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
       hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
     }
+    AppStorage.setOrCreate(CLASHIC_BP_KEY, 'sm');
+    AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, 0);
+    AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, 0);
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
   }
 
@@ -38,20 +83,60 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    // Main window is created, set main page for this ability
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
+    windowStage.getMainWindow((err, win) => {
+      if (!err.code && win) {
+        this.mainWindow = win;
+        try {
+          win.setWindowLayoutFullScreen(true);
+        } catch (fsErr) {
+          hilog.warn(DOMAIN, 'testTag', 'setWindowLayoutFullScreen skipped. Cause: %{public}s', JSON.stringify(fsErr));
+        }
+        try {
+          const rect = win.getWindowProperties().windowRect;
+          this.updateBreakpoint(rect.width);
+        } catch (_) {
+        }
+        try {
+          win.on('windowSizeChange', (size: window.Size) => {
+            this.updateBreakpoint(size.width);
+            this.updateAvoidAreas();
+          });
+          win.on('avoidAreaChange', () => {
+            this.updateAvoidAreas();
+          });
+        } catch (_) {
+        }
+      }
+    });
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
         return;
       }
+      this.uiContextReady = true;
+      if (this.mainWindow) {
+        try {
+          this.updateBreakpoint(this.mainWindow.getWindowProperties().windowRect.width);
+        } catch (_) {
+        }
+        this.updateAvoidAreas();
+      }
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
     });
   }
 
   onWindowStageDestroy(): void {
-    // Main window is destroyed, release UI related resources
+    if (this.mainWindow) {
+      try {
+        this.mainWindow.off('windowSizeChange');
+        this.mainWindow.off('avoidAreaChange');
+      } catch (_) {
+      }
+      this.mainWindow = undefined;
+    }
+    this.uiContextReady = false;
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
   }
 
@@ -62,7 +147,6 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    // Ability has back to background
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
   }
 }

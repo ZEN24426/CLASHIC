@@ -1,5 +1,4 @@
-import { CLASHIC_BRAND, CLASHIC_CARD, CLASHIC_LINE, CLASHIC_MUTED, CLASHIC_SECONDARY, CLASHIC_TEXT,
-  CLASHIC_TINT } from './ClashicTheme';
+import { CLASHIC_BRAND, CLASHIC_BRAND_ON, CLASHIC_CARD, CLASHIC_LINE, CLASHIC_MUTED, CLASHIC_RADIUS_CARD, CLASHIC_RADIUS_CONTROL, CLASHIC_RADIUS_INNER, CLASHIC_SECONDARY, CLASHIC_SURFACE_BORDER, CLASHIC_TEXT, CLASHIC_TINT } from './ClashicTheme';
 import type { SubscriptionProfile, TrafficInfo } from '../subscription/ProfileModel';
 
 @Component
@@ -112,12 +111,12 @@ export struct ClashicConfig {
         }
         Column({ space: 4 }) {
           Button('切换', { type: ButtonType.Normal })
-            .height(32).borderRadius(8).padding({ left: 12, right: 12 })
+            .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 })
             .fontSize(12).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
             .enabled(this.controlsEnabled && !profile.active)
             .onClick((): void => { this.onSwitch(profile.id); })
           Button('删除', { type: ButtonType.Normal })
-            .height(32).borderRadius(8).padding({ left: 12, right: 12 })
+            .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 })
             .fontSize(12).fontColor(CLASHIC_MUTED).backgroundColor(CLASHIC_TINT)
             .enabled(this.controlsEnabled)
             .onClick((): void => { this.onDelete(profile.id); })
@@ -134,7 +133,7 @@ export struct ClashicConfig {
           Text(this.trafficExpireText(profile)).fontSize(13).fontColor(CLASHIC_TEXT)
         }.layoutWeight(2).alignItems(HorizontalAlign.Start)
       }.width('100%')
-    }.width('100%').padding(12).borderRadius(12).backgroundColor(CLASHIC_TINT)
+    }.width('100%').padding(12).borderRadius(CLASHIC_RADIUS_INNER).backgroundColor(CLASHIC_TINT)
   }
 
   build() {
@@ -149,7 +148,7 @@ export struct ClashicConfig {
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           if (this.profileReady) {
             Button('重新导入', { type: ButtonType.Normal })
-              .height(44).borderRadius(12).padding({ left: 12, right: 12 })
+              .height(44).borderRadius(CLASHIC_RADIUS_CONTROL).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 })
               .fontSize(14).fontWeight(FontWeight.Medium).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
               .enabled(this.importEnabled).onClick((): void => { this.onImport(); })
           }
@@ -162,20 +161,20 @@ export struct ClashicConfig {
             this.metric('策略组', this.groupCount)
             Divider().vertical(true).height(30).color(CLASHIC_LINE)
             this.metric('规则', this.ruleCount)
-          }.width('100%').padding({ top: 12, bottom: 12 }).borderRadius(12).backgroundColor(CLASHIC_TINT)
+          }.width('100%').padding({ top: 12, bottom: 12 }).borderRadius(CLASHIC_RADIUS_INNER).backgroundColor(CLASHIC_TINT)
         } else if (this.saveUnconfirmed) {
           Button('核验并采用已保存配置', { type: ButtonType.Normal })
-            .width('100%').height(44).borderRadius(12)
+            .width('100%').height(44).borderRadius(CLASHIC_RADIUS_CONTROL).hoverEffect(HoverEffect.Highlight)
             .fontSize(14).fontWeight(FontWeight.Medium).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
             .enabled(this.importEnabled).onClick((): void => { this.onAdoptSaved(); })
           Button('重新导入配置', { type: ButtonType.Normal })
-            .width('100%').height(44).borderRadius(12)
+            .width('100%').height(44).borderRadius(CLASHIC_RADIUS_CONTROL).hoverEffect(HoverEffect.Highlight)
             .fontSize(14).fontWeight(FontWeight.Medium).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
             .enabled(this.importEnabled).onClick((): void => { this.onImport(); })
         } else {
           Button('导入配置', { type: ButtonType.Normal })
-            .width('100%').height(48).borderRadius(12)
-            .fontSize(16).fontWeight(FontWeight.Bold).fontColor(Color.White).backgroundColor('#006674')
+            .width('100%').height(48).borderRadius(CLASHIC_RADIUS_CONTROL).hoverEffect(HoverEffect.Highlight)
+            .fontSize(16).fontWeight(FontWeight.Bold).fontColor(CLASHIC_BRAND_ON).backgroundColor(CLASHIC_BRAND)
             .enabled(this.importEnabled).onClick((): void => { this.onImport(); })
         }
 
@@ -190,7 +189,7 @@ export struct ClashicConfig {
         if (this.inspectionStatus !== '') {
           Text(this.inspectionStatus).width('100%').fontSize(13).lineHeight(20).fontColor(CLASHIC_SECONDARY)
         }
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(20).backgroundColor(CLASHIC_CARD)
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(CLASHIC_RADIUS_CARD).backgroundColor(CLASHIC_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
 
       if (this.profileListReady && this.profiles.length > 0) {
         Column({ space: 8 }) {

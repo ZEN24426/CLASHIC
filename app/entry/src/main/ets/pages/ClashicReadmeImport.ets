@@ -3,7 +3,7 @@ import type { PanelType } from '../subscription/ProfileModel';
 import { discoverReadmeSites, ReadmeSite } from '../subscription/ReadmeDiscovery';
 import { ReadmeSubscription, requestReadmeSubscription } from '../subscription/ReadmePanel';
 import { readmeNetwork, readmeUrlParser } from '../subscription/ReadmeSubscriptionNetwork';
-import { CLASHIC_BRAND, CLASHIC_CANVAS, CLASHIC_SECONDARY, CLASHIC_TEXT, CLASHIC_TINT } from './ClashicTheme';
+import { CLASHIC_BRAND, CLASHIC_CANVAS, CLASHIC_SECONDARY, CLASHIC_TEXT, CLASHIC_TINT, CLASHIC_BRAND_ON, CLASHIC_RADIUS_INNER } from './ClashicTheme';
 
 @Component
 export struct ClashicReadmeImport {
@@ -148,7 +148,7 @@ export struct ClashicReadmeImport {
   @Builder
   PrimaryButton(label: string, available: () => boolean, action: () => void) {
     Button(label, { type: ButtonType.Capsule }).height(45).layoutWeight(2)
-      .fontColor(Color.White).backgroundColor(CLASHIC_BRAND).enabled(available()).onClick(action)
+      .fontColor(CLASHIC_BRAND_ON).backgroundColor(CLASHIC_BRAND).enabled(available()).onClick(action)
   }
 
   @Builder
@@ -180,19 +180,19 @@ export struct ClashicReadmeImport {
               Text(account.email).fontSize(12).fontColor(CLASHIC_SECONDARY)
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             Button('查询', { type: ButtonType.Normal })
-              .height(32).borderRadius(8).padding({ left: 12, right: 12 }).fontSize(12)
+              .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 }).fontSize(12)
               .fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
               .enabled(!this.busy && this.canImport)
               .accessibilityText(`查询已保存的账号 ${account.email}`)
               .onClick((): void => { void this.queryAccount(account); })
             Button('删除', { type: ButtonType.Normal })
-              .height(32).borderRadius(8).padding({ left: 12, right: 12 }).fontSize(12)
+              .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 }).fontSize(12)
               .fontColor(CLASHIC_SECONDARY).backgroundColor(CLASHIC_TINT)
               .enabled(!this.busy)
               .accessibilityText(`删除已保存的账号 ${account.email}`)
               .onClick((): void => { this.onRemoveAccount(account.origin); })
           }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 })
-          .borderRadius(12).backgroundColor(CLASHIC_CANVAS)
+          .borderRadius(CLASHIC_RADIUS_INNER).backgroundColor(CLASHIC_CANVAS)
         }, (account: ReadmePanelAccount): string => account.origin)
       }.width('100%')
     }
@@ -208,7 +208,7 @@ export struct ClashicReadmeImport {
                   .fontSize(13).fontColor(CLASHIC_SECONDARY)
               }.width('100%')
             }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: 12, right: 12 })
-              .borderRadius(12).backgroundColor(CLASHIC_CANVAS).enabled(!this.busy && this.canImport)
+              .borderRadius(CLASHIC_RADIUS_INNER).backgroundColor(CLASHIC_CANVAS).enabled(!this.busy && this.canImport)
               .onClick((): void => this.selectSite(site))
           }, (site: ReadmeSite): string => site.origin)
         }.width('100%')

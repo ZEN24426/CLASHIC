@@ -1,7 +1,5 @@
 import { NamedNode, RegionGroup, RegionId } from '../subscription/RegionGroups';
-import {
-  CLASHIC_BRAND, CLASHIC_CARD, CLASHIC_LINE, CLASHIC_MUTED, CLASHIC_SECONDARY, CLASHIC_TEXT, CLASHIC_TINT
-} from './ClashicTheme';
+import { CLASHIC_BRAND, CLASHIC_CARD, CLASHIC_LINE, CLASHIC_MUTED, CLASHIC_SECONDARY, CLASHIC_TEXT, CLASHIC_TINT, CLASHIC_RADIUS_CARD, CLASHIC_RADIUS_CONTROL, CLASHIC_SURFACE_BORDER } from './ClashicTheme';
 
 export type ClashicNodeReadingState = 'untested' | 'testing' | 'measured' | 'unreachable' | 'disabled';
 
@@ -183,7 +181,7 @@ export struct ClashicNodes {
         .onClick((): void => this.onImport())
     }
     .width('100%').padding({ left: 20, right: 20, top: 28, bottom: 28 })
-    .backgroundColor(CLASHIC_CARD).borderRadius(20)
+    .backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
   }
 
   @Builder
@@ -228,7 +226,7 @@ export struct ClashicNodes {
         .accessibilityDescription('为所有已启用的节点测速')
         .onClick((): void => { if (this.canTestAll()) this.onTestAll(); })
       }.width('100%')
-    }.width('100%').padding(14).backgroundColor(CLASHIC_CARD).borderRadius(20)
+    }.width('100%').padding(14).backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
   }
 
   @Builder
@@ -263,7 +261,7 @@ export struct ClashicNodes {
           .enabled(this.canChangeSelection())
           .onClick((): void => { if (this.canChangeSelection()) this.onRestoreAutomatic(); })
       }
-    }.width('100%').padding(16).backgroundColor(CLASHIC_CARD).borderRadius(20)
+    }.width('100%').padding(16).backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -346,7 +344,7 @@ export struct ClashicNodes {
           }, (node: NamedNode): string => node.id)
         }
         .width('100%').padding({ left: 14, right: 14, top: 4, bottom: 4 })
-        .backgroundColor(CLASHIC_TINT).borderRadius(12)
+        .backgroundColor(CLASHIC_TINT).borderRadius(CLASHIC_RADIUS_CONTROL).hoverEffect(HoverEffect.Highlight)
       }
     }.width('100%').padding({ bottom: this.expandedRegion === group.id ? 8 : 0 })
   }
@@ -367,7 +365,7 @@ export struct ClashicNodes {
           .onClick((): void => { this.latencyLimit += LATENCY_PAGE_SIZE; })
       }
     }.width('100%').padding({ left: 14, right: 14, top: 4, bottom: 4 })
-    .backgroundColor(CLASHIC_CARD).borderRadius(20)
+    .backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
   }
 
   build() {
@@ -403,7 +401,7 @@ export struct ClashicNodes {
                 }
               }.width('100%')
             }, (group: RegionGroup): string => `${this.revision}:${group.id}:${group.enabled}:${this.settingsReady}`)
-          }.width('100%').backgroundColor(CLASHIC_CARD).borderRadius(20)
+          }.width('100%').backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
         }
 
         if (this.settingsBusy || this.status.length > 0) {

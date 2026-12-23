@@ -1,6 +1,6 @@
 import { CoreLogLevel, CoreSettings, isCoreLogLevel } from '../subscription/CoreSettingsOverlay';
 import { CLASHIC_BRAND, CLASHIC_CARD, CLASHIC_LINE, CLASHIC_MUTED, CLASHIC_SECONDARY, CLASHIC_TEXT,
-  CLASHIC_TINT } from './ClashicTheme';
+  CLASHIC_TINT, CLASHIC_RADIUS_CARD, CLASHIC_SURFACE_BORDER } from './ClashicTheme';
 
 const LOG_LEVELS: string[] = ['debug', 'info', 'warning', 'error', 'silent'];
 const LOG_LEVEL_LABELS: Record<string, string> = {
@@ -61,7 +61,7 @@ export struct ClashicSettings {
         Text('内核设置').fontSize(17).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT)
         Text('以下设置会在每次连接时合并进订阅配置，仅调整内核行为；连接期间的修改在下次连接后生效。')
           .fontSize(14).fontColor(CLASHIC_SECONDARY)
-      }.width('100%').padding(16).backgroundColor(CLASHIC_CARD).borderRadius(20).alignItems(HorizontalAlign.Start)
+      }.width('100%').padding(16).backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER }).alignItems(HorizontalAlign.Start)
 
       Column({ space: 12 }) {
         Text('日志级别').fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT)
@@ -77,7 +77,7 @@ export struct ClashicSettings {
               .onClick((): void => this.chooseLogLevel(level))
           }, (level: string): string => level)
         }.width('100%')
-      }.width('100%').padding(16).backgroundColor(CLASHIC_CARD).borderRadius(20).alignItems(HorizontalAlign.Start)
+      }.width('100%').padding(16).backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER }).alignItems(HorizontalAlign.Start)
 
       Column() {
         this.ToggleRow('统一延迟', '节点测速同时计算 TCP 握手与请求响应，取较长者，显示的延迟更接近实际体验。',
@@ -85,7 +85,7 @@ export struct ClashicSettings {
         Divider().color(CLASHIC_LINE)
         this.ToggleRow('TCP 并发', '连接节点时并发尝试其全部地址，采用最先成功的连接。',
           this.tcpConcurrent, (value: boolean): void => this.setTcpConcurrent(value))
-      }.width('100%').backgroundColor(CLASHIC_CARD).borderRadius(20)
+      }.width('100%').backgroundColor(CLASHIC_CARD).borderRadius(CLASHIC_RADIUS_CARD).border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
 
       if (this.busy) {
         Row({ space: 8 }) {

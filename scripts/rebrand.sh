@@ -27,9 +27,9 @@ EXT = {".cj", ".c", ".h", ".ets", ".ts", ".mjs", ".js", ".json", ".json5", ".tom
        ".ps1", ".psm1", ".go", ".mod", ".sum", ".h.in", ""}
 # 顺序即优先级：先专名/长串，后通用词
 MAP = [
-    ("org.example.mihomoharbornova", "org.clashic.app"),
-    ("org.example.mihomoharbor", "org.clashic.app"),
-    ("org.example.miaomeng.harbor", "org.clashic.app"),
+    ("org.example.mihomoharbornova", "tgw.clashic.mutsumi"),
+    ("org.example.mihomoharbor", "tgw.clashic.mutsumi"),
+    ("org.example.miaomeng.harbor", "tgw.clashic.mutsumi"),
     ("HarborGoSocketProbe", "ClashicSocketProbe"),
     ("mihomoharbor_app", "clashic_app"),
     # 首轮漏了小写裸串，harbor->clashic 先跑会把 package 拼成 mihomoclashic
