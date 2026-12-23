@@ -24,5 +24,5 @@ mutsumi_schema = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_schema" }
 # QuicTLS C 桥 + OpenSSL 运行库。链接面同样是生成物。
 [target.x86_64-unknown-linux-gnu]
 # <<<CLASHIC-LINK-BEGIN>>> 本块由 scripts/sync-deps.sh 生成，机器相关（换机或换内核指向后重跑）
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/usr/lib -L/home/zen/MiaoMeng/wt-clashic-v1/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/wt-clashic-v1/third_party/quictls"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/usr/lib -L/home/zen/MiaoMeng/CLASHIC/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/CLASHIC/third_party/quictls"
 # <<<CLASHIC-LINK-END>>>
