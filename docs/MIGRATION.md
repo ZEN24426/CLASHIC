@@ -1,7 +1,7 @@
 # Harbor → CLASHIC 迁移记录
 
-口径：本工程基于**冻结内核** `mutsumi v1.0.0-rc1`（提交 `1f9237b`），以只读 worktree
-`/home/zen/MiaoMeng/mutsumi-rc1` 接入；内核指向只在 `adapter/kernel.path` 一处，
+口径：本工程基于**冻结内核** `mutsumi v1.0.0`（提交 `55db8fa`），只读接入
+`/home/zen/MiaoMeng/mutsumi`（tag `v1.0.0`）；内核指向只在 `adapter/kernel.path` 一处，
 `cjpm.toml` 的依赖块与链接块由 `scripts/sync-deps.sh` 生成，不要手改。
 
 ## 1. 源 → 目标映射
@@ -12,7 +12,7 @@
 | `/home/zen/MihomoHarbor/app-cj` | `app-cj/` | 仓颉侧逻辑：订阅、内核接口层 `kernel_api`、测试套件 |
 | `/home/zen/MiaoMeng/harbor-core-cj` | `core/` | Linux 内核宿主：Unix socket JSON IPC，可执行 `clashiccore` |
 | `/home/zen/MiaoMeng/harbor-ohos`（同 `mm-workspace/projects/harbor-ohos`） | `native/` | OHOS 侧 `@C` 动态库壳，导出 38 个 C ABI 符号 |
-| 新增（无来源） | `adapter/` | 唯一指向 rc1 的薄适配层：生命周期、环境映射、配置硬闸、冻结面自述 |
+| 新增（无来源） | `adapter/` | 唯一指向 v1.0.0 的薄适配层：生命周期、环境映射、配置硬闸、冻结面自述 |
 | 新增（无来源） | `scripts/` | `sync-deps.sh`、`verify-bridge.sh`、`rebrand.sh` |
 | 新增（无来源） | `third_party/quictls/` | QuicTLS C 桥源 + host/OHOS 两枚 `libquictlsbridge.so` |
 
@@ -56,7 +56,7 @@ CLI `harbor`→`clashic`、`clashic-host.py`、单元 `harbor.service`→`clashi
 - `docs/mutsumi-ohos-gaps.md`、`docs/notes/*`、`app/tools/vpn-bridge/*` 里指向
   `/home/zen/MihomoHarbor`、`/home/zen/MiaoMeng/third_party`、`research/ohclash` 的**取证出处**——
   那些是别的工作树的绝对路径，删掉会让结论失去可核对性。
-- `adapter/kernel.path` 与三份 `cjpm.toml` 生成块里的 `/home/zen/MiaoMeng/mutsumi-rc1/...`：**目录名不是品牌**，
+- `adapter/kernel.path` 与三份 `cjpm.toml` 生成块里的 `/home/zen/MiaoMeng/mutsumi/...`：**目录名不是品牌**，
   是内核快照的实际落点；换机时改 `kernel.path` 一行再跑 `scripts/sync-deps.sh`。
 - `rawfile/licenses/*.txt` 的上游许可文件名（OHClash / Clash-Meta / chacha / go-lzo 等）：
   `README.txt` 已重写，说明哪些仍适用、哪些只是旧 Go 核心的留档。
@@ -65,12 +65,12 @@ CLI `harbor`→`clashic`、`clashic-host.py`、单元 `harbor.service`→`clashi
 
 | 目标 | 命令 | 结果 |
 | --- | --- | --- |
-| 适配层 | `cd adapter && cjpm build` | success ⇒ `target/release/clashic_adapter/libclashic_adapter.a`（仅 1 条 rc1 侧 deprecated 警告） |
+| 适配层 | `cd adapter && cjpm build` | success ⇒ `target/release/clashic_adapter/libclashic_adapter.a`（内核侧 deprecated 警告属上游冻结面） |
 | Linux 内核宿主 | `cd core && cjpm build` | success ⇒ `core/target/release/bin/main`（26,173,432 B，ELF x86-64 PIE） |
 | 运行时链接 | `LD_LIBRARY_PATH=<SDK>/runtime/lib/linux_x86_64_cjnative ./core/target/release/bin/main <sock>` | 可执行；`libssl.so.4`/`libcrypto.so.4`/`libquictlsbridge.so` 全部解析成功（缺 `LD_LIBRARY_PATH` 时 `libcangjie-runtime.so`/`libboundscheck.so` not found，systemd 单元由 `app/tools/linux-host/clashic` 写入 `Environment=LD_LIBRARY_PATH=`） |
 | 仓颉应用侧测试 | `cd app-cj && cjpm test` | TOTAL 141 / PASSED 141 / FAILED 0 / SKIPPED 0 |
 | QuicTLS 桥符号面 | `sh scripts/verify-bridge.sh` | `BRIDGE: OK … 声明 15 个 qh_tls_*｜host 导出 15（缺 0，x86-64）｜ohos 导出 15（缺 0，AArch64）｜桥源 232 行` |
-| 内核隔离 | `git -C /home/zen/MiaoMeng/mutsumi-rc1 status --porcelain` | 空；rc1 树内无 `target/`、无 `.so`（cjpm 产物全落 CLASHIC 侧） |
+| 内核隔离 | `git -C /home/zen/MiaoMeng/mutsumi status --porcelain` | 空；v1.0.0 树内无 `target/`、无 `.so`（cjpm 产物全落 CLASHIC 侧） |
 
 ## 5. 卡点与待办
 
@@ -81,4 +81,4 @@ CLI `harbor`→`clashic`、`clashic-host.py`、单元 `harbor.service`→`clashi
 3. 签名与真机：AGC 调试证书/Profile 材料不在本仓，HAP 打包与设备安装链路未验。
 4. `native/`、`core/` 的 OHOS 面待 1、2 就位后复跑；`app/`（ArkTS/Hvigor）需 DevEco 才能验。
 5. 合入 `perf/wave3` 之后：改 `adapter/kernel.path` → `scripts/sync-deps.sh` → `scripts/verify-bridge.sh`
-   → 复跑 `docs/mutsumi-ohos-gaps.md` 的 文件:行 锚点（文档结论全部钉在 rc1 上，切指即作废）。
+   → 复跑 `docs/mutsumi-ohos-gaps.md` 的 文件:行 锚点（文档结论钉在 v1.0.0 上，切指需复核）。

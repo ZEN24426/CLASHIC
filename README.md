@@ -3,7 +3,7 @@
 **Clash In Cangjie** —— 纯仓颉客户端：ArkTS UI + VPN 扩展 + 仓颉内核宿主，
 代理能力全部由 [mutsumi](https://github.com/ZEN24426/mutsumi) 内核提供。
 
-内核接入面钉在**冻结版本** `v1.0.0-rc1`（提交 `1f9237b`）：指向只在 `adapter/kernel.path` 一处，
+内核接入面钉在**冻结版本** `v1.0.0`（提交 `55db8fa`）：指向只在 `adapter/kernel.path` 一处，
 换内核改这一行再跑 `scripts/sync-deps.sh`。缺口与最小改动规格见
 [`docs/mutsumi-ohos-gaps.md`](docs/mutsumi-ohos-gaps.md)，迁移与清洗记录见
 [`docs/MIGRATION.md`](docs/MIGRATION.md)。
@@ -34,7 +34,7 @@ sh app/tools/linux-host/build-core.sh        # 落 build-linux/clashic-core
 
 ## 当前状态
 
-- 已通：适配层/内核宿主编译链接、仓颉应用侧 141 项测试、桥符号面 15/15 双向对齐、rc1 树零污染。
+- 已通：适配层/内核宿主编译链接、仓颉应用侧 141 项测试、桥符号面 15/15 双向对齐、v1.0.0 内核树零污染。
 - 未通（卡点，非代码缺陷）：`native/` 的 OHOS 交叉编译缺 **aarch64-linux-ohos 的仓颉运行时**，
   且本机无 DevEco native SDK / `hdc` / 签名材料 ⇒ HAP 打包与真机链路待验。详见 `docs/MIGRATION.md` §5。
 

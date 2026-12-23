@@ -1,13 +1,13 @@
 package clashic_adapter.kernel
 
-// 冻结面账：CLASHIC 的适配代码是照着 v1.0.0-rc1 的实测形态写的。
+// 冻结面账：CLASHIC 的适配代码是照着 mutsumi v1.0.0 正式版的实测形态写的。
 // 换内核指向后本文件的断言必须先复验，否则旧结论会静默失效（docs/mutsumi-ohos-gaps.md §6）。
 
 public class KernelFrozenFace {
-    // 冻结提交：tag v1.0.0-rc1
-    public static let Commit: String = "1f9237b4a82a034be7b869a9c01703b68b8a6893"
-    public static let CommitShort: String = "1f9237b"
-    public static let Tag: String = "v1.0.0-rc1"
+    // 冻结提交：tag v1.0.0
+    public static let Commit: String = "55db8fa100db4b253849e8fce553c7778b98d6c9"
+    public static let CommitShort: String = "55db8fa"
+    public static let Tag: String = "v1.0.0"
     // 9 模块均为 cjc-version 1.0.6 / output-type static / -O2，无 [target.*] 段。
     public static let CjcVersion: String = "1.0.6"
     public static let Modules: Array<String> = [
@@ -48,7 +48,7 @@ public class KernelFrozenFace {
         "P-1", "P-2",
         "N-1", "N-3", "N-4", "N-6", "N-7",
     ]
-    // 内核收尾日志里仍带旧引擎名（mutsumi-rc1 mortis_ctl/hub/executor/executor.cj:615），
-    // 那是冻结面不得改 => 客户端一律按 IPC 结构化字段判定，禁止按日志文案匹配。
+    // 内核收尾日志仍可能带旧引擎名，那是冻结面不得改 => 客户端一律按 IPC 结构化字段判定，
+    // 禁止按日志文案匹配。
     public static let LogTextIsFrozen: Bool = true
 }

@@ -54,9 +54,13 @@ public class GateReport {
 // GatePolicy：Linux 宿主允许自建 /dev/net/tun；OHOS 只接受外部 fd。
 public class GatePolicy {
     public let OnDevice: Bool
+    // ForceTunDisable：宿主会在 Start 的 options 里把 tun.enable 强制改写为 false
+    // （OHOS 侧由适配层显式关闭，避免 ApplyConfig 打开 /dev/net/tun）。
+    public let ForceTunDisable: Bool
 
-    public init(onDevice!: Bool = true) {
+    public init(onDevice!: Bool = true, forceTunDisable!: Bool = false) {
         OnDevice = onDevice
+        ForceTunDisable = forceTunDisable
     }
 }
 
@@ -132,8 +136,13 @@ public func gateConfig(text: String, policy: GatePolicy): GateReport {
                         "TUN fd 由适配层独占注入（attachTun），配置里再给一份会造成两条路径互相覆盖（G-2）"))
                 }
                 if (k == "enable" && v == "true" && policy.OnDevice) {
-                    report.Findings.add(GateFinding(FindingKind.Reject, k, lineNo,
-                        "设备侧 tun.enable=true 会让 ApplyConfig 去 open /dev/net/tun；必须置 false，fd 走 attachTun（§1.1）"))
+                    if (policy.ForceTunDisable) {
+                        report.Findings.add(GateFinding(FindingKind.Warn, k, lineNo,
+                            "tun.enable=true 将在启动 options 中被强制改写为 false；fd 只走 attachTun（§1.1）"))
+                    } else {
+                        report.Findings.add(GateFinding(FindingKind.Reject, k, lineNo,
+                            "设备侧 tun.enable=true 会让 ApplyConfig 去 open /dev/net/tun；必须置 false，fd 走 attachTun（§1.1）"))
+                    }
                 }
                 if ((k == "mtu" || k == "address" || k == "dns") && v != "") {
                     report.Findings.add(GateFinding(FindingKind.Warn, k, lineNo,

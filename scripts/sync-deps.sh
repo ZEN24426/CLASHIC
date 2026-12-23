@@ -3,7 +3,7 @@
 #
 # 合入 perf/wave3 后的操作：改 adapter/kernel.path 一行（或同行前缀赋 CLASHIC_KERNEL_ROOT），
 # 跑本脚本，然后必须复跑 scripts/verify-bridge.sh 与 docs/mutsumi-ohos-gaps.md §1.1/§2.1 的文件:行锚点
-# ——文档里所有结论都钉在 v1.0.0-rc1 上，切指即作废。
+# ——文档里结论钉在 v1.0.0 上，切指需复核。
 #
 #   --check   只校验现盘与真值源是否一致，不写文件（构建脚本据此拒绝带旧指向编译）
 set -eu

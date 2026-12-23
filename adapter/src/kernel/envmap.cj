@@ -4,7 +4,7 @@ import std.env.getVariable
 import std.collection.HashMap
 
 // 环境变量映射：CLASHIC_* -> 内核实际读的 CLASH_*。
-// 内核侧的变量名是冻结面（mutsumi-rc1 mortis_ctl/hub/entry/entry.cj:87-103 的 fromEnv），
+// 内核侧的变量名是冻结面（mutsumi v1.0.0 mortis_ctl/hub/entry/entry.cj 的 fromEnv），
 // 客户端不得要求内核改名，故在此单点做翻译。
 public class EnvOverride {
     public let ClientKey: String

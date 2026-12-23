@@ -6,11 +6,9 @@ package clashiccore
 // CLASHIC/docs/nova/socket-doc.md 与 app/research/ohclash/native/core/method.go。
 
 import std.collection.{ArrayList, HashMap}
-import std.convert.*
 import std.fs
 import std.net.{UnixSocket, UnixSocketAddress}
 import std.sync.Mutex
-import std.time.*
 
 import mutsumi_base.common.context
 import mutsumi_base.common.io
@@ -20,17 +18,19 @@ import mutsumi_base.common.observable
 import mutsumi_base.common.utils
 import mortis_ctl.config
 import mutsumi_contract.constant
-import mortis_ctl.hub
-import mortis_ctl.hub.executor
 import mortis_ctl.hub.route
 import mutsumi_log.log
 import mutsumi_core.tunnel
 import mutsumi_core.tunnel.statistic
 import mutsumi_outbound.adapter.outboundgroup
+import clashic_adapter.kernel.{GatePolicy, KernelInstance}
 
 let maxFrame: Int64 = 64 * 1024 * 1024
+let hostPolicy = GatePolicy(onDevice: false)
 var homeDir = ""
 var cfgOpt: Option<config.Config> = None
+var cfgText: String = ""
+var kernel: Option<KernelInstance> = None
 var initialized = false
 var running = false
 var testURL = "https://www.gstatic.com/generate_204"
@@ -209,8 +209,13 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
             return (initialized, "", "")
         case "initClash" =>
             homeDir = strOf(args.get("home-dir"))
-            let _ = config.Init(homeDir)
             constant.Path.SetHomeDir(homeDir)
+            constant.Path.SetConfig("${homeDir}/config.yaml")
+            let _ = config.Init(homeDir)
+            match (kernel) {
+                case Some(k) => k.rebindHome(homeDir)
+                case None => kernel = Some(KernelInstance(homeDir))
+            }
             initialized = true
             return (true, "", "")
         case "validateConfig" =>
@@ -229,7 +234,12 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
         case "startListener" =>
             return (startListener(), "", "")
         case "stopListener" =>
-            executor.Shutdown()
+            if (let Some(k) <- kernel) {
+                let receipt = k.stop(timeoutMs: 5000)
+                if (!receipt.Ok) {
+                    log.Errorln("clashic-core: stopListener unverified: ${receipt.Error}")
+                }
+            }
             running = false
             return (true, "", "")
         case "shutdown" =>
@@ -237,10 +247,16 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
                 log.UnSubscribe(sub)
                 logSub = None
             }
-            executor.Shutdown()
+            if (let Some(k) <- kernel) {
+                let receipt = k.stop(timeoutMs: 5000)
+                if (!receipt.Ok) {
+                    log.Errorln("clashic-core: shutdown unverified: ${receipt.Error}")
+                }
+            }
             running = false
             initialized = false
             cfgOpt = None
+            cfgText = ""
             return (true, "", "")
         case "forceGc" =>
             return (true, "", "")
@@ -328,25 +344,60 @@ func setupConfig(args: HashMap<String, Any>): String {
             return msg
         }
         cfgOpt = fallback
+        // "{}" 解码到 DefaultRawConfig 与 ParseRawConfig(DefaultRawConfig()) 同值；
+        // 内核走 EmbedController 时只接受字节，不能用空字节（空字节会去读原坏文件）。
+        cfgText = "{}"
         if (running) {
-            hub.ApplyConfig(fallback.getOrThrow())
+            if (let Some(k) <- kernel) {
+                if (let Some(e) <- k.reload(cfgText, hostPolicy)) {
+                    log.Errorln("clashic-core: fallback reload failed: ${e.message}")
+                }
+            }
         }
         return msg
     }
     cfgOpt = cfg
+    cfgText = String.fromUtf8(buf)
     if (running) {
-        hub.ApplyConfig(cfg.getOrThrow())
+        if (let Some(k) <- kernel) {
+            if (let Some(e) <- k.reload(cfgText, hostPolicy)) {
+                return e.message
+            }
+        }
     }
     return ""
 }
 
 func startListener(): Bool {
-    if (let Some(cfg) <- cfgOpt) {
-        running = true
-        hub.ApplyConfig(cfg)
+    if (cfgOpt.isNone()) {
+        return false
+    }
+    let k = match (kernel) {
+        case Some(x) => x
+        case None =>
+            if (homeDir == "") {
+                log.Errorln("clashic-core: startListener before initClash")
+                return false
+            }
+            let created = KernelInstance(homeDir)
+            kernel = Some(created)
+            created
+    }
+    if (running) {
+        if (let Some(e) <- k.reload(cfgText, hostPolicy)) {
+            log.Errorln("clashic-core: reload on startListener failed: ${e.message}")
+            return false
+        }
         return true
     }
-    return false
+    let receipt = k.start(cfgText, hostPolicy)
+    if (!receipt.Ok) {
+        log.Errorln("clashic-core: start failed: ${receipt.Error}")
+        running = false
+        return false
+    }
+    running = true
+    return true
 }
 
 func proxiesJSON(): Any {

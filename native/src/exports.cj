@@ -19,11 +19,9 @@ import mutsumi_base.common.utils.{AnyMapGet, AnyMapLen, IsAnyMap, NewUInt16Range
 import mutsumi_schema.common.yaml
 import mortis_ctl.config
 import mutsumi_contract.constant
-import mortis_ctl.hub
-import mortis_ctl.hub.executor
-import mutsumi_inbound.listener
 import mutsumi_log.log
 import mutsumi_core.tunnel
+import clashic_adapter.kernel.{GatePolicy, KernelInstance, StartOptions}
 
 @C
 foreign func free(p: CString): Unit
@@ -36,6 +34,9 @@ var epochV: UInt64 = 0
 var launched: Bool = false
 var tunErrorV: String = ""
 var homeDirV: String = ""
+var tunFdV: Int32 = -1
+var kernel: Option<KernelInstance> = None
+let kernelMux = Mutex()
 var nodeManual: String = ""
 var nodeRestore: String = ""
 let nodeStateMutex = Mutex()
@@ -261,12 +262,20 @@ func configPathOf(home: String): String {
     return "${home}/config.yaml"
 }
 
-func controllerAddr(): String {
-    let (cfgOpt, _) = executor.ParseWithPath(configPathOf(homeDirV))
-    if (let Some(cfg) <- cfgOpt) {
-        return cfg.Controller.ExternalController
+func kernelFor(home: String): KernelInstance {
+    kernelMux.lock()
+    var out: Option<KernelInstance> = None
+    match (kernel) {
+        case Some(x) =>
+            x.rebindHome(home)
+            out = Some(x)
+        case None =>
+            let n = KernelInstance(home, hardenSandbox: true)
+            kernel = Some(n)
+            out = Some(n)
     }
-    return ""
+    kernelMux.unlock()
+    return out.getOrThrow()
 }
 
 func launchCore(home: String, secret: String): String {
@@ -276,7 +285,13 @@ func launchCore(home: String, secret: String): String {
     if (let Some(e) <- config.Init(home)) {
         return "config directory error: ${e.message}"
     }
-    let (cfgOpt, perr) = executor.ParseWithPath(path)
+    var buf: Array<Byte> = Array<Byte>(0, repeat: 0)
+    try {
+        buf = fs.File.readFrom(path)
+    } catch (e: Exception) {
+        return "parse config error: ${e.message}"
+    }
+    let (cfgOpt, perr) = config.Parse(buf)
     if (perr.isSome()) {
         return "parse config error: ${perr.getOrThrow().message}"
     }
@@ -284,10 +299,15 @@ func launchCore(home: String, secret: String): String {
         return "config not found: ${path}"
     }
     let cfg = cfgOpt.getOrThrow()
-    cfg.Controller.Secret = secret
-    // OHOS：TUN 由 StartTunWithFd 在收到 VPN fd 后启动，禁止 ApplyConfig 打开本地设备
-    cfg.General.Inbound.Tun.Enable = false
-    hub.ApplyConfig(cfg)
+    let k = kernelFor(home)
+    // OHOS 沙箱：tun.enable 由启动 options 强制置 false（fd 只走 attachTun），
+    // 同时保持 netfilter/TUN auto-setup 总闸关闭（KernelInstance hardenSandbox=true）。
+    let policy = GatePolicy(onDevice: true, forceTunDisable: true)
+    let options = StartOptions(overrideSecret: true, secret: secret, forceTunDisable: true)
+    let receipt = k.start(String.fromUtf8(buf), policy, options: options)
+    if (!receipt.Ok) {
+        return "start core error: ${receipt.Error}"
+    }
     homeDirV = home
     // 等待外部控制器可连通（Clashic ArkTS UI 依赖本地 REST）
     let addr = cfg.Controller.ExternalController
@@ -308,6 +328,11 @@ func launchCore(home: String, secret: String): String {
                 sleep(Duration.millisecond * 100)
             }
         }
+        let stopReceipt = k.stop(timeoutMs: 3000)
+        if (!stopReceipt.Ok) {
+            log.Warnln("clashic: stop after unreachable controller unverified: ${stopReceipt.Error}")
+        }
+        homeDirV = ""
         return "external controller is unreachable: ${addr}"
     }
     return ""
@@ -376,17 +401,51 @@ public func ClashicStartTunAtEpoch(fd: Int32, epoch: UInt64): Int32 {
         st.unlock()
         return 0
     }
-    let err = listener.StartTunWithFd(fd, tunnel.Tunnel)
-    if (err.isSome()) {
+    var kOpt: Option<KernelInstance> = None
+    if (let Some(x) <- kernel) {
+        kOpt = Some(x)
+    }
+    if (kOpt.isNone()) {
         let _ = unsafe { close(fd) }
         st.lock()
-        tunErrorV = err.getOrThrow().message
+        tunErrorV = "native core is not initialized"
         st.unlock()
         return 0
     }
+    let k = kOpt.getOrThrow()
+    let err = k.attachTun(fd)
+    if (let Some(e) <- err) {
+        // 旧 TUN 若已被适配层停掉（attachedFd 不再等于旧记账），旧 fd 也可安全关闭。
+        let cur = k.attachedFd()
+        var oldToClose: Int32 = -1
+        st.lock()
+        if (tunFdV >= 0 && tunFdV != cur) {
+            oldToClose = tunFdV
+            tunFdV = -1
+        }
+        st.unlock()
+        if (oldToClose >= 0) {
+            let _ = unsafe { close(oldToClose) }
+        }
+        let _ = unsafe { close(fd) }
+        st.lock()
+        tunErrorV = e.message
+        st.unlock()
+        return 0
+    }
+    // attachTun 成功：旧引擎已 StopTunAndWait 证毕，旧副本 fd 现在可以安全关闭。
+    var oldToClose: Int32 = -1
     st.lock()
+    let old = tunFdV
+    if (old >= 0 && old != fd) {
+        oldToClose = old
+    }
+    tunFdV = fd
     tunErrorV = ""
     st.unlock()
+    if (oldToClose >= 0) {
+        let _ = unsafe { close(oldToClose) }
+    }
     return 1
 }
 
@@ -419,13 +478,32 @@ public func ClashicStopChecked(epoch: UInt64, timeoutMs: UInt32): Int32 {
     if (!ok) {
         return 2
     }
-    listener.Cleanup()
-    executor.Shutdown()
+    var kOpt: Option<KernelInstance> = None
+    if (let Some(x) <- kernel) {
+        kOpt = Some(x)
+    }
+    if (kOpt.isNone()) {
+        return 2
+    }
+    let receipt = kOpt.getOrThrow().stop(timeoutMs: Int64(timeoutMs))
+    if (!receipt.Ok) {
+        st.lock()
+        tunErrorV = receipt.Error
+        st.unlock()
+        return 1
+    }
+    var oldFd: Int32 = -1
     st.lock()
+    oldFd = tunFdV
+    tunFdV = -1
     launched = false
     tunErrorV = ""
     homeDirV = ""
     st.unlock()
+    // TUN 读纤程已被 StopTunAndWait 证明退出 => 关闭本次会话消费的副本 fd。
+    if (oldFd >= 0) {
+        let _ = unsafe { close(oldFd) }
+    }
     return 0
 }
 
