@@ -187,6 +187,30 @@ export class ProfileRegistry implements ProfileStore {
     return await this.writeIndex(newIndex);
   }
 
+  async updateProfile(id: string, content: Uint8Array, traffic: TrafficInfo | undefined): Promise<boolean> {
+    if (!validProfileId(id)) return false;
+    if (!(content instanceof Uint8Array) || content.length === 0 || content.length > MAX_SAVED_PROFILE_BYTES) {
+      return false;
+    }
+    const index = await this.readIndex();
+    const meta = index.profiles.find((p: ProfileMetadata): boolean => p.id === id);
+    if (meta === undefined) return false;
+    const storageKey = deriveStorageKey(id);
+    const vault = this.vaultFor(storageKey);
+    const result = await vault.save(content);
+    if (result.status !== 'saved') return false;
+    const newIndex = cloneIndex(index);
+    for (const p of newIndex.profiles) {
+      if (p.id === id) {
+        if (traffic !== undefined) p.traffic = traffic;
+        p.updatedAt = Date.now();
+        p.revision = meta.revision + 1;
+        break;
+      }
+    }
+    return await this.writeIndex(newIndex);
+  }
+
   async begin(profileId: string): Promise<ProfileSnapshot> {
     if (!validProfileId(profileId)) throw new Error('profile registry unavailable');
     const index = await this.readIndex();

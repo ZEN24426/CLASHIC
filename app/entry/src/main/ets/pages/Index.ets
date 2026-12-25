@@ -23,6 +23,7 @@ import { ProfileMigration } from '../subscription/ProfileMigration';
 import { NO_HEALTH_GROUP, healthGroupOf, validInspection } from '../subscription/InspectionShape';
 import { SavedProfileInspection } from '../subscription/SavedProfileInspection';
 import { SubscriptionDownloader } from '../subscription/SubscriptionDownloader';
+import { refreshSubscriptionProfile, RefreshDownloadOutcome, RefreshProfileRef, RefreshSaveOutcome, RefreshTrafficLike } from '../subscription/SubscriptionRefreshWorkflow';
 import { TrafficInfoParser } from '../subscription/TrafficInfoParser';
 import type { SubscriptionProfile, TrafficInfo, PanelType } from '../subscription/ProfileModel';
 import { RegionId, RegionGroup, NamedNode, groupNodes } from '../subscription/RegionGroups';
@@ -177,6 +178,7 @@ struct Index {
   private readmeAccountStore: ReadmeAccountStore | undefined;
   @State private readmeAccounts: ReadmePanelAccount[] = [];
   @State private trafficMap: Record<string, TrafficInfo | undefined> = {};
+  @State private refreshingProfileId: string = '';
   private selfCheckDone: boolean = false;
 
   aboutToAppear(): void {
@@ -417,6 +419,57 @@ struct Index {
       try { await lock.release(); } catch (_) { /* best effort */ }
     }
     if (!saved) console.error('vpn vault mirror was not saved');
+  }
+
+  private async onProfileRefresh(id: string): Promise<void> {
+    const manager = this.profileManager;
+    const downloader = this.subscriptionDownloader;
+    if (manager === undefined || downloader === undefined) return;
+    if (this.refreshingProfileId !== '' || this.configBusy) return;
+    const generation = this.pageGeneration;
+    this.configBusy = true;
+    this.refreshingProfileId = id;
+    this.saveStatus = '正在刷新订阅……';
+    let message = '刷新失败，已保留旧配置。';
+    try {
+      const outcome = await refreshSubscriptionProfile(id, {
+        getProfile: async (profileId: string): Promise<RefreshProfileRef | undefined> => {
+          const list = await manager.listConfigs();
+          const found = list.find((p): boolean => p.id === profileId);
+          return found === undefined ? undefined : { id: found.id, url: found.url, active: found.active };
+        },
+        download: async (url: string): Promise<RefreshDownloadOutcome> => {
+          return await downloader.download(url, true);
+        },
+        saveRefreshed: async (
+          profileId: string,
+          data: Uint8Array,
+          traffic: RefreshTrafficLike | undefined
+        ): Promise<RefreshSaveOutcome> => {
+          return await manager.refreshConfig(profileId, data, traffic);
+        },
+        mirrorActiveToVault: async (): Promise<void> => {
+          await this.mirrorActiveProfileToVpnVault();
+        },
+        reloadDisplay: async (): Promise<void> => {
+          if (!this.pageActive || this.pageGeneration !== generation) return;
+          await this.refreshProfileList();
+          await this.loadActiveForDisplay();
+        }
+      });
+      if (!this.pageActive || this.pageGeneration !== generation) return;
+      message = outcome.message;
+    } catch (error) {
+      console.error(`profile refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+      message = `刷新失败，已保留旧配置：${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      this.refreshingProfileId = '';
+      this.configBusy = false;
+      if (this.pageActive && this.pageGeneration === generation) {
+        this.saveStatus = message;
+        this.updateVpnPanel();
+      }
+    }
   }
 
   private async onProfileSwitch(id: string): Promise<void> {
@@ -2120,8 +2173,10 @@ struct Index {
           profiles: this.profileList,
           profileListReady: this.profileListReady,
           trafficMap: this.trafficMap,
+          refreshingId: this.refreshingProfileId,
           onSwitch: (id: string): void => { void this.onProfileSwitch(id); },
           onDelete: (id: string): void => { void this.onProfileDelete(id); },
+          onRefresh: (id: string): void => { void this.onProfileRefresh(id); },
           onImport: (): void => this.openImportSheet(),
           onAdoptSaved: (): void => { void this.reloadSavedConfig(true); }
         })

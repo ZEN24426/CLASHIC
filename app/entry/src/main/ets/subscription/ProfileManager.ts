@@ -10,6 +10,10 @@ import {
 import { MAX_SAVED_PROFILE_BYTES } from '../vault/VaultTransaction';
 
 export type ImportResult = { status: 'saved' | 'too-large' | 'invalid-content' | 'storage-full' | 'uncertain'; id?: string };
+export type RefreshConfigResult = {
+  status: 'updated' | 'not-found' | 'no-url' | 'too-large' | 'invalid-content' | 'save-failed';
+  wasActive?: boolean;
+};
 export type SwitchResult = { status: 'switched' | 'vpn-connected' | 'not-found' };
 export type DeleteResult = { status: 'deleted' | 'protected' | 'not-found' };
 
@@ -97,5 +101,23 @@ export class ProfileManager {
 
   async refreshTraffic(id: string, traffic: TrafficInfo | undefined): Promise<boolean> {
     return await this.registry.setTraffic(id, traffic);
+  }
+
+  async refreshConfig(id: string, content: Uint8Array, traffic: TrafficInfo | undefined): Promise<RefreshConfigResult> {
+    try {
+      const existing = await this.registry.get(id);
+      if (existing === undefined) return { status: 'not-found' };
+      const trimmedUrl = existing.url.trim();
+      if (!trimmedUrl.startsWith('https://') && !trimmedUrl.startsWith('http://')) {
+        return { status: 'no-url' };
+      }
+      const outcome = await this.inspection.inspect(this.makeAdapters(content), MAX_SAVED_PROFILE_BYTES);
+      if (outcome.status === 'too-large') return { status: 'too-large' };
+      if (outcome.status !== 'checked' || outcome.value === undefined) return { status: 'invalid-content' };
+      if (outcome.value.code === 0) return { status: 'invalid-content' };
+      const ok = await this.registry.updateProfile(id, content, traffic);
+      if (!ok) return { status: 'save-failed' };
+      return { status: 'updated', wasActive: existing.active };
+    } finally { content.fill(0); }
   }
 }

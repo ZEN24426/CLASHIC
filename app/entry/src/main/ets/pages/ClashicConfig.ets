@@ -16,8 +16,10 @@ export struct ClashicConfig {
   @Prop profiles: SubscriptionProfile[] = [];
   @Prop profileListReady: boolean = false;
   @Prop trafficMap: Record<string, TrafficInfo | undefined> = {};
+  @Prop refreshingId: string = '';
   onSwitch: (id: string) => void = (_: string): void => {};
   onDelete: (id: string) => void = (_: string): void => {};
+  onRefresh: (id: string) => void = (_: string): void => {};
   onImport: () => void = (): void => {};
   onAdoptSaved: () => void = (): void => {};
 
@@ -89,6 +91,23 @@ export struct ClashicConfig {
     return traffic.expire * 1000 < Date.now() ? `${text}（已过期）` : text;
   }
 
+  private canRefreshProfile(profile: SubscriptionProfile): boolean {
+    const trimmed: string = profile.url.trim();
+    return trimmed.startsWith('https://') || trimmed.startsWith('http://');
+  }
+
+  private profileSubtitle(profile: SubscriptionProfile): string {
+    if (!Number.isFinite(profile.updatedAt) || profile.updatedAt <= 0) {
+      return profile.panelType;
+    }
+    const date = new Date(profile.updatedAt);
+    const mm = (date.getMonth() + 1).toString().padStart(2, '0');
+    const dd = date.getDate().toString().padStart(2, '0');
+    const hh = date.getHours().toString().padStart(2, '0');
+    const min = date.getMinutes().toString().padStart(2, '0');
+    return `${profile.panelType} · 更新于 ${mm}-${dd} ${hh}:${min}`;
+  }
+
   @Builder
   ProfileListItem(profile: SubscriptionProfile) {
     Column({ space: 8 }) {
@@ -100,7 +119,7 @@ export struct ClashicConfig {
             }
             Text(profile.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT)
           }
-          Text(profile.panelType).fontSize(12).fontColor(CLASHIC_SECONDARY)
+          Text(this.profileSubtitle(profile)).fontSize(12).fontColor(CLASHIC_SECONDARY)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (this.trafficRingVisible(profile)) {
           Stack() {
@@ -110,15 +129,22 @@ export struct ClashicConfig {
           }
         }
         Column({ space: 4 }) {
+          if (this.canRefreshProfile(profile)) {
+            Button(this.refreshingId === profile.id ? '刷新中' : '刷新', { type: ButtonType.Normal })
+              .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 })
+              .fontSize(12).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
+              .enabled(this.controlsEnabled && this.refreshingId === '')
+              .onClick((): void => { this.onRefresh(profile.id); })
+          }
           Button('切换', { type: ButtonType.Normal })
             .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 })
             .fontSize(12).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
-            .enabled(this.controlsEnabled && !profile.active)
+            .enabled(this.controlsEnabled && !profile.active && this.refreshingId === '')
             .onClick((): void => { this.onSwitch(profile.id); })
           Button('删除', { type: ButtonType.Normal })
             .height(32).borderRadius(10).hoverEffect(HoverEffect.Highlight).padding({ left: 12, right: 12 })
             .fontSize(12).fontColor(CLASHIC_MUTED).backgroundColor(CLASHIC_TINT)
-            .enabled(this.controlsEnabled)
+            .enabled(this.controlsEnabled && this.refreshingId === '')
             .onClick((): void => { this.onDelete(profile.id); })
         }
       }.width('100%')
