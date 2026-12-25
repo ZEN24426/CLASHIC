@@ -8,13 +8,13 @@ set_target_properties(clashic_core PROPERTIES
   IMPORTED_NO_SONAME TRUE)
 add_library(clashic_core_info SHARED clashic_core_info.c core_stop_napi.c core_lifecycle_napi.c core_stop_epoch.c core_tun_napi.c core_restricted_tun_napi.c core_tun_fd.c core_launch_napi.c core_bundle_napi.c core_plan_napi.c core_rule_fetch_napi.c core_health_napi.c core_node_disable_napi.c core_node_runtime_napi.c)
 target_include_directories(clashic_core_info PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${OHOS_ARCH})
-target_link_libraries(clashic_core_info PRIVATE libace_napi.z.so clashic_core dl)
+target_link_libraries(clashic_core_info PRIVATE libace_napi.z.so libhilog_ndk.z.so clashic_core dl)
 set_target_properties(clashic_core_info PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
 
 # The inspection bridge has no direct dependency on the Go core. It loads the
 # same signed libclashic_core.so lazily after the user requests inspection.
 add_library(clashic_config_inspection SHARED config_inspection.c node_names_napi.c clashic_vault_lock.c clashic_vault_temp.c)
-target_link_libraries(clashic_config_inspection PRIVATE libace_napi.z.so dl)
+target_link_libraries(clashic_config_inspection PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
 set_target_properties(clashic_config_inspection PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
 
 
