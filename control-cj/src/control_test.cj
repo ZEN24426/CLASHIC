@@ -45,8 +45,15 @@ class MockVpnAdapter <: VpnRuntimeAdapter {
     public var reloadCalls: ArrayList<String> = ArrayList<String>()
     public var running: Bool = false
     public var active: Option<String> = None
+    public var discardedRunIds: ArrayList<Int64> = ArrayList<Int64>()
+    public var discardedFds: ArrayList<Int32> = ArrayList<Int32>()
 
     public init() {}
+
+    public func discardTun(runId: Int64, tunFd: Int32): Unit {
+        this.discardedRunIds.add(runId)
+        this.discardedFds.add(tunFd)
+    }
 
     public func supportsHotReload(): Bool {
         return this.hotReloadSupported
@@ -447,5 +454,131 @@ public class ControlPlaneTest {
         @Assert(!bad.ok)
         @Assert(bad.error.getOrThrow().code == "IMPORT_UNRECOGNIZED")
         @Assert(bad.error.getOrThrow().detail.contains("prefix=totally-not"))
+    }
+
+    @TestCase
+    public func testVpnSubStagesRunIdAndDiscardStaleTun() {
+        let adapter = MockVpnAdapter()
+        let sm = VpnSessionMachine(adapter)
+
+        // Happy path: Idle -> PreparingVpn -> TunReady -> CoreStarting -> Running
+        let r1 = sm.beginStart("p1")
+        @Assert(r1 == 1)
+        @Assert(sm.state == VpnSessionState.PreparingVpn)
+        @Assert(sm.deriveState() == VpnSessionState.PreparingVpn)
+
+        let tun1 = sm.markTunReady(r1, 42i32)
+        @Assert(tun1.ok)
+        @Assert(sm.state == VpnSessionState.TunReady)
+
+        let cs1 = sm.markCoreStarting(r1)
+        @Assert(cs1.ok)
+        @Assert(sm.state == VpnSessionState.CoreStarting)
+
+        let done1 = sm.completeCoreStart(r1, "p1")
+        @Assert(done1.ok)
+        @Assert(sm.state == VpnSessionState.Running)
+        @Assert(sm.deriveState() == VpnSessionState.Running)
+
+        // Cancel/start a newer runId while old runId arrives late with a TUN fd
+        let r2 = sm.beginStart("p2")
+        @Assert(r2 > r1)
+        let _ = sm.stop()
+        let staleTun = sm.markTunReady(r2, 99i32)
+        @Assert(!staleTun.ok)
+        @Assert(staleTun.discardedStaleTun)
+        @Assert(staleTun.error.getOrThrow().code == "VPN_STALE_RUN_DISCARDED")
+        @Assert(adapter.discardedRunIds.size == 1)
+        @Assert(adapter.discardedRunIds[0] == r2)
+        @Assert(adapter.discardedFds[0] == 99i32)
+
+        // Switch failure with keepSelectionOnFailure=true keeps user intent while rolling back runtime
+        let _ = sm.start("healthy")
+        adapter.failStartProfile = "broken-target"
+        let swRes = sm.switchProfile("broken-target", autoRollback: true, keepSelectionOnFailure: true)
+        @Assert(!swRes.ok)
+        @Assert(swRes.rolledBack)
+        @Assert(sm.state == VpnSessionState.Running)
+        @Assert(sm.activeProfileId.getOrThrow() == "healthy")
+        @Assert(sm.selectedProfileId.getOrThrow() == "broken-target")
+    }
+
+    @TestCase
+    public func testRefreshAcceptRaceGuardZeroOverwrite() {
+        let transport = MockHttpTransport()
+        let vault = ProfileVault(MemoryStorageBackend())
+        let engine = SubscriptionEngine(transport)
+
+        let oldYaml = "mixed-port: 7890\nproxies:\n  - name: old\n    type: direct\nrules:\n  - MATCH,DIRECT\n"
+        let newYaml = "mixed-port: 7890\nproxies:\n  - name: new\n    type: direct\nrules:\n  - MATCH,DIRECT\n"
+        let _ = vault.saveProfile("p1", "Main", oldYaml.toArray(), sourceUrl: "https://sub.example.com/v1")
+        transport.register("https://sub.example.com/v1", HttpResponse(200, newYaml.toArray()))
+
+        // 1) Deleted in flight -> aborted
+        let _ = vault.saveProfile("p-del", "Temp", oldYaml.toArray(), sourceUrl: "https://sub.example.com/v1")
+        let _ = vault.deleteProfile("p-del")
+        let delGuard = engine.refreshProfile(
+            vault, "p-del", "Temp", "https://sub.example.com/v1",
+            expectedSourceUrl: Some("https://sub.example.com/v1"),
+            expectedRevision: Some(1)
+        )
+        @Assert(!delGuard.ok)
+        @Assert(delGuard.error.getOrThrow().code == "SUB_REFRESH_STALE_ABORTED")
+        @Assert(vault.readProfile("p-del").isNone())
+
+        // 2) sourceUrl changed in flight -> aborted, old content untouched
+        let _ = vault.updateMetadata("p1", sourceUrl: Some("https://sub.example.com/v2"))
+        let urlGuard = engine.refreshProfile(
+            vault, "p1", "Main", "https://sub.example.com/v1",
+            expectedSourceUrl: Some("https://sub.example.com/v1"),
+            expectedRevision: Some(1)
+        )
+        @Assert(!urlGuard.ok)
+        @Assert(urlGuard.error.getOrThrow().code == "SUB_REFRESH_STALE_ABORTED")
+        @Assert(vault.readProfileString("p1").getOrThrow() == oldYaml)
+
+        // 3) revision drifted in flight -> aborted, old content untouched
+        let _ = vault.updateMetadata("p1", sourceUrl: Some("https://sub.example.com/v1"), bumpRevision: true)
+        let revGuard = engine.refreshProfile(
+            vault, "p1", "Main", "https://sub.example.com/v1",
+            expectedSourceUrl: Some("https://sub.example.com/v1"),
+            expectedRevision: Some(1)
+        )
+        @Assert(!revGuard.ok)
+        @Assert(revGuard.error.getOrThrow().code == "SUB_REFRESH_STALE_ABORTED")
+        @Assert(vault.readProfileString("p1").getOrThrow() == oldYaml)
+
+        // 4) Matching url + revision -> commits cleanly
+        let okRefresh = engine.refreshProfile(
+            vault, "p1", "Main", "https://sub.example.com/v1",
+            expectedSourceUrl: Some("https://sub.example.com/v1"),
+            expectedRevision: Some(2)
+        )
+        @Assert(okRefresh.ok)
+        @Assert(vault.readProfileString("p1").getOrThrow() == newYaml)
+    }
+
+    @TestCase
+    public func testProxySelectionOptimisticRollbackAndDelayGeneration() {
+        let sel = ProxySelectionState()
+        let _ = sel.optimisticSelect("PROXY", "HK-01")
+        @Assert(sel.getSelected("PROXY").getOrThrow() == "HK-01")
+        sel.confirmSelection("PROXY")
+        @Assert(!sel.hasPendingRollback("PROXY"))
+
+        // Switch twice before confirm, then rollback -> returns to original confirmed node
+        let _ = sel.optimisticSelect("PROXY", "JP-01")
+        let _ = sel.optimisticSelect("PROXY", "US-01")
+        @Assert(sel.getSelected("PROXY").getOrThrow() == "US-01")
+        let reverted = sel.rollbackSelection("PROXY")
+        @Assert(reverted.getOrThrow() == "HK-01")
+        @Assert(sel.getSelected("PROXY").getOrThrow() == "HK-01")
+
+        // Delay test generation cancelation invalidates old probe generation
+        let g1 = sel.nextDelayTestGeneration()
+        @Assert(sel.isDelayTestGenerationCurrent(g1))
+        let g2 = sel.cancelDelayTests()
+        @Assert(!sel.isDelayTestGenerationCurrent(g1))
+        @Assert(sel.isDelayTestGenerationCurrent(g2))
     }
 }

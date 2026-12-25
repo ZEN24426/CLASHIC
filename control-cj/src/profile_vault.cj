@@ -348,6 +348,46 @@ public class ProfileVault {
         return this.metadataMap.get(id)
     }
 
+    /**
+     * FlClash-style optimistic race guard checked immediately before committing a refresh.
+     * Returns None when safe to overwrite; returns a structured ControlError if the profile
+     * was deleted, its sourceUrl changed, or its revision moved while the download was in flight.
+     */
+    public func acceptRefresh(
+        id: String,
+        expectedSourceUrl: Option<String>,
+        expectedRevision: Option<Int64>
+    ): Option<ControlError> {
+        let metaOpt = this.metadataMap.get(id)
+        if (let None <- metaOpt) {
+            return Some(ControlError(
+                "SUB_REFRESH_STALE_ABORTED",
+                "Profile was deleted while refresh was in flight; write aborted",
+                detail: id
+            ))
+        }
+        let meta = metaOpt.getOrThrow()
+        if (let Some(expUrl) <- expectedSourceUrl) {
+            if (meta.sourceUrl != expUrl) {
+                return Some(ControlError(
+                    "SUB_REFRESH_STALE_ABORTED",
+                    "Profile source URL changed while refresh was in flight; write aborted",
+                    detail: "id=${id}, expected=${expUrl}, actual=${meta.sourceUrl}"
+                ))
+            }
+        }
+        if (let Some(expRev) <- expectedRevision) {
+            if (meta.revision != expRev) {
+                return Some(ControlError(
+                    "SUB_REFRESH_STALE_ABORTED",
+                    "Profile revision changed while refresh was in flight; write aborted",
+                    detail: "id=${id}, expectedRev=${expRev}, actualRev=${meta.revision}"
+                ))
+            }
+        }
+        return None
+    }
+
     public func listProfiles(): Array<ProfileMetadata> {
         let out = ArrayList<ProfileMetadata>()
         for (id in this.orderedIds) {

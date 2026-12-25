@@ -379,8 +379,9 @@ public class SubscriptionEngine {
     }
 
     /**
-     * Atomic refresh into ProfileVault.
-     * Guarantees zero overwrite of existing profile content or metadata on ANY failure.
+     * Atomic refresh into ProfileVault with FlClash-style accept() race guard.
+     * Guarantees zero overwrite of existing profile content or metadata on ANY failure,
+     * including deletion, source URL change, or revision drift while in flight.
      */
     public func refreshProfile(
         vault: ProfileVault,
@@ -389,11 +390,23 @@ public class SubscriptionEngine {
         url: String,
         updatedAtMs!: Int64 = 0,
         sourceKind!: String = "subscription",
-        panelType!: String = ""
+        panelType!: String = "",
+        expectedSourceUrl!: Option<String> = None,
+        expectedRevision!: Option<Int64> = None
     ): SubscriptionFetchResult {
         let fetched = this.fetch(url)
         if (!fetched.ok) {
             return fetched
+        }
+        if (expectedSourceUrl.isSome() || expectedRevision.isSome()) {
+            if (let Some(staleErr) <- vault.acceptRefresh(profileId, expectedSourceUrl, expectedRevision)) {
+                return SubscriptionFetchResult(
+                    false,
+                    finalUrl: fetched.finalUrl,
+                    redirectCount: fetched.redirectCount,
+                    error: Some(staleErr)
+                )
+            }
         }
         let saveRes = vault.saveProfile(
             profileId,

@@ -478,7 +478,9 @@ public class ReadmeSubscriptionService {
             meta.sourceUrl,
             updatedAtMs: updatedAtMs,
             sourceKind: meta.sourceKind,
-            panelType: meta.panelType
+            panelType: meta.panelType,
+            expectedSourceUrl: Some(meta.sourceUrl),
+            expectedRevision: Some(meta.revision)
         )
         if (!fetched.ok) {
             return ReadmeImportResult(
