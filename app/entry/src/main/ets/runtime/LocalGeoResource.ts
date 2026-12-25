@@ -2,7 +2,7 @@ import { decodeResourcePlan } from './ResourcePlanBinary.ts';
 import type { GeoRequest, ResourcePlan } from './RestrictedStartWorkflow.ts';
 
 // This local slot is not a URL and is never populated from a subscription.
-const LOCAL_SLOT = [104, 97, 114, 98, 111, 114, 45, 108, 111, 99, 97, 108, 45, 103, 101, 111, 45, 118, 49];
+const LOCAL_SLOT = [99, 108, 97, 115, 104, 105, 99, 45, 108, 111, 99, 97, 108, 45, 103, 101, 111, 45, 118, 49];
 const MAX_GEO_BYTES = 32 * 1024 * 1024;
 
 export interface LocalGeoReader {
