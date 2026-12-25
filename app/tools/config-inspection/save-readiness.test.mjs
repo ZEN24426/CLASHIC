@@ -49,7 +49,7 @@ function pageFixture(options = {}) {
     slice('  private async loadActiveForDisplay(', '  private async importConfigContent(') +
     slice('  private async loadRegionSettings(', '  private async updateRegionEnabled(') +
     slice('  private async updateRegionEnabled(', '  private async checkBytes(') +
-    slice('  private async reloadSavedConfig(', '  private async checkSavedStartPreflight(');
+    slice('  private async reloadSavedConfig(', '  private async inspectConfig(');
   const code = stripTypeScriptTypes(`class Page { ${methods} }`);
   const Page = new Function('NO_HEALTH_GROUP', 'getRegionPreferenceStore', 'invalidateFailedRegionPreferenceStore',
     'groupNodes', 'notifyRegionPreferences', `${code}; return Page;`)(

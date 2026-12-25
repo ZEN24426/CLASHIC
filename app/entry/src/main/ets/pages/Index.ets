@@ -22,7 +22,6 @@ import { ProfileManager } from '../subscription/ProfileManager';
 import { ProfileMigration } from '../subscription/ProfileMigration';
 import { NO_HEALTH_GROUP, healthGroupOf, validInspection } from '../subscription/InspectionShape';
 import { SavedProfileInspection } from '../subscription/SavedProfileInspection';
-import { startPreflightReport, StartPreflightReport } from '../subscription/StartPreflight';
 import { SubscriptionDownloader } from '../subscription/SubscriptionDownloader';
 import { TrafficInfoParser } from '../subscription/TrafficInfoParser';
 import type { SubscriptionProfile, TrafficInfo, PanelType } from '../subscription/ProfileModel';
@@ -203,7 +202,7 @@ struct Index {
     ).catch((): void => {}).finally((): void => {
       if (this.pageActive && this.pageGeneration === generation) {
         this.startupBusy = false;
-        if (!this.regionSettingsReady) this.configStatus = '请在「检查与诊断」中重新载入已保存配置。';
+        if (!this.regionSettingsReady) this.configStatus = '请重新载入已保存配置。';
       }
     });
     if (this.saveMayHaveCompleted) this.saveStatus = '保存状态尚未确认，请重新检查后再操作。';
@@ -904,27 +903,17 @@ struct Index {
     this.vpnStartInFlight = true;
     if (repair) this.vpnSelfRepair.noteRepairProgress();
     this.nodeStatus = '';
-    this.vpnPreparationStatus = '正在检查已保存的配置。';
+    this.vpnPreparationStatus = '正在准备并校验 GEOIP 数据。';
     try {
       let provisioner: GeoDataProvisioner | undefined;
       try {
         const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
         provisioner = getPinnedGeoProvisioner(context.getApplicationContext().filesDir,
           new HarmonyBundledGeoSource(context.resourceManager));
-      } catch (_) { /* report the preparation failure after preflight */ }
-      // Only the read-only pin check may run alongside configuration validation.
-      // Repairing the file or contacting a source requires a successful preflight.
-      const installed = provisioner?.verifyInstalled().catch((): boolean => false);
-      const preflight = await this.checkSavedStartPreflight(generation, this.listenerConsent);
-      if (!isCurrent()) return;
-      if (!preflight.passed) {
-        this.vpnPreparationStatus = preflight.message;
-        return;
-      }
-      this.vpnPreparationStatus = '正在准备并校验 GEOIP 数据。';
+      } catch (_) { /* report the preparation failure below */ }
       let prepared: boolean = false;
       try {
-        prepared = await installed === true;
+        prepared = await provisioner?.verifyInstalled().catch((): boolean => false) === true;
         if (!prepared && provisioner !== undefined && isCurrent()) {
           prepared = await provisioner.ensure() === 'ready';
         }
@@ -1132,7 +1121,7 @@ struct Index {
       case 'reported-active': return this.nodeStartupPending ? 'VPN 已连接，正在检查其余节点。' : '正在使用当前配置转发流量。';
       case 'stopping': return '正在等待 VPN 停止确认；长时间未确认时可强制停止。';
       case 'uncertain': return this.canRetrySessionCheck() ? '暂无法确认本应用的 VPN 是否仍在运行，点按「重新确认连接」可尝试恢复。' : '请点按「请求停止」确认状态，确认后会自动恢复。';
-      case 'unavailable': return '请运行启动前置检查。';
+      case 'unavailable': return '启动不可用，请检查配置与网络后重试。';
       default:
         if (this.startupBusy) return '正在读取配置与本机设置。';
         if (this.saveMayHaveCompleted) return '配置保存状态待确认，请前往配置检查。';
@@ -1230,14 +1219,9 @@ struct Index {
 
   private description(code: number): string {
     switch (code) {
-      case 0: return '文件无法通过结构检查。';
-      case 2: return '包含当前检查范围外的节点字段或类型。';
-      case 3: return '包含当前检查范围外的策略组字段或类型。';
-      case 4: return '包含当前检查范围外的规则类型。';
-      case 5: return '包含规则 provider 或子规则，仍需进一步处理。';
-      case 6: return '存在当前检查无法确认的配置关系。';
-      case 7: return '已完成有限结构检查；其他设置和语义仍未验证。';
-      default: return '仅完成有限检查，配置是否可用尚未验证。';
+      case 0: return '配置 YAML 无法解析，请检查格式。';
+      case 7: return '已完成基础 YAML 解析；配置项由内核运行时生效。';
+      default: return '已完成基础 YAML 解析；部分扩展字段由内核运行时处理。';
     }
   }
 
@@ -1343,46 +1327,6 @@ struct Index {
     } catch (_) {
       if (isCurrent()) this.saveStatus = '暂无法载入已保存的配置。';
     } finally { this.configBusy = false; }
-  }
-
-  /** Offline start preflight over the saved configuration: the same checks
-   * the start path runs before any resource fetch, DNS socket, TUN or network
-   * access, reporting only a fixed stage. It never networks and never starts a
-   * session; it reads the vault under the same lock as saving and clears the
-   * plaintext copy it borrows. */
-  private async checkSavedStartPreflight(generation: number, approved: boolean): Promise<StartPreflightReport> {
-    let report: StartPreflightReport = { passed: false, message: '启动前置检查不可用。' };
-    if (this.profileManager === undefined) return report;
-    let data: Uint8Array | undefined;
-    try {
-      const active = await this.profileManager.getActiveConfig();
-      if (!this.pageActive || this.pageGeneration !== generation) return report;
-      if (active === undefined) {
-        report.message = '没有可用的活动配置，未执行启动前置检查。';
-        return report;
-      }
-      data = await this.profileManager.getContent(active.id);
-      if (!this.pageActive || this.pageGeneration !== generation) return report;
-      if (data === undefined || data.length === 0) {
-        report.message = '没有可解密的配置，未执行启动前置检查。';
-        return report;
-      }
-      report = startPreflightReport(await configInspection.startPreflight(data.buffer, approved), approved);
-    } catch (_) { return { passed: false, message: '启动前置检查失败。' }; }
-    finally { if (data instanceof Uint8Array) data.fill(0); }
-    return report;
-  }
-
-  private async runStartPreflight(): Promise<void> {
-    if (!LOCAL_SAVE_VERIFIED || !this.configControlsAvailable() || !this.listenerConsentReady || this.listenerConsentBusy) return;
-    this.configBusy = true;
-    const generation = this.pageGeneration;
-    try {
-      const report = await this.checkSavedStartPreflight(generation, this.listenerConsent);
-      if (this.pageActive && this.pageGeneration === generation) this.saveStatus = report.message;
-    } finally {
-      this.configBusy = false;
-    }
   }
 
   private async inspectConfig(): Promise<void> {
@@ -1561,12 +1505,6 @@ struct Index {
     } catch (_) { storageOK = false; }
     if (!storageOK && this.pageActive && this.pageGeneration === generation) {
       this.configStatus = '本机存储检查未通过。';
-    }
-    if (this.listenerConsentReady && !this.listenerConsentBusy) {
-      const report = await this.checkSavedStartPreflight(generation, this.listenerConsent);
-      if (!report.passed && this.pageActive && this.pageGeneration === generation) {
-        this.saveStatus = report.message;
-      }
     }
   }
 

@@ -209,127 +209,6 @@ static napi_value Check(napi_env env, napi_callback_info info)
     return promise;
 }
 
-/* Offline start preflight: the same single-flight contract as Check, but the
- * result is a fixed stage only. No configuration content crosses this bridge,
- * and no network, DNS socket, TUN or file is touched by the call itself. */
-typedef struct {
-    napi_async_work work;
-    napi_deferred deferred;
-    uint8_t *input;
-    size_t length;
-    int approved;
-    int stage;
-    unsigned int forms;
-    unsigned int filterCause;
-    unsigned int policyCause;
-    unsigned int topCause;
-    int ok;
-} PreflightWork;
-
-static void ExecutePreflight(napi_env env, void *data)
-{
-    (void)env;
-    PreflightWork *w = (PreflightWork *)data;
-    w->stage = -1;
-    w->forms = 0;
-    w->filterCause = 0;
-    w->policyCause = 0;
-    w->topCause = 0;
-    w->ok = 0;
-    typedef int (*PreflightFn)(void *, int, int, int *, unsigned int *, unsigned int *, unsigned int *, unsigned int *);
-    void *lib = coreLibrary();
-    PreflightFn preflight = lib == NULL ? NULL : (PreflightFn)dlsym(lib, "ClashicStartPreflight");
-    if (preflight != NULL) {
-        int stage = -1;
-        unsigned int forms = 0, filterCause = 0, policyCause = 0, topCause = 0;
-        if (preflight(w->input, (int)w->length, w->approved, &stage, &forms, &filterCause, &policyCause, &topCause) == 1 && stage >= 0 && stage <= 19 && forms <= 63 && filterCause <= 511 && policyCause <= 127 && topCause <= 8388607) {
-            w->stage = stage;
-            w->forms = forms;
-            w->filterCause = filterCause;
-            w->policyCause = policyCause;
-            w->topCause = topCause;
-            w->ok = 1;
-        }
-    }
-    erase(w->input, w->length);
-}
-
-static void CompletePreflight(napi_env env, napi_status status, void *data)
-{
-    PreflightWork *w = (PreflightWork *)data;
-    napi_value result = NULL;
-    atomic_flag_clear_explicit(&busy, memory_order_release);
-    if (env != NULL) {
-        napi_value object = NULL, value = NULL;
-        if (status == napi_ok && w->ok &&
-            napi_create_object(env, &object) == napi_ok &&
-            napi_create_int32(env, w->stage, &value) == napi_ok &&
-            napi_set_named_property(env, object, "stage", value) == napi_ok &&
-            napi_create_int32(env, (int)w->forms, &value) == napi_ok &&
-            napi_set_named_property(env, object, "dnsForms", value) == napi_ok &&
-            napi_create_int32(env, (int)w->filterCause, &value) == napi_ok &&
-            napi_set_named_property(env, object, "filterCause", value) == napi_ok &&
-            napi_create_int32(env, (int)w->policyCause, &value) == napi_ok &&
-            napi_set_named_property(env, object, "policyCause", value) == napi_ok &&
-            napi_create_int32(env, (int)w->topCause, &value) == napi_ok &&
-            napi_set_named_property(env, object, "topCause", value) == napi_ok) {
-            result = object;
-        }
-        if (result != NULL) {
-            if (napi_resolve_deferred(env, w->deferred, result) != napi_ok) Reject(env, w->deferred);
-        } else {
-            Reject(env, w->deferred);
-        }
-        if (w->work != NULL) (void)napi_delete_async_work(env, w->work);
-    }
-    if (w->input != NULL) { erase(w->input, w->length); free(w->input); }
-    erase(w, sizeof(*w));
-    free(w);
-}
-
-static napi_value StartPreflight(napi_env env, napi_callback_info info)
-{
-    napi_value args[2] = { NULL, NULL }, promise = NULL, name = NULL;
-    size_t argc = 2, length = 0;
-    void *source = NULL;
-    bool is_buffer = false, approved = false;
-    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc != 2 ||
-        napi_is_arraybuffer(env, args[0], &is_buffer) != napi_ok || !is_buffer ||
-        napi_get_arraybuffer_info(env, args[0], &source, &length) != napi_ok ||
-        source == NULL || length == 0 || length > MAX_INPUT ||
-        napi_get_value_bool(env, args[1], &approved) != napi_ok) {
-        napi_throw_type_error(env, NULL, "invalid start preflight input");
-        return NULL;
-    }
-    if (!ClashicInspectionAcquire()) {
-        napi_throw_error(env, NULL, "configuration check busy");
-        return NULL;
-    }
-    PreflightWork *w = calloc(1, sizeof(*w));
-    if (w != NULL) w->input = malloc(length);
-    if (w == NULL || w->input == NULL) {
-        if (w != NULL) free(w);
-        atomic_flag_clear_explicit(&busy, memory_order_release);
-        napi_throw_error(env, NULL, "start preflight unavailable");
-        return NULL;
-    }
-    /* Copy while the ArrayBuffer is still available on the JS thread. */
-    memcpy(w->input, source, length);
-    w->length = length;
-    w->approved = approved ? 1 : 0;
-    if (napi_create_promise(env, &w->deferred, &promise) != napi_ok ||
-        napi_create_string_utf8(env, "offline start preflight", NAPI_AUTO_LENGTH, &name) != napi_ok ||
-        napi_create_async_work(env, NULL, name, ExecutePreflight, CompletePreflight, w, &w->work) != napi_ok ||
-        napi_queue_async_work(env, w->work) != napi_ok) {
-        if (w->work != NULL) (void)napi_delete_async_work(env, w->work);
-        erase(w->input, w->length); free(w->input); erase(w, sizeof(*w)); free(w);
-        atomic_flag_clear_explicit(&busy, memory_order_release);
-        napi_throw_error(env, NULL, "start preflight unavailable");
-        return NULL;
-    }
-    return promise;
-}
-
 static napi_value VaultLockAcquire(napi_env env, napi_callback_info info)
 {
     napi_value arg = NULL, result = NULL;
@@ -385,7 +264,6 @@ static napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor methods[] = {
         { "check", NULL, Check, NULL, NULL, NULL, napi_default, NULL },
-        { "startPreflight", NULL, StartPreflight, NULL, NULL, NULL, napi_default, NULL },
         { "getNodeNames", NULL, ClashicNodeNamesAsync, NULL, NULL, NULL, napi_default, NULL },
         { "tryVaultLock", NULL, VaultLockAcquire, NULL, NULL, NULL, napi_default, NULL },
         { "releaseVaultLock", NULL, VaultLockRelease, NULL, NULL, NULL, napi_default, NULL },

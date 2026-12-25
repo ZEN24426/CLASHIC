@@ -12,14 +12,14 @@ const pin = digest(fixture);
 const urls = ['https://primary.invalid/geoip.dat', 'https://fallback.invalid/geoip.dat'];
 const hasher = { async sha256(data) { return digest(data); } };
 
-test('connect overlaps only the local pin check and repairs only after a current passing preflight', async () => {
+test('connect verifies the local pin and repairs only when missing or invalid without legacy preflight', async () => {
   const src = readFileSync(new URL('../../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   const method = src.slice(src.indexOf('  private async requestVpnStart('), src.indexOf('  private async requestVpnStop('));
   const buildPage = new Function('getPinnedGeoProvisioner', 'HarmonyBundledGeoSource', 'VPN_HEALTH_TIMEOUT_MS',
     stripTypeScriptTypes('class Page {' + method + '}') + '; return Page;');
-  for (const scenario of ['valid', 'repair', 'repair-failed', 'rejected', 'closed']) {
+  for (const scenario of ['valid', 'repair', 'repair-failed', 'closed']) {
     const events = [];
-    let finishPin, finishPreflight;
+    let finishPin;
     const geo = {
       verifyInstalled() { events.push('read'); return new Promise(resolve => { finishPin = resolve; }); },
       async ensure() { events.push('repair'); return scenario === 'repair-failed' ? 'unavailable' : 'ready'; }
@@ -31,18 +31,15 @@ test('connect overlaps only the local pin check and repairs only after a current
       vpnSelfRepair: { noteUserConnect() {}, noteRepairProgress() {} },
       cancelPendingSelfRepair() {},
       getUIContext: () => ({ getHostContext: () => ({ getApplicationContext: () => ({ filesDir: '/private' }) }) }),
-      checkSavedStartPreflight() { events.push('preflight'); return new Promise(resolve => { finishPreflight = resolve; }); },
       vpnPanel: { async start() { events.push('dispatch'); } }
     });
     const work = page.requestVpnStart();
-    assert.deepEqual(events, ['read', 'preflight']);
-    finishPreflight({ passed: scenario !== 'rejected', message: 'rejected' });
-    await Promise.resolve();
+    assert.deepEqual(events, ['read']);
     if (scenario === 'closed') page.pageActive = false;
     finishPin(scenario === 'valid');
     await work;
-    const extra = { valid: ['dispatch'], repair: ['repair', 'dispatch'], 'repair-failed': ['repair'], rejected: [], closed: [] };
-    assert.deepEqual(events, ['read', 'preflight', ...extra[scenario]], scenario);
+    const extra = { valid: ['dispatch'], repair: ['repair', 'dispatch'], 'repair-failed': ['repair'], closed: [] };
+    assert.deepEqual(events, ['read', ...extra[scenario]], scenario);
   }
 });
 
