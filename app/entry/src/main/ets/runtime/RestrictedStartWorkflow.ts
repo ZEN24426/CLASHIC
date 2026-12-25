@@ -83,7 +83,7 @@ export class RestrictedStartWorkflow {
       if (this.cancelled) { try { await this.native.cancel(); } catch (_) { this.cancelFailed = true; } throw new Error('cancelled'); }
       this.trace?.(11);
       doc = await vault.load();
-      if (this.cancelled || !validBytes(doc, 48 * 1024)) throw new Error('unavailable');
+      if (this.cancelled || !validBytes(doc, 16 * 1024 * 1024)) throw new Error('unavailable');
       if (observeProfile !== undefined) {
         // The observer borrows its own copy so it cannot mutate the bytes that
         // will be submitted to the core. It must not retain the borrowed copy.

@@ -52,12 +52,13 @@ function pageFixture(options = {}) {
     slice('  private async reloadSavedConfig(', '  private async inspectConfig(');
   const code = stripTypeScriptTypes(`class Page { ${methods} }`);
   const Page = new Function('NO_HEALTH_GROUP', 'getRegionPreferenceStore', 'invalidateFailedRegionPreferenceStore',
-    'groupNodes', 'notifyRegionPreferences', `${code}; return Page;`)(
+    'groupNodes', 'notifyRegionPreferences', 'ClashicControlClient', `${code}; return Page;`)(
     -1,
     options.region?.open ?? (() => { throw new Error('region settings already verified'); }),
     options.region?.invalidate ?? (() => {}),
     (_nodes, disabled) => disabled,
-    async () => {});
+    async () => {},
+    { isAvailable: () => false });
   const events = [];
   const active = options.active ?? { id: 'p1', panelType: 'direct' };
   const page = Object.assign(new Page(), {

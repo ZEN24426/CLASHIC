@@ -23,8 +23,6 @@ async function request(target: string, options: http.HttpRequestOptions): Promis
   const session = http.createHttp();
   try {
     options.usingCache = false;
-    options.usingProxy = false;
-    options.maxRedirects = 0;
     return await session.request(checked.href, options);
   } finally {
     session.destroy();

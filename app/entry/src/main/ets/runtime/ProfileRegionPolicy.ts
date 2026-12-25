@@ -26,7 +26,7 @@ export class ProfileRegionPolicy {
   /** Must finish before the candidate profile is submitted. */
   async prepare(profile: Uint8Array, disabled: RegionId[]): Promise<boolean> {
     if (this.closed || this.preparing || this.nodes !== undefined || !(profile instanceof Uint8Array) ||
-      profile.length === 0 || profile.length > 48 * 1024 || !Array.isArray(disabled)) return false;
+      profile.length === 0 || profile.length > 16 * 1024 * 1024 || !Array.isArray(disabled)) return false;
     const selection = disabled.slice();
     try { disabledNodeNames([], selection); } catch (_) { return false; }
     this.desired = selection;

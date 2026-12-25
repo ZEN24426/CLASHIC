@@ -17,6 +17,7 @@ import { HarmonyLocalGeoReader, HarmonyLocalGeoHasher } from '../runtime/Harmony
 import { GEO_PIN_SIZE, GEO_PIN_SHA256 } from '../runtime/GeoPin';
 import { NodeRuntimeMailbox } from './NodeRuntimeMailbox';
 import type { NodeRuntimeAccess } from '../runtime/NodeRuntimeSession';
+import { ClashicControlClient } from '../ClashicControlClient';
 
 /**
  * The extension owns the system adapter and restricted-session coordinator.
@@ -81,10 +82,25 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       if (this.destroyed) { unsubscribeRegions(); unsubscribe(); this.unsubscribeControl = undefined; return; }
       this.unsubscribeRegions = unsubscribeRegions;
       const filesDir = context.getApplicationContext().filesDir;
+      let activeControlRunId: number = 0;
+      if (ClashicControlClient.isAvailable()) {
+        ClashicControlClient.init(filesDir);
+        const snap = ClashicControlClient.getSnapshot();
+        const pid = snap.selectedProfileId ?? snap.activeProfileId ?? '';
+        if (pid.length > 0) {
+          activeControlRunId = ClashicControlClient.beginStart(pid).runId;
+        }
+      }
       this.control = new VpnExtensionControl({
         readCommand: async (): Promise<VpnControlCommand | undefined> => readVpnCommand(context),
         writeStatus: async (status: VpnControlStatus): Promise<void> => writeVpnStatus(context, status),
-        activeReady: (): void => { void this.nodeMailbox?.poll(); },
+        activeReady: (): void => {
+          if (ClashicControlClient.isAvailable() && activeControlRunId > 0) {
+            const snap = ClashicControlClient.getSnapshot();
+            ClashicControlClient.completeCoreStart(activeControlRunId, snap.selectedProfileId ?? snap.activeProfileId ?? '');
+          }
+          void this.nodeMailbox?.poll();
+        },
         readDisabled: async (): Promise<RegionId[]> => readAuthoritativeRegionPreferences(context),
         claimListenerGeneration: async (request: VpnControlCommand, isCurrent: () => boolean): Promise<boolean> => claimListenerGenerationNative(context, request, isCurrent),
         dispatchListenerGeneration: async (request: VpnControlCommand, isCurrent: () => boolean,

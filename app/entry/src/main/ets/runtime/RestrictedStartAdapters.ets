@@ -1,4 +1,5 @@
 import coreInfo from 'libclashic_core_info.so';
+import { fileIo } from '@kit.CoreFileKit';
 import { AppVaultLock } from '../vault/AppVaultLock';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HarmonyVaultFiles } from '../vault/HarmonyVaultFiles';
@@ -16,6 +17,35 @@ interface NativeBundleEntry { name: ArrayBuffer; data: ArrayBuffer; }
  * An optional overlay receives the loaded plaintext before it is handed to
  * the workflow; it must return a valid replacement document or the original
  * bytes, and it never receives or returns a buffer it does not own. */
+const MAX_OHOS_VAULT_PROFILE_BYTES: number = 16 * 1024 * 1024;
+
+function readActiveConfigFromOhosVault(filesDir: string): Uint8Array | undefined {
+  const path = `${filesDir}/clashic_core/config.yaml`;
+  let file: fileIo.File | undefined;
+  try {
+    if (!fileIo.accessSync(path)) {
+      return undefined;
+    }
+    const stat = fileIo.statSync(path);
+    if (stat.size <= 0 || stat.size > MAX_OHOS_VAULT_PROFILE_BYTES) {
+      return undefined;
+    }
+    file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+    const buffer = new ArrayBuffer(stat.size);
+    const readBytes = fileIo.readSync(file.fd, buffer);
+    if (readBytes <= 0) {
+      return undefined;
+    }
+    return new Uint8Array(buffer, 0, readBytes);
+  } catch (_) {
+    return undefined;
+  } finally {
+    if (file !== undefined) {
+      try { fileIo.closeSync(file); } catch (_) { /* ignore close failure */ }
+    }
+  }
+}
+
 export class HuksVaultReader implements VaultReader {
   private filesDir: string;
   private readonly overlay: ((doc: Uint8Array) => Promise<Uint8Array>) | undefined;
@@ -24,6 +54,16 @@ export class HuksVaultReader implements VaultReader {
     this.overlay = overlay;
   }
   async load(): Promise<Uint8Array> {
+    // Prefer OhosFileVault's atomic 16 MiB active config.yaml over legacy 48 KiB VaultTransaction.
+    const ohosVaultDoc = readActiveConfigFromOhosVault(this.filesDir);
+    if (ohosVaultDoc !== undefined) {
+      vaultTrace(63);
+      if (this.overlay === undefined) return ohosVaultDoc;
+      let patched: Uint8Array = ohosVaultDoc;
+      try { patched = await this.overlay(ohosVaultDoc); } catch (_) { patched = ohosVaultDoc; }
+      if (patched !== ohosVaultDoc) ohosVaultDoc.fill(0);
+      return patched;
+    }
     const lock = new AppVaultLock(this.filesDir);
     if (!await lock.acquire()) { vaultTrace(60); throw new Error('profile unavailable'); }
     let data: Uint8Array | undefined; let released: boolean = false;

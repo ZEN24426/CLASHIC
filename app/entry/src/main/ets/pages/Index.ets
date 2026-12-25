@@ -302,8 +302,40 @@ struct Index {
   }
 
   private async refreshProfileList(): Promise<void> {
-    if (this.profileManager === undefined) return;
     const generation = this.pageGeneration;
+    if (ClashicControlClient.isAvailable()) {
+      const snap = ClashicControlClient.getSnapshot();
+      if (!this.pageActive || this.pageGeneration !== generation) return;
+      const activeId = snap.activeProfileId ?? snap.selectedProfileId ?? '';
+      const list: SubscriptionProfile[] = snap.profiles.map((dto): SubscriptionProfile => ({
+        id: dto.id,
+        name: dto.name,
+        url: dto.sourceUrl,
+        panelType: dto.panelType === 'V2Board' ? 'V2Board' : (dto.panelType === 'SSPanel' ? 'SSPanel' : (dto.sourceKind === 'file' ? 'file' : (dto.sourceUrl.length > 0 ? 'direct' : 'qr'))),
+        active: dto.id === activeId,
+        createdAt: dto.updatedAtMs,
+        updatedAt: dto.updatedAtMs
+      }));
+      const map: Record<string, TrafficInfo | undefined> = {};
+      for (const dto of snap.profiles) {
+        if (dto.traffic !== null) {
+          map[dto.id] = {
+            upload: dto.traffic.upload,
+            download: dto.traffic.download,
+            total: dto.traffic.total,
+            expire: dto.traffic.expire,
+            fetchedAt: dto.updatedAtMs,
+            available: true
+          };
+        }
+      }
+      this.profileList = list;
+      this.trafficMap = map;
+      this.savedProfileReady = list.length > 0;
+      this.profileListReady = true;
+      return;
+    }
+    if (this.profileManager === undefined) return;
     try {
       const list = await this.profileManager.listConfigs();
       if (!this.pageActive || this.pageGeneration !== generation) return;
@@ -424,6 +456,29 @@ struct Index {
   }
 
   private async onProfileRefresh(id: string): Promise<void> {
+    if (ClashicControlClient.isAvailable()) {
+      if (this.refreshingProfileId !== '' || this.configBusy) return;
+      const generation = this.pageGeneration;
+      this.configBusy = true;
+      this.refreshingProfileId = id;
+      this.saveStatus = '正在刷新订阅……';
+      try {
+        const res = ClashicControlClient.refreshProfile(id);
+        if (!this.pageActive || this.pageGeneration !== generation) return;
+        if (res.ok) {
+          this.saveStatus = `刷新成功（${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）。`;
+          await this.refreshProfileList();
+        } else {
+          this.saveStatus = `刷新失败，已保留旧配置：${formatControlError(res.error)}`;
+        }
+      } catch (error) {
+        this.saveStatus = `刷新失败，已保留旧配置：${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        this.refreshingProfileId = '';
+        this.configBusy = false;
+      }
+      return;
+    }
     const manager = this.profileManager;
     const downloader = this.subscriptionDownloader;
     if (manager === undefined || downloader === undefined) return;
@@ -475,6 +530,28 @@ struct Index {
   }
 
   private async onProfileSwitch(id: string): Promise<void> {
+    if (ClashicControlClient.isAvailable()) {
+      const generation = this.pageGeneration;
+      this.configBusy = true;
+      try {
+        ClashicControlClient.cancelDelayTests();
+        const res = ClashicControlClient.switchProfile(id, true, true);
+        if (!this.pageActive || this.pageGeneration !== generation) return;
+        if (res.ok) {
+          this.saveStatus = res.usedHotReload ? '已热切换活动配置。' : '已切换活动配置。';
+        } else if (res.rolledBack) {
+          this.saveStatus = `切换失败，已回滚旧配置：${formatControlError(res.error)}`;
+        } else {
+          this.saveStatus = `切换失败：${formatControlError(res.error)}`;
+        }
+        await this.refreshProfileList();
+      } catch (error) {
+        this.saveStatus = `切换失败：${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        this.configBusy = false;
+      }
+      return;
+    }
     if (this.profileManager === undefined) return;
     const generation = this.pageGeneration;
     this.configBusy = true;
@@ -509,6 +586,21 @@ struct Index {
   }
 
   private async onProfileDelete(id: string): Promise<void> {
+    if (ClashicControlClient.isAvailable()) {
+      const generation = this.pageGeneration;
+      this.configBusy = true;
+      try {
+        const res = ClashicControlClient.deleteProfile(id);
+        if (!this.pageActive || this.pageGeneration !== generation) return;
+        this.saveStatus = res.ok ? '已删除配置。' : `删除失败：${formatControlError(res.error)}`;
+        await this.refreshProfileList();
+      } catch (_) {
+        this.saveStatus = '删除失败，请重试。';
+      } finally {
+        this.configBusy = false;
+      }
+      return;
+    }
     if (this.profileManager === undefined) return;
     const generation = this.pageGeneration;
     this.configBusy = true;

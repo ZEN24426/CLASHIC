@@ -50,20 +50,22 @@ function redirected() {
   return Object.assign(new Error('fixture'), { code: HTTP_REDIRECT_BLOCKED });
 }
 
-test('read and probe constrain outbound requests and do not follow a panel redirect', async () => {
+test('read and probe constrain outbound requests without forcing maxRedirects=0', async () => {
   const start = requests.length;
   const closed = destroyed;
+  fixtures.length = 0;
   fixtures.push({ responseCode: 200, result: 'release page' }, redirected());
   assert.equal(await readmeNetwork.read('https://docs.example/release'), 'release page');
   assert.equal(await readmeNetwork.probe('https://panel.example'), true);
   assert.deepEqual(requests.slice(start).map(entry => entry.options.method), ['GET', 'HEAD']);
-  assert.ok(requests.slice(start).every(entry => entry.options.maxRedirects === 0 &&
-    entry.options.usingProxy === false && entry.options.usingCache === false));
+  assert.ok(requests.slice(start).every(entry => entry.options.maxRedirects === undefined &&
+    entry.options.usingCache === false));
   assert.equal(destroyed, closed + 2);
 });
 
 test('panel requests carry only explicit data and preserve individual Set-Cookie values', async () => {
   const start = requests.length;
+  fixtures.length = 0;
   fixtures.push({
     responseCode: 200,
     result: '{}',
@@ -75,7 +77,7 @@ test('panel requests carry only explicit data and preserve individual Set-Cookie
   assert.match(sent.cookies[0], /Expires=Thu, 01 Jan/);
   assert.match(sent.cookies[1], /flags=fixture/);
   assert.equal(requests[start].options.body, '{"password":"fixture"}');
-  assert.equal(requests[start].options.maxRedirects, 0);
+  assert.equal(requests[start].options.maxRedirects, undefined);
   assert.equal((await readmeNetwork.send('https://panel.example/user', 'GET', { Cookie: 'sid=synthetic' }, '')).status,
     302);
   assert.equal(requests.length, start + 2);
@@ -84,6 +86,7 @@ test('panel requests carry only explicit data and preserve individual Set-Cookie
 
 test('README download shares the bounded 16 MiB importer without blocking redirects', async () => {
   const start = requests.length;
+  fixtures.length = 0;
   const fixture = { responseCode: 200, result: new TextEncoder().encode('proxies: []').buffer };
   assert.equal((await fetchReadmeConfig('https://local')).status, 'invalid-url');
   assert.equal(requests.length, start);
