@@ -5,7 +5,7 @@
 import { common } from '@kit.AbilityKit';
 import { uiMaterial } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { OhosFilePickerAdapter } from '../platform/ohos/OhosFilePickerAdapter';
 import configInspection from 'libclashic_config_inspection.so';
 import { ConfigInspectionWorkflow, InspectionAdapters, InspectionReader, InspectionResult } from '../subscription/ConfigInspectionWorkflow';
 import { MemoryInspectionReader, QrScanOutcome, classifyImportText, scanConfigQr, textToConfigBytes } from '../subscription/RemoteConfigImport';
@@ -555,24 +555,8 @@ struct Index {
   }
 
   private async readFileBytes(context: common.UIAbilityContext): Promise<Uint8Array | undefined> {
-    const selector = new picker.DocumentViewPicker(context);
-    const options = new picker.DocumentSelectOptions();
-    options.maxSelectNumber = 1;
-    const selected = await selector.select(options);
-    if (selected.length !== 1) return undefined;
-    const file = await fs.open(selected[0], fs.OpenMode.READ_ONLY);
-    try {
-      const stat = await fs.stat(file.fd);
-      if (!Number.isSafeInteger(stat.size) || stat.size === 0 || stat.size > MAX_SAVED_PROFILE_BYTES) return undefined;
-      const bytes = new Uint8Array(stat.size);
-      let total = 0;
-      while (total < stat.size) {
-        const n = await fs.read(file.fd, bytes.buffer, { offset: total, length: stat.size - total });
-        if (!Number.isSafeInteger(n) || n <= 0) return undefined;
-        total += n;
-      }
-      return bytes;
-    } finally { await fs.close(file); }
+    const filePicker = new OhosFilePickerAdapter(context);
+    return await filePicker.pickAndReadBytes(MAX_SAVED_PROFILE_BYTES);
   }
 
   private bindVpnPanel(): void {
@@ -1402,15 +1386,12 @@ struct Index {
   }
 
   private async openConfigFile(context: common.UIAbilityContext): Promise<InspectionReader | null> {
-    const selector = new picker.DocumentViewPicker(context);
-    const options = new picker.DocumentSelectOptions();
-    options.maxSelectNumber = 1;
-    const selected = await selector.select(options);
-    if (selected.length !== 1) return null;
-    const file = await fs.open(selected[0], fs.OpenMode.READ_ONLY);
+    const filePicker = new OhosFilePickerAdapter(context);
+    const reader = await filePicker.pickAndOpenReader();
+    if (reader === null) return null;
     return {
-      read: async (buffer: Uint8Array): Promise<number> => fs.read(file.fd, buffer.buffer),
-      close: async (): Promise<void> => { await fs.close(file); }
+      read: async (buffer: Uint8Array): Promise<number> => reader.read(buffer),
+      close: async (): Promise<void> => { await reader.close(); }
     } as InspectionReader;
   }
 

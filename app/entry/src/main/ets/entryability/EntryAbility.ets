@@ -19,6 +19,7 @@ import { window } from '@kit.ArkUI';
 import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
 import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
 import { stopVpnKeepAliveNow } from '../vpn/VpnKeepAlive';
+import { installOhosPlatformRuntime } from '../platform/ohos/OhosRuntime';
 import {
   CLASHIC_BOTTOM_INSET_KEY,
   CLASHIC_BP_KEY,
@@ -66,6 +67,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    installOhosPlatformRuntime(this.context);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {

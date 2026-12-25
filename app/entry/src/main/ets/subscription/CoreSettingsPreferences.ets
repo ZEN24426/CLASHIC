@@ -1,33 +1,36 @@
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { CoreSettings, CoreSettingsBackend, CoreSettingsStore, coreSettingsOverlayLines,
   parseCoreSettings, patchCoreYamlOverlay } from './CoreSettingsOverlay';
 import { RetryableAsyncCache } from './RegionStartup';
 import { MAX_SAVED_PROFILE_BYTES } from '../vault/VaultTransaction';
+import { OhosStorageAdapter } from '../platform/ohos/OhosStorageAdapter';
+import type { PlatformKeyValueHandle } from '../platform/PlatformRuntime';
 
 const STORE = 'clashic_core_settings_gskv_v1';
 const KEY = 'overlay_v1';
 const shared = new RetryableAsyncCache<CoreSettingsStore>();
 
 class PreferenceBackend implements CoreSettingsBackend {
-  private value: preferences.Preferences;
-  constructor(value: preferences.Preferences) { this.value = value; }
+  private value: PlatformKeyValueHandle;
+  constructor(value: PlatformKeyValueHandle) { this.value = value; }
 
   async read(): Promise<string | undefined> {
     if (!await this.value.has(KEY)) return undefined;
-    const raw = await this.value.get(KEY, '');
-    if (typeof raw !== 'string') throw new Error('core settings unavailable');
-    return raw;
+    try {
+      return await this.value.getString(KEY, '');
+    } catch (_) {
+      throw new Error('core settings unavailable');
+    }
   }
 
-  async write(value: string): Promise<void> { await this.value.put(KEY, value); }
+  async write(value: string): Promise<void> { await this.value.putString(KEY, value); }
 }
 
-async function getShared(context: common.Context): Promise<preferences.Preferences> {
-  if (!preferences.isStorageTypeSupported(preferences.StorageType.GSKV)) throw new Error('core settings unavailable');
-  return await preferences.getPreferences(context.getApplicationContext(),
-    { name: STORE, storageType: preferences.StorageType.GSKV });
+async function getShared(context: common.Context): Promise<PlatformKeyValueHandle> {
+  const storage = new OhosStorageAdapter(context);
+  if (!storage.isSharedStorageSupported()) throw new Error('core settings unavailable');
+  return await storage.openKeyValueStore(STORE, true);
 }
 
 /** Called only from the UI writer process. */
