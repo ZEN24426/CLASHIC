@@ -529,13 +529,15 @@ struct Index {
         case 'saved':
           message = '已保存配置。';
           this.saveMayHaveCompleted = false;
+          await this.mirrorActiveProfileToVpnVault();
           await this.refreshProfileList();
+          await this.loadActiveForDisplay();
           break;
         case 'too-large':
           message = '超过 48 KiB，未保存。';
           break;
         case 'invalid-content':
-          message = '配置未通过结构检查，未保存。';
+          message = '配置 YAML 无法解析，未保存。';
           break;
         case 'storage-full':
           message = '存储已满，请先删除已有配置后再导入。';
@@ -1272,7 +1274,7 @@ struct Index {
   }
 
   private openImportSheet(): void {
-    this.tabsController.changeIndex(CONFIG_TAB);
+    this.switchTab(CONFIG_TAB);
     if (!this.profileImportAvailable()) return;
     this.urlInputVisible = false;
     this.readmeInputVisible = false;
@@ -1687,7 +1689,7 @@ struct Index {
     else if (this.forceStopAvailable()) void this.requestForceStop();
     else if (this.vpnCanStop) void this.requestVpnStop();
     else if (this.saveMayHaveCompleted || (this.savedProfileReady && this.healthGroup === NO_HEALTH_GROUP)) {
-      this.tabsController.changeIndex(CONFIG_TAB);
+      this.switchTab(CONFIG_TAB);
     } else if (!this.savedProfileReady) this.openImportSheet();
     else void this.requestVpnStart();
   }
