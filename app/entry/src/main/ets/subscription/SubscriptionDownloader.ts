@@ -1,12 +1,11 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { MAX_SAVED_PROFILE_BYTES } from '../vault/VaultTransaction';
 import type { TrafficInfo } from './ProfileModel';
 import { TrafficInfoParser } from './TrafficInfoParser';
 
+const MAX_SUBSCRIPTION_BYTES: number = 16 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS: number = 10000;
 const READ_TIMEOUT_MS: number = 20000;
-const HTTP_REDIRECT_BLOCKED: number = 2300047;
 const HTTP_RECEIVE_WRITE_FAILED: number = 2300023;
 const HTTP_FILE_SIZE_EXCEEDED: number = 2300063;
 const TRAFFIC_HEADER: string = 'subscription-userinfo';
@@ -75,10 +74,8 @@ export class SubscriptionDownloader {
         header: { 'User-Agent': 'clash.meta' },
         connectTimeout: CONNECT_TIMEOUT_MS,
         readTimeout: READ_TIMEOUT_MS,
-        maxLimit: MAX_SAVED_PROFILE_BYTES + 1,
-        usingCache: false,
-        maxRedirects: 0,
-        usingProxy: false
+        maxLimit: MAX_SUBSCRIPTION_BYTES + 1,
+        usingCache: false
       };
       const response: http.HttpResponse = await session.request(target, options);
       const body = response.result;
@@ -88,7 +85,7 @@ export class SubscriptionDownloader {
         return { status: 'bad-response' };
       }
       if (body.byteLength === 0) return { status: 'bad-response' };
-      if (body.byteLength > MAX_SAVED_PROFILE_BYTES) {
+      if (body.byteLength > MAX_SUBSCRIPTION_BYTES) {
         new Uint8Array(body).fill(0);
         return { status: 'too-large' };
       }
@@ -99,7 +96,6 @@ export class SubscriptionDownloader {
       return { status: 'fetched', data, traffic, name };
     } catch (error) {
       const code: number = (error as BusinessError).code;
-      if (code === HTTP_REDIRECT_BLOCKED) return { status: 'bad-response' };
       if (code === HTTP_RECEIVE_WRITE_FAILED || code === HTTP_FILE_SIZE_EXCEEDED) return { status: 'too-large' };
       return { status: 'network-error' };
     } finally {

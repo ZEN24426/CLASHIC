@@ -520,6 +520,31 @@ public class ClashicControlFacade {
                 }
                 return fnCtx.string(notInitJson()).toJSValue()
             }.toJSValue()
+
+            exports["getProfileContent"] = ctx.function { fnCtx: JSContext, call: JSCallInfo =>
+                if (let Some(rt) <- getRuntime()) {
+                    let profileId = strArg(call, 0, "")
+                    if (profileId.isEmpty()) {
+                        return fnCtx.string("{\"ok\":false,\"error\":{\"code\":\"VAULT_EMPTY_ID\",\"message\":\"Profile id must not be empty\",\"detail\":\"\"}}").toJSValue()
+                    }
+                    if (let Some(text) <- rt.fileVault.vault.readProfileString(profileId)) {
+                        return fnCtx.string("{\"ok\":true,\"profileId\":\"${jsonEscape(profileId)}\",\"byteSize\":${text.size},\"content\":\"${jsonEscape(text)}\"}").toJSValue()
+                    }
+                    return fnCtx.string("{\"ok\":false,\"profileId\":\"${jsonEscape(profileId)}\",\"error\":{\"code\":\"VAULT_NOT_FOUND\",\"message\":\"Profile content not found\",\"detail\":\"${jsonEscape(profileId)}\"}}").toJSValue()
+                }
+                return fnCtx.string(notInitJson()).toJSValue()
+            }.toJSValue()
+
+            exports["getActiveProfilePath"] = ctx.function { fnCtx: JSContext, call: JSCallInfo =>
+                let _ = call
+                if (let Some(rt) <- getRuntime()) {
+                    let activeId = optStrJson(rt.vpnMachine.activeProfileId)
+                    return fnCtx.string("{\"ok\":true,\"activeProfileId\":${activeId},\"activeConfigPath\":\"${jsonEscape(rt.fileVault.activeConfigPath)}\",\"coreHomeDir\":\"${jsonEscape(rt.fileVault.coreHomeDir)}\",\"vaultDir\":\"${jsonEscape(rt.fileVault.vaultDir)}\"}").toJSValue()
+                }
+                return fnCtx.string(notInitJson()).toJSValue()
+            }.toJSValue()
+
+            ctx.global["clashicControl"] = exports.toJSValue()
         }
         true
     }()

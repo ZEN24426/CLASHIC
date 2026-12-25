@@ -117,9 +117,11 @@ test('cancelling the file picker neither imports nor inspects and keeps the page
 
 test('an oversized picked file is rejected before any import', async () => {
   const code = stripTypeScriptTypes(`class Page { ${slice('  private async saveConfig(', '  private async saveProfile(')} }`);
-  const Page = new Function('MAX_SAVED_PROFILE_BYTES', `${code}; return Page;`)(48 * 1024);
+  const MAX_PROFILE_IMPORT_BYTES = 16 * 1024 * 1024;
+  const mockClient = { isAvailable: () => false };
+  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', `${code}; return Page;`)(MAX_PROFILE_IMPORT_BYTES, mockClient);
   const calls = [];
-  const bytes = new Uint8Array(48 * 1024 + 1).fill(7);
+  const bytes = new Uint8Array(MAX_PROFILE_IMPORT_BYTES + 1).fill(7);
   const page = Object.assign(new Page(), {
     pageActive: true, pageGeneration: 1, configBusy: false, importSheetVisible: true,
     saveStatus: '', savedProfileReady: true,
@@ -132,7 +134,7 @@ test('an oversized picked file is rejected before any import', async () => {
   });
   await page.saveConfig();
   assert.deepEqual(calls, []);
-  assert.equal(page.saveStatus, '文件超过 48 KiB，未保存。');
+  assert.equal(page.saveStatus, '文件超过 16 MiB，未保存。');
   assert.equal(bytes.every(b => b === 0), true, 'rejected plaintext must be cleared');
   assert.equal(page.savedProfileReady, true);
   assert.equal(page.configBusy, false);
@@ -140,7 +142,9 @@ test('an oversized picked file is rejected before any import', async () => {
 
 test('a valid picked file is handed to the profile import exactly once', async () => {
   const code = stripTypeScriptTypes(`class Page { ${slice('  private async saveConfig(', '  private async saveProfile(')} }`);
-  const Page = new Function('MAX_SAVED_PROFILE_BYTES', `${code}; return Page;`)(48 * 1024);
+  const MAX_PROFILE_IMPORT_BYTES = 16 * 1024 * 1024;
+  const mockClient = { isAvailable: () => false };
+  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', `${code}; return Page;`)(MAX_PROFILE_IMPORT_BYTES, mockClient);
   const imports = [];
   const bytes = Uint8Array.of(1, 2, 3);
   const page = Object.assign(new Page(), {

@@ -82,29 +82,30 @@ test('panel requests carry only explicit data and preserve individual Set-Cookie
   assert.equal(requests[start + 1].options.body, undefined);
 });
 
-test('README download shares the bounded importer with HTTPS and redirects disabled', async () => {
+test('README download shares the bounded 16 MiB importer without blocking redirects', async () => {
   const start = requests.length;
   const fixture = { responseCode: 200, result: new TextEncoder().encode('proxies: []').buffer };
   assert.equal((await fetchReadmeConfig('https://local')).status, 'invalid-url');
   assert.equal(requests.length, start);
-  fixtures.push(redirected(), fixture);
-  assert.equal((await fetchReadmeConfig('https://subscriptions.example/clash?token=fixture')).status, 'bad-response');
+  fixtures.push(fixture, fixture);
+  assert.equal((await fetchReadmeConfig('https://subscriptions.example/clash?token=fixture')).status, 'fetched');
   assert.deepEqual(requests[start].options.header, { 'User-Agent': 'clash.meta' });
-  assert.equal(requests[start].options.maxRedirects, 0);
-  assert.equal(requests[start].options.usingProxy, false);
-  assert.equal(requests[start].options.maxLimit, MAX_SAVED_PROFILE_BYTES + 1);
+  assert.equal(requests[start].options.maxRedirects, undefined);
+  assert.equal(requests[start].options.maxLimit, 16 * 1024 * 1024 + 1);
   assert.equal((await fetchConfigFromUrl('http://legacy.example/profile.yaml')).status, 'fetched');
   assert.equal(requests[start + 1].options.maxRedirects, undefined);
 });
 
-test('configuration downloads enforce the vault limit and clear rejected bytes', async () => {
-  const limit = new Uint8Array(MAX_SAVED_PROFILE_BYTES).fill(1);
-  const overLimit = new Uint8Array(MAX_SAVED_PROFILE_BYTES + 1).fill(2);
+test('configuration downloads enforce the 16 MiB limit and clear rejected bytes', async () => {
+  const maxImport = 16 * 1024 * 1024;
+  const limit = new Uint8Array(200 * 1024).fill(1);
+  const overLimit = new Uint8Array(maxImport + 1).fill(2);
   fixtures.push({ responseCode: 200, result: limit.buffer }, { responseCode: 200, result: overLimit.buffer });
   const accepted = await fetchConfigFromUrl('https://panel.example/config');
   assert.equal(accepted.status, 'fetched');
-  assert.equal(accepted.data.length, MAX_SAVED_PROFILE_BYTES);
-  assert.deepEqual(await fetchConfigFromUrl('https://panel.example/config'), { status: 'too-large' });
+  assert.equal(accepted.data.length, 200 * 1024);
+  const rejected = await fetchConfigFromUrl('https://panel.example/config');
+  assert.equal(rejected.status, 'too-large');
   assert.ok(overLimit.every(value => value === 0));
 });
 
@@ -112,7 +113,9 @@ test('URL and README imports reject partial or delta bodies even when they conta
   for (const [read, responseCode] of [[fetchConfigFromUrl, 206], [fetchReadmeConfig, 206], [fetchReadmeConfig, 226]]) {
     const body = new TextEncoder().encode('proxies: []\nrules: [MATCH,DIRECT]');
     fixtures.push({ responseCode, result: body.buffer });
-    assert.deepEqual(await read('https://panel.example/config'), { status: 'bad-response' });
+    const res = await read('https://panel.example/config');
+    assert.equal(res.status, 'bad-response');
+    assert.equal(res.errorCode, `HTTP_${responseCode}`);
     assert.ok(body.every(byte => byte === 0));
   }
 });

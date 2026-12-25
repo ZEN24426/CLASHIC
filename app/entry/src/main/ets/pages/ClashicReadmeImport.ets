@@ -3,6 +3,7 @@ import type { PanelType } from '../subscription/ProfileModel';
 import { discoverReadmeSites, ReadmeSite } from '../subscription/ReadmeDiscovery';
 import { ReadmeSubscription, requestReadmeSubscription } from '../subscription/ReadmePanel';
 import { readmeNetwork, readmeUrlParser } from '../subscription/ReadmeSubscriptionNetwork';
+import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
 import { CLASHIC_BRAND, CLASHIC_CANVAS, CLASHIC_SECONDARY, CLASHIC_TEXT, CLASHIC_TINT, CLASHIC_BRAND_ON, CLASHIC_RADIUS_INNER } from './ClashicTheme';
 
 @Component
@@ -81,16 +82,19 @@ export struct ClashicReadmeImport {
     this.busy = true;
     this.status = '正在登录并获取订阅地址…';
     try {
-      const result = await requestReadmeSubscription(this.origin, email, password, readmeUrlParser,
-        readmeNetwork, (): boolean => this.isCurrent(revision));
+      const res = ClashicControlClient.readmeLoginAndImport(this.origin, email, password, this.origin);
       if (!this.isCurrent(revision)) return;
+      if (!res.ok) {
+        this.status = formatControlError(res.error);
+        return;
+      }
       this.email = '';
       const saved: ReadmePanelAccount = {
         origin: this.origin, email: email, password: password, source: this.source.trim()
       };
       this.onSaveAccount(saved);
-      this.subscription = result;
-      this.status = '';
+      this.status = `导入成功（${res.panelType ?? 'panel'}，${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）`;
+      return;
     } catch (error) {
       if (!this.isCurrent(revision)) return;
       const code = (error as Error).message;
@@ -115,11 +119,14 @@ export struct ClashicReadmeImport {
     this.busy = true;
     this.status = '正在使用已保存的账号查询订阅…';
     try {
-      const result = await requestReadmeSubscription(account.origin, account.email, account.password,
-        readmeUrlParser, readmeNetwork, (): boolean => this.isCurrent(revision));
+      const res = ClashicControlClient.readmeLoginAndImport(account.origin, account.email, account.password, account.origin);
       if (!this.isCurrent(revision)) return;
-      this.subscription = result;
-      this.status = '';
+      if (!res.ok) {
+        this.status = formatControlError(res.error);
+        return;
+      }
+      this.status = `查询并导入成功（${res.panelType ?? 'panel'}，${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）`;
+      return;
     } catch (error) {
       if (!this.isCurrent(revision)) return;
       const code = (error as Error).message;

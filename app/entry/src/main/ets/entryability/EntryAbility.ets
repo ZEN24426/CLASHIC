@@ -20,6 +20,7 @@ import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
 import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
 import { stopVpnKeepAliveNow } from '../vpn/VpnKeepAlive';
 import { installOhosPlatformRuntime } from '../platform/ohos/OhosRuntime';
+import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
 import {
   CLASHIC_BOTTOM_INSET_KEY,
   CLASHIC_BP_KEY,
@@ -68,6 +69,12 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     installOhosPlatformRuntime(this.context);
+    const controlInit = ClashicControlClient.init(this.context.filesDir);
+    if (!controlInit.ok) {
+      hilog.error(DOMAIN, 'ClashicControl', 'Failed to init clashicControl: %{public}s', formatControlError(controlInit.error));
+    } else {
+      hilog.info(DOMAIN, 'ClashicControl', 'clashicControl initialized for %{public}s', this.context.filesDir);
+    }
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
@@ -145,6 +152,10 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     reconcileVpnControlForeground();
     rebuildVpnUiPolling();
+    if (ClashicControlClient.isAvailable()) {
+      const snap = ClashicControlClient.getSnapshot();
+      ClashicControlClient.reconcileVpnState(snap.state === 'Running', snap.activeProfileId ?? '');
+    }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
   }
 

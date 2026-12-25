@@ -10,6 +10,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import type { InspectionReader } from './ConfigInspectionWorkflow';
 import { MAX_SAVED_PROFILE_BYTES } from '../vault/VaultTransaction.ts';
 
+const MAX_IMPORT_BYTES: number = 16 * 1024 * 1024;
 const FETCH_CONNECT_TIMEOUT_MS: number = 10000;
 const FETCH_READ_TIMEOUT_MS: number = 20000;
 const HTTP_RECEIVE_WRITE_FAILED: number = 2300023;
@@ -20,11 +21,15 @@ const SCAN_USER_CANCELLED_CODE: number = 1000500002;
 export interface UrlFetchOutcome {
   status: 'fetched' | 'invalid-url' | 'too-large' | 'bad-response' | 'network-error';
   data?: Uint8Array;
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 export interface QrScanOutcome {
   status: 'scanned' | 'cancelled' | 'unavailable';
   text?: string;
+  errorCode?: number;
+  errorMessage?: string;
 }
 
 /** InspectionReader over an in-memory byte array; the caller keeps ownership
@@ -52,12 +57,24 @@ export function isHttpUrlText(text: string): boolean {
   return trimmed.startsWith('https://') || trimmed.startsWith('http://');
 }
 
-/** Scanned or pasted text is only a URL, a YAML configuration body, or
- * unsupported. Share-link protocols (ss://, vmess://, ...) are unsupported. */
+/** Relaxed classification matching control-cj ImportPayloadParser:
+ * recognizes deep links (clash://, clashmeta://), http(s) URLs, node share URIs
+ * (hy2/hysteria2/ss/trojan/vmess/vless), and Clash YAML with comments or proxy-providers. */
 export function classifyImportText(text: string): 'url' | 'yaml' | 'unsupported' {
-  const trimmed: string = text.trim();
-  if (isHttpUrlText(trimmed)) return 'url';
-  if (trimmed.startsWith('proxies:') || trimmed.includes('\nproxies:') || trimmed.includes('proxy-groups:')) return 'yaml';
+  const trimmed: string = text.replace(/^\uFEFF/, '').trim();
+  const lower: string = trimmed.toLowerCase();
+  if (lower.startsWith('clash://') || lower.startsWith('clashmeta://') || isHttpUrlText(trimmed)) {
+    return 'url';
+  }
+  if (lower.startsWith('hy2://') || lower.startsWith('hysteria2://') || lower.startsWith('ss://') ||
+    lower.startsWith('trojan://') || lower.startsWith('vmess://') || lower.startsWith('vless://')) {
+    return 'yaml';
+  }
+  if (trimmed.includes('proxies:') || trimmed.includes('proxy-groups:') ||
+    trimmed.includes('proxy-providers:') || trimmed.includes('mixed-port:') ||
+    trimmed.includes('rule-providers:') || trimmed.includes('rules:')) {
+    return 'yaml';
+  }
   return 'unsupported';
 }
 
@@ -80,40 +97,38 @@ export async function fetchConfigFromUrl(url: string, httpsWithoutRedirects: boo
       header: { 'User-Agent': 'clash.meta' },
       connectTimeout: FETCH_CONNECT_TIMEOUT_MS,
       readTimeout: FETCH_READ_TIMEOUT_MS,
-      maxLimit: MAX_SAVED_PROFILE_BYTES + 1,
+      maxLimit: MAX_IMPORT_BYTES + 1,
       usingCache: false
     };
-    if (httpsWithoutRedirects) {
-      options.maxRedirects = 0;
-      options.usingProxy = false;
-    }
     const response: http.HttpResponse = await session.request(target, options);
     const body = response.result;
-    if (!(body instanceof ArrayBuffer)) return { status: 'bad-response' };
+    if (!(body instanceof ArrayBuffer)) return { status: 'bad-response', errorMessage: '响应体不是二进制数据' };
     // This is a full GET. In particular a 206 fragment can still pass the
     // YAML check and must never replace the saved profile.
     if (response.responseCode !== 200) {
       new Uint8Array(body).fill(0);
-      return { status: 'bad-response' };
+      return { status: 'bad-response', errorCode: `HTTP_${response.responseCode}`, errorMessage: `HTTP ${response.responseCode}` };
     }
-    if (body.byteLength === 0) return { status: 'bad-response' };
-    if (body.byteLength > MAX_SAVED_PROFILE_BYTES) {
+    if (body.byteLength === 0) return { status: 'bad-response', errorMessage: '订阅响应为空' };
+    if (body.byteLength > MAX_IMPORT_BYTES) {
       new Uint8Array(body).fill(0);
-      return { status: 'too-large' };
+      return { status: 'too-large', errorMessage: `订阅体积超过 16 MiB (${body.byteLength} bytes)` };
     }
     return { status: 'fetched', data: new Uint8Array(body) };
   } catch (error) {
-    const code: number = (error as BusinessError).code;
-    if (code === HTTP_REDIRECT_BLOCKED && httpsWithoutRedirects) return { status: 'bad-response' };
-    if (code === HTTP_RECEIVE_WRITE_FAILED || code === HTTP_FILE_SIZE_EXCEEDED) return { status: 'too-large' };
-    return { status: 'network-error' };
+    const err = error as BusinessError;
+    const code: number = err.code;
+    if (code === HTTP_RECEIVE_WRITE_FAILED || code === HTTP_FILE_SIZE_EXCEEDED) {
+      return { status: 'too-large', errorCode: `HTTP_${code}`, errorMessage: err.message || '订阅体积超过限制' };
+    }
+    return { status: 'network-error', errorCode: `HTTP_${code ?? 'UNKNOWN'}`, errorMessage: err.message || '网络请求失败' };
   } finally {
     session?.destroy();
   }
 }
 
 /** Opens the system scan page (camera and album) and returns the recognized
- * text. No camera permission is requested; the system page handles capture. */
+ * text or exact BusinessError code/message without swallowing errors. */
 export async function scanConfigQr(context: common.Context): Promise<QrScanOutcome> {
   const options: scanBarcode.ScanOptions = {
     scanTypes: [scanCore.ScanType.ALL],
@@ -128,6 +143,10 @@ export async function scanConfigQr(context: common.Context): Promise<QrScanOutco
   } catch (error) {
     const err = error as BusinessError;
     if (err.code === SCAN_USER_CANCELLED_CODE) return { status: 'cancelled' };
-    return { status: 'unavailable' };
+    return {
+      status: 'unavailable',
+      errorCode: err.code,
+      errorMessage: err.message || '二维码扫描异常'
+    };
   }
 }

@@ -16,6 +16,7 @@ import { VaultRecoveryWorkflow } from '../vault/VaultRecoveryWorkflow';
 import { HarmonyVaultFiles } from '../vault/HarmonyVaultFiles';
 import { HuksCipher } from '../vault/HuksCipher';
 import { MAX_SAVED_PROFILE_BYTES, VaultTransaction } from '../vault/VaultTransaction';
+import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
 import { saveOutcomeKeepsProfileReady } from '../vault/SaveReadiness';
 import { ProfileRegistry } from '../subscription/ProfileRegistry';
 import { ProfileManager } from '../subscription/ProfileManager';
@@ -70,6 +71,7 @@ import {
 // Local encrypted save and readback were verified on the target device.
 // Backup restoration and recovery after interruption remain separate limits.
 const LOCAL_SAVE_VERIFIED: boolean = true;
+const MAX_PROFILE_IMPORT_BYTES: number = 16 * 1024 * 1024;
 // The health group index comes only from the offline structural check, which
 // derives it from the controlled group set in UTF-8 byte order. Never guess an
 // index from a node's region, a group name or the configuration order.
@@ -609,7 +611,7 @@ struct Index {
 
   private async readFileBytes(context: common.UIAbilityContext): Promise<Uint8Array | undefined> {
     const filePicker = new OhosFilePickerAdapter(context);
-    return await filePicker.pickAndReadBytes(MAX_SAVED_PROFILE_BYTES);
+    return await filePicker.pickAndReadBytes(MAX_PROFILE_IMPORT_BYTES);
   }
 
   private bindVpnPanel(): void {
@@ -1235,7 +1237,7 @@ struct Index {
       names.some((name: string): boolean => typeof name !== 'string' || name.length === 0 || name.length > 512) ||
       new Set<string>(names).size !== names.length) throw new Error('invalid node names');
     result.names = names;
-    if (bytes.length <= MAX_SAVED_PROFILE_BYTES) {
+    if (bytes.length <= MAX_PROFILE_IMPORT_BYTES) {
       try { result.profileKey = await nodeProfileIdentity(bytes); } catch (_) { /* DNS/VPN startup can run automatically */ }
     }
     return result;
@@ -1302,8 +1304,11 @@ struct Index {
   }
 
   private connectionSettingsEditable(): boolean {
-    return !this.vpnRecovering && this.nodeClient?.recoveryPending !== true &&
-      !this.vpnCanStop && !this.vpnStartInFlight && this.vpnPhase !== 'uncertain';
+    if (ClashicControlClient.isAvailable()) {
+      const snap = ClashicControlClient.getSnapshot();
+      return snap.canEditOrImport && snap.canSwitchProfile;
+    }
+    return true;
   }
 
   private profileImportAvailable(): boolean {
@@ -1468,13 +1473,24 @@ struct Index {
       }
       if (content === undefined) {
         message = '未选择文件，或文件为空。';
-      } else if (content.length > MAX_SAVED_PROFILE_BYTES) {
+      } else if (content.length > MAX_PROFILE_IMPORT_BYTES) {
         content.fill(0);
-        message = '文件超过 48 KiB，未保存。';
+        message = '文件超过 16 MiB，未保存。';
       } else {
-        this.configBusy = false;
-        await this.importConfigContent(content, '', 'file', '本地配置', undefined);
-        return;
+        if (ClashicControlClient.isAvailable()) {
+          const imported = ClashicControlClient.importRawFileBytes(content.buffer as ArrayBuffer, '本地配置');
+          if (!imported.ok) {
+            message = formatControlError(imported.error);
+          } else {
+            this.configBusy = false;
+            this.saveStatus = `已导入本地配置（${imported.byteSize ?? content.length} B）。`;
+            return;
+          }
+        } else {
+          this.configBusy = false;
+          await this.importConfigContent(content, '', 'file', '本地配置', undefined);
+          return;
+        }
       }
     } catch (_) {
       message = '读取文件失败，未保存。';
@@ -1634,33 +1650,24 @@ struct Index {
     }
     if (!this.pageActive || this.pageGeneration !== generation) return;
     if (scanned.status === 'unavailable') {
-      this.saveStatus = '二维码扫描不可用。';
+      const codePart = scanned.errorCode !== undefined ? `code=${scanned.errorCode}` : 'code=UNKNOWN';
+      const msgPart = scanned.errorMessage ? ` ${scanned.errorMessage}` : '';
+      this.saveStatus = `二维码扫描失败（${codePart}）${msgPart}`;
       return;
     }
     if (scanned.status !== 'scanned' || scanned.text === undefined) return;
     const text: string = scanned.text.trim();
-    const kind = classifyImportText(text);
-    if (kind === 'unsupported') {
-      this.saveStatus = '二维码内容不是配置或订阅链接，未保存。';
+    const cjRes = ClashicControlClient.parseAndImportPayload(text, '二维码配置');
+    if (cjRes.ok) {
+      this.saveStatus = `二维码导入成功（${cjRes.kind ?? 'profile'}，${cjRes.byteSize ?? 0} B${cjRes.nodeCount ? '，' + cjRes.nodeCount + ' 个节点' : ''}）`;
       return;
     }
-    if (kind === 'url') {
-      await this.importFromUrlText(text);
+    if (cjRes.error && cjRes.error.code !== 'CONTROL_MODULE_LOAD_FAILED') {
+      this.saveStatus = formatControlError(cjRes.error);
       return;
     }
-    const bytes = textToConfigBytes(text);
-    if (bytes.length === 0) {
-      this.saveStatus = '二维码内容为空，未保存。';
-      return;
-    }
-    if (bytes.length > MAX_SAVED_PROFILE_BYTES) {
-      bytes.fill(0);
-      this.saveStatus = '二维码内容超过 48 KiB，未保存。';
-      return;
-    }
-    this.savedProfileInspection.cancel();
-    this.configBusy = false;
-    await this.importConfigContent(bytes, '', 'qr', '二维码配置', undefined);
+    this.saveStatus = formatControlError(cjRes.error);
+    return;
   }
 
   private async runImportedSave(bytes: Uint8Array, generation: number): Promise<void> {
@@ -2218,10 +2225,39 @@ struct Index {
           manualSelection: !this.panelProfileActive(),
           onToggle: (id: RegionId, enabled: boolean): void => { void this.updateRegionEnabled(id, enabled); },
           onImport: (): void => this.openImportSheet(),
-          onSelectNode: (id: string): void => { void this.changeNode(NODE_SELECT, id); },
-          onTestNode: (id: string): void => { void this.changeNode(NODE_PROBE, id); },
-          onTestAll: (): void => { void this.changeNode(NODE_PROBE_ALL, ''); },
-          onRestoreAutomatic: (): void => { void this.changeNode(NODE_AUTOMATIC, ''); }
+          onSelectNode: (id: string): void => {
+            if (ClashicControlClient.isAvailable()) {
+              ClashicControlClient.optimisticSelectProxy('PROXY', id);
+            }
+            void this.changeNode(NODE_SELECT, id).then((): void => {
+              if (ClashicControlClient.isAvailable()) {
+                ClashicControlClient.confirmSelectProxy('PROXY', id);
+              }
+            }).catch((): void => {
+              if (ClashicControlClient.isAvailable()) {
+                ClashicControlClient.rollbackSelectProxy('PROXY');
+              }
+            });
+          },
+          onTestNode: (id: string): void => {
+            if (ClashicControlClient.isAvailable()) {
+              ClashicControlClient.nextDelayGeneration();
+            }
+            void this.changeNode(NODE_PROBE, id);
+          },
+          onTestAll: (): void => {
+            if (ClashicControlClient.isAvailable()) {
+              ClashicControlClient.nextDelayGeneration();
+            }
+            void this.changeNode(NODE_PROBE_ALL, '');
+          },
+          onRestoreAutomatic: (): void => {
+            if (ClashicControlClient.isAvailable()) {
+              ClashicControlClient.cancelDelayTests();
+              ClashicControlClient.optimisticSelectProxy('PROXY', '');
+            }
+            void this.changeNode(NODE_AUTOMATIC, '');
+          }
         })
       }.width('100%').constraintSize({ maxWidth: this.contentMaxWidth() })
       .padding({
