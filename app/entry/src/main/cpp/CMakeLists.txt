@@ -19,6 +19,16 @@ set_target_properties(clashic_config_inspection PROPERTIES BUILD_WITH_INSTALL_RP
 
 # Standard HarmonyOS NAPI bridge wrapping libohos_app_cangjie_entry.so @C exports.
 # Eliminates runtime dependency on missing libark_interop_loader.so in SDK 26.0.1.130.
+# Also materialize gitignored libc++.so (from NDK libc++_shared.so) because
+# libcangjie-runtime.so carries DT_NEEDED: libc++.so which HarmonyOS app namespace lacks.
+set(CLASHIC_NDK_LIBCXX_SHARED "${CMAKE_SYSROOT}/../llvm/lib/aarch64-linux-ohos/libc++_shared.so")
+set(CLASHIC_APP_LIBCXX_SHARED "${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libc++_shared.so")
+set(CLASHIC_APP_LIBCXX_ALIAS "${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libc++.so")
+if(EXISTS "${CLASHIC_APP_LIBCXX_SHARED}")
+  configure_file("${CLASHIC_APP_LIBCXX_SHARED}" "${CLASHIC_APP_LIBCXX_ALIAS}" COPYONLY)
+elseif(EXISTS "${CLASHIC_NDK_LIBCXX_SHARED}")
+  configure_file("${CLASHIC_NDK_LIBCXX_SHARED}" "${CLASHIC_APP_LIBCXX_ALIAS}" COPYONLY)
+endif()
 add_library(clashic_control SHARED clashic_control_napi.c)
 target_link_libraries(clashic_control PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
 set_target_properties(clashic_control PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN:$ORIGIN/runtime")

@@ -24,6 +24,11 @@ static cj_free_fn g_free = NULL;
 static char g_load_err[512] = {0};
 
 static void preload_runtime_deps(const char* origin_dir) {
+  static const char* const kOriginLibs[] = {
+    "libc++.so",
+    "libboundscheck.so",
+    "libcangjie-runtime.so"
+  };
   static const char* const kRuntimeLibs[] = {
     "libcangjie-std-io.so",
     "libcangjie-std-binary.so",
@@ -38,6 +43,14 @@ static void preload_runtime_deps(const char* origin_dir) {
     "libohos.net.http.so"
   };
   char path[512];
+  for (size_t i = 0; i < sizeof(kOriginLibs) / sizeof(kOriginLibs[0]); i++) {
+    snprintf(path, sizeof(path), "%s/%s", origin_dir, kOriginLibs[i]);
+    void* h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+    if (!h) {
+      const char* err = dlerror();
+      OH_LOG_WARN(LOG_APP, "preload %s skipped: %{public}s", path, err ? err : "unknown");
+    }
+  }
   for (size_t i = 0; i < sizeof(kRuntimeLibs) / sizeof(kRuntimeLibs[0]); i++) {
     snprintf(path, sizeof(path), "%s/runtime/%s", origin_dir, kRuntimeLibs[i]);
     void* h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
