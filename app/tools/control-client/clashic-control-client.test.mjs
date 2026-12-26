@@ -313,35 +313,52 @@ test('normalizeCoreYamlForMutsumi drops unsupported vless xhttp/splithttp nodes 
     '    server: 198.51.100.1',
     '    port: 443',
     '    network: ws',
+    '  - name: "Good-Vmess-HTTP"',
+    '    type: vmess',
+    '    server: 198.51.100.4',
+    '    port: 443',
+    '    network: http',
     '  - name: "Bad-XHTTP"',
     '    type: vless',
     '    server: 198.51.100.2',
     '    port: 443',
     '    network: xhttp',
+    '  - name: "Bad-VLESS-HTTP"',
+    '    type: vless',
+    '    server: 198.51.100.5',
+    '    port: 443',
+    '    network: http',
     '  - {name: "Bad-Flow", type: vless, server: 198.51.100.3, port: 443, network: xhttp}',
+    '  - {name: "Bad-VLESS-HTTP-Flow", type: vless, server: 198.51.100.6, port: 443, network: "http"}',
     'proxy-groups:',
     '  - name: "AUTO"',
     '    type: select',
     '    proxies:',
     '      - "Good-1"',
+    '      - "Good-Vmess-HTTP"',
     '      - "Bad-XHTTP"',
+    '      - "Bad-VLESS-HTTP"',
     '      - "Bad-Flow"',
+    '      - "Bad-VLESS-HTTP-Flow"',
     '  - name: "ONLY_BAD"',
     '    type: select',
     '    proxies:',
     '      - "Bad-XHTTP"',
     '  - name: "FLOW_GRP"',
     '    type: select',
-    '    proxies: [Bad-XHTTP, Good-1]',
+    '    proxies: [Bad-XHTTP, Bad-VLESS-HTTP, Good-1]',
     'rules:',
     '  - MATCH,AUTO'
   ].join('\n');
 
   const norm = normalizeCoreYamlForMutsumi(raw);
-  assert.equal(norm.removedProxies, 2);
+  assert.equal(norm.removedProxies, 4);
   assert.match(norm.yaml, /Good-1/);
+  assert.match(norm.yaml, /Good-Vmess-HTTP/);
   assert.doesNotMatch(norm.yaml, /Bad-XHTTP/);
+  assert.doesNotMatch(norm.yaml, /Bad-VLESS-HTTP/);
   assert.doesNotMatch(norm.yaml, /Bad-Flow/);
+  assert.doesNotMatch(norm.yaml, /Bad-VLESS-HTTP-Flow/);
   assert.match(norm.yaml, /- DIRECT/);
 
   // Original saved profile in vault remains untouched while core mirror is normalized

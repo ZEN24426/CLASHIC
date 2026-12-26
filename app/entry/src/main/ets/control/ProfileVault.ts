@@ -77,6 +77,8 @@ export interface CoreNormalizeResult {
 }
 
 const UNSUPPORTED_PROXY_LINE_RE = /network\s*:\s*['"]?(?:xhttp|splithttp)['"]?(?=$|[\s,}])/i;
+const VLESS_TYPE_RE = /(?:^\s*|[\n,{]\s*|-\s*\{\s*)(?:-\s+)?type\s*:\s*['"]?vless['"]?(?=$|[\s,}])/i;
+const VLESS_UNSUPPORTED_HTTP_RE = /network\s*:\s*['"]?http['"]?(?=$|[\s,}])/i;
 
 function extractProxyEntryName(text: string): string | null {
   const m = /(?:^\s*|[\n,{]\s*|-\s*\{\s*)(?:-\s+)?name\s*:\s*(.+?)(?=[,}\r\n]|$)/.exec(text);
@@ -132,7 +134,7 @@ export function normalizeCoreYamlForMutsumi(yaml: string): CoreNormalizeResult {
         j++;
       }
       const joined = block.join('\n');
-      if (UNSUPPORTED_PROXY_LINE_RE.test(joined)) {
+      if (UNSUPPORTED_PROXY_LINE_RE.test(joined) || (VLESS_TYPE_RE.test(joined) && VLESS_UNSUPPORTED_HTTP_RE.test(joined))) {
         const name = extractProxyEntryName(joined);
         if (name) droppedNames.add(name);
         removedCount++;
