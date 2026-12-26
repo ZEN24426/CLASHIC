@@ -126,6 +126,23 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       });
       this.tunAdapter = tun;
       await tun.prepareProtection();
+      const epoch = await coreInfo.lifecycleEpochAsync();
+      this.activeEpoch = epoch;
+      ClashicControlClient.markCoreStarting(this.activeRunId);
+
+      const coreHome = `${filesDir}/clashic-core`;
+      const launchStart = Date.now();
+      const launched = await coreInfo.launchAtEpochAsync(coreHome, 'clashic-mortis', epoch);
+      hilog.info(DOMAIN, TAG, '[mortis-vpn] launchAtEpochAsync result=%{public}d epoch=%{public}s launchMs=%{public}d',
+        launched, epoch, Date.now() - launchStart);
+      if (launched !== 1) {
+        const msg = `mutsumi 内核启动返回失败 (code=${launched})，请检查配置 YAML`;
+        ClashicControlClient.failTransition(this.activeRunId, 'CORE_LAUNCH_FAILED', msg);
+        await this.publishStatus('unavailable');
+        await this.cleanupTunAndCore();
+        return;
+      }
+
       const tunFd = await tun.create();
       hilog.info(DOMAIN, TAG,
         '[mortis-vpn] tun created fd=%{public}d cfg=172.19.0.1/30 route=0.0.0.0/0 dns=172.19.0.2 mtu=1400 ipv4=true ipv6=false blocking=false',
@@ -142,21 +159,6 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       if (!tunMark.ok) {
         await this.cleanupTunAndCore();
         await this.publishStatus('cancelled');
-        return;
-      }
-
-      const epoch = await coreInfo.lifecycleEpochAsync();
-      this.activeEpoch = epoch;
-      ClashicControlClient.markCoreStarting(this.activeRunId);
-
-      const coreHome = `${filesDir}/clashic-core`;
-      const launched = await coreInfo.launchAtEpochAsync(coreHome, 'clashic-mortis', epoch);
-      hilog.info(DOMAIN, TAG, '[mortis-vpn] launchAtEpochAsync result=%{public}d epoch=%{public}s', launched, epoch);
-      if (launched !== 1) {
-        const msg = `mutsumi 内核启动返回失败 (code=${launched})，请检查配置 YAML`;
-        ClashicControlClient.failTransition(this.activeRunId, 'CORE_LAUNCH_FAILED', msg);
-        await this.publishStatus('unavailable');
-        await this.cleanupTunAndCore();
         return;
       }
 
