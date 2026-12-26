@@ -102,16 +102,21 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
   private async startSession(sessionId: string): Promise<void> {
     this.busy = true;
     const filesDir = this.context.filesDir;
+    ClashicControlClient.reloadVaultIndex();
+    const mirrorDiag = ClashicControlClient.refreshActiveCoreMirror();
+    hilog.info(DOMAIN, TAG, '[mortis-vpn] core mirror normalized removed=%{public}d xhttpHits=%{public}d bytes=%{public}d',
+      mirrorDiag.removed, mirrorDiag.xhttpMatches, mirrorDiag.byteLen);
     const paths = ClashicControlClient.getActiveProfilePath();
     const profileId = paths.activeProfileId ?? '';
+    const summary = ClashicControlClient.getActiveProfileSummary();
     const startReq = ClashicControlClient.beginStart(profileId || 'active');
     this.activeRunId = startReq.runId;
     this.activeProfileId = profileId;
     this.activeSessionId = sessionId;
 
     await this.publishStatus('starting');
-    hilog.info(DOMAIN, TAG, '[mortis-vpn] start runId=%{public}d profile=%{public}s home=%{public}s',
-      this.activeRunId, profileId, paths.coreHomeDir ?? `${filesDir}/clashic-core`);
+    hilog.info(DOMAIN, TAG, '[mortis-vpn] start runId=%{public}d profile=%{public}s nodes=%{public}d groups=%{public}d rules=%{public}d home=%{public}s',
+      this.activeRunId, profileId, summary.nodeCount, summary.groupCount, summary.ruleCount, paths.coreHomeDir ?? `${filesDir}/clashic-core`);
 
     try {
       this.protection = new SystemProtection();
@@ -138,8 +143,8 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       if (launched !== 1) {
         const msg = `mutsumi 内核启动返回失败 (code=${launched})，请检查配置 YAML`;
         ClashicControlClient.failTransition(this.activeRunId, 'CORE_LAUNCH_FAILED', msg);
-        await this.cleanupTunAndCore();
         await this.publishStatus('unavailable');
+        await this.cleanupTunAndCore();
         return;
       }
 
@@ -147,8 +152,8 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       if (tunStarted !== 1) {
         const msg = `TUN 接管内核失败 (code=${tunStarted})`;
         ClashicControlClient.failTransition(this.activeRunId, 'CORE_TUN_START_FAILED', msg);
-        await this.cleanupTunAndCore();
         await this.publishStatus('unavailable');
+        await this.cleanupTunAndCore();
         return;
       }
 
@@ -159,8 +164,9 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       const msg = error instanceof Error ? error.message : String(error);
       hilog.error(DOMAIN, TAG, '[mortis-vpn] start failed: %{public}s', msg);
       ClashicControlClient.failTransition(this.activeRunId, 'VPN_START_EXCEPTION', msg);
-      await this.cleanupTunAndCore();
+      // Publish terminal status BEFORE teardown so UI never hangs in PreparingVpn
       await this.publishStatus('unavailable');
+      await this.cleanupTunAndCore();
     } finally {
       this.busy = false;
     }
@@ -199,6 +205,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
     this.destroyed = true;
     if (this.controlTimer >= 0) { clearInterval(this.controlTimer); this.controlTimer = -1; }
     if (this.unsubscribeControl !== undefined) { this.unsubscribeControl(); this.unsubscribeControl = undefined; }
+    void this.publishStatus('cancelled');
     void this.cleanupTunAndCore();
     hilog.info(DOMAIN, TAG, '[mortis-vpn] destroyed');
   }

@@ -53,6 +53,7 @@ struct Index {
   private tabsController: TabsController = new TabsController();
   private statusPollTimer: number = -1;
   private activeRequestId: string = '';
+  private startWatchdogDeadlineMs: number = 0;
 
   private makeRequestId(): string {
     const hex = '0123456789abcdef';
@@ -65,9 +66,10 @@ struct Index {
 
   private startStatusPolling(): void {
     this.stopStatusPolling();
+    this.startWatchdogDeadlineMs = Date.now() + 8000;
     this.statusPollTimer = setInterval((): void => {
       void this.pollVpnStatus();
-    }, 1000);
+    }, 500);
   }
 
   private stopStatusPolling(): void {
@@ -75,30 +77,42 @@ struct Index {
       clearInterval(this.statusPollTimer);
       this.statusPollTimer = -1;
     }
+    this.startWatchdogDeadlineMs = 0;
   }
 
   private async pollVpnStatus(): Promise<void> {
     if (!this.activeRequestId) return;
+    if (this.vpnState !== 'Running' && this.startWatchdogDeadlineMs > 0 && Date.now() > this.startWatchdogDeadlineMs) {
+      ClashicControlClient.handleWatchdogTimeout('VPN 启动超时（8s），扩展进程未返回运行态或已退出');
+      this.activeRequestId = '';
+      this.stopStatusPolling();
+      this.syncSnapshot();
+      this.showFeedback('VPN 启动超时（8s），请重试。');
+      return;
+    }
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const st = await readVpnStatus(context);
       if (!st || st.id !== this.activeRequestId) return;
       if (st.phase === 'active') {
+        this.startWatchdogDeadlineMs = 0;
         if (this.vpnState !== 'Running') {
           ClashicControlClient.reconcileVpnState(true, this.activeProfileId);
           this.syncSnapshot();
           this.showFeedback('VPN 已连接。');
         }
       } else if (st.phase === 'unavailable') {
-        ClashicControlClient.failTransition(ClashicControlClient.getSnapshot().runId, 'VPN_CORE_UNAVAILABLE', '内核启动或 TUN 接管失败，请查看 hilog');
+        ClashicControlClient.failTransition(ClashicControlClient.getSnapshot().runId, 'VPN_CORE_UNAVAILABLE', '内核启动或 TUN 创建失败，已自动清理');
         this.activeRequestId = '';
         this.stopStatusPolling();
         this.syncSnapshot();
+        this.showFeedback('VPN 启动失败，已清理运行态。');
       } else if (st.phase === 'cancelled') {
         ClashicControlClient.reconcileVpnState(false, '');
         this.activeRequestId = '';
         this.stopStatusPolling();
         this.syncSnapshot();
+        this.showFeedback('VPN 已停止。');
       }
     } catch (_) { /* polling best-effort */ }
   }

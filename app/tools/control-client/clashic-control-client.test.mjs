@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ClashicControlClient } from '../../entry/src/main/ets/ClashicControlClient.ts';
 import { ImportPayloadParser } from '../../entry/src/main/ets/control/ImportPayloadParser.ts';
-import { MemoryStorageBackend, ProfileVault } from '../../entry/src/main/ets/control/ProfileVault.ts';
+import { MemoryStorageBackend, ProfileVault, normalizeCoreYamlForMutsumi } from '../../entry/src/main/ets/control/ProfileVault.ts';
 import { ProxySelectionState } from '../../entry/src/main/ets/control/ProxySelectionState.ts';
 import { ReadmeSubscriptionService } from '../../entry/src/main/ets/control/ReadmeSubscriptionService.ts';
 import { SubscriptionEngine } from '../../entry/src/main/ets/control/SubscriptionEngine.ts';
@@ -274,4 +274,81 @@ test('Callback regression: adapter flag, file/URL/QR import refresh, README onIm
   assert.match(indexSrc, /pollVpnStatus\(\)/);
   assert.match(vpnSrc, /this\.context\.filesDir/);
   assert.match(vpnSrc, /lastHandledSessionId/);
+  assert.match(vpnSrc, /reloadVaultIndex\(\)/);
+  assert.match(vpnSrc, /await this\.publishStatus\('unavailable'\);\s*\r?\n\s*await this\.cleanupTunAndCore\(\);/);
+  assert.match(indexSrc, /startWatchdogDeadlineMs/);
+  assert.match(indexSrc, /handleWatchdogTimeout/);
+});
+
+test('Watchdog timeout exits PreparingVpn cleanly without locking UI & reloadVaultIndex refreshes active profile', () => {
+  const backend = new MemoryStorageBackend();
+  const http = makeMockHttp({});
+  ClashicControlClient.configureAdapters(backend, http);
+
+  const started = ClashicControlClient.beginStart('p1');
+  assert.equal(started.state, 'PreparingVpn');
+
+  const timedOut = ClashicControlClient.handleWatchdogTimeout('VPN 启动超时（8s）');
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.state, 'Error');
+  const snap = ClashicControlClient.getSnapshot();
+  assert.equal(snap.state, 'Error');
+  assert.equal(snap.canEditOrImport, true);
+  assert.equal(snap.canSwitchProfile, true);
+  assert.match(snap.lastErrorText, /VPN_WATCHDOG_TIMEOUT/);
+
+  // Simulate another process updating vault_index.json
+  const secondVault = new ProfileVault(backend);
+  secondVault.saveProfile('ext-id', 'External', utf8Encode('mixed-port: 7890\nproxies:\n  - name: e\n    type: direct\nrules:\n  - MATCH,DIRECT\n'), { setAsActive: true });
+  ClashicControlClient.reloadVaultIndex();
+  assert.equal(ClashicControlClient.getActiveProfilePath().activeProfileId, 'ext-id');
+});
+
+test('normalizeCoreYamlForMutsumi drops unsupported vless xhttp/splithttp nodes and prunes group refs without mutating vault source', () => {
+  const raw = [
+    'mixed-port: 7890',
+    'proxies:',
+    '  - name: "Good-1"',
+    '    type: vless',
+    '    server: 198.51.100.1',
+    '    port: 443',
+    '    network: ws',
+    '  - name: "Bad-XHTTP"',
+    '    type: vless',
+    '    server: 198.51.100.2',
+    '    port: 443',
+    '    network: xhttp',
+    '  - {name: "Bad-Flow", type: vless, server: 198.51.100.3, port: 443, network: xhttp}',
+    'proxy-groups:',
+    '  - name: "AUTO"',
+    '    type: select',
+    '    proxies:',
+    '      - "Good-1"',
+    '      - "Bad-XHTTP"',
+    '      - "Bad-Flow"',
+    '  - name: "ONLY_BAD"',
+    '    type: select',
+    '    proxies:',
+    '      - "Bad-XHTTP"',
+    '  - name: "FLOW_GRP"',
+    '    type: select',
+    '    proxies: [Bad-XHTTP, Good-1]',
+    'rules:',
+    '  - MATCH,AUTO'
+  ].join('\n');
+
+  const norm = normalizeCoreYamlForMutsumi(raw);
+  assert.equal(norm.removedProxies, 2);
+  assert.match(norm.yaml, /Good-1/);
+  assert.doesNotMatch(norm.yaml, /Bad-XHTTP/);
+  assert.doesNotMatch(norm.yaml, /Bad-Flow/);
+  assert.match(norm.yaml, /- DIRECT/);
+
+  // Original saved profile in vault remains untouched while core mirror is normalized
+  const backend = new MemoryStorageBackend();
+  const vault = new ProfileVault(backend);
+  assert.equal(vault.saveProfile('real', 'RealLike', utf8Encode(raw), { setAsActive: true }).ok, true);
+  assert.equal(vault.readProfileString('real'), raw);
+  assert.doesNotMatch(utf8Decode(backend.readActiveCoreConfig()), /Bad-XHTTP/);
+  assert.doesNotMatch(utf8Decode(backend.readActiveCoreConfig()), /Bad-Flow/);
 });

@@ -429,6 +429,14 @@ export class ClashicControlClient {
     return { ok: true, profileId, byteSize: text.length, content: text };
   }
 
+  static reloadVaultIndex(): void {
+    ClashicControlClient.vault.reloadIndex();
+  }
+
+  static refreshActiveCoreMirror(): { removed: number; xhttpMatches: number; byteLen: number } {
+    return ClashicControlClient.vault.refreshActiveCoreMirror();
+  }
+
   static getActiveProfilePath(): ActiveProfilePathDto {
     const paths = ClashicControlClient.vault.getCorePaths();
     return {
