@@ -2,7 +2,7 @@ Third-party notices are NOT complete. Do not distribute or publish until each en
 has been reviewed against the actual shipped dependency set.
 
 Current native core: the Cangjie kernel `mutsumi`, pinned to the frozen tag
-v1.0.0-rc1 (commit 1f9237b). It is consumed as a read-only dependency tree pointed at by
+v1.0.0 (commit 55db8fa). It is consumed as a read-only dependency tree pointed at by
 adapter/kernel.path and regenerated into the cjpm.toml dependency blocks by
 scripts/sync-deps.sh; the kernel sources are not bundled in this directory.
 

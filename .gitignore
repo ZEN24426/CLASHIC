@@ -5,6 +5,7 @@
 *.a
 *.cjo
 *.so
+app/entry/libs/arm64-v8a/*.so.*
 *.dylib
 *.dll
 *.exe

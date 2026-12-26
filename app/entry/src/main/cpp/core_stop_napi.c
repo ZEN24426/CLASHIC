@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "core_napi_epoch.h"
+#include "core_worker.h"
 
 /* The checked ABI must be built from the matching pinned core source. */
 extern int ClashicStopChecked(unsigned long long epoch, unsigned int timeoutMs);
@@ -14,11 +15,16 @@ typedef struct {
     int result;
 } ClashicStopWork;
 
+static void run_stop_on_worker(void *ctx)
+{
+    ClashicStopWork *request = (ClashicStopWork *)ctx;
+    request->result = ClashicStopChecked((unsigned long long)request->epoch, request->timeout_ms);
+}
+
 static void ExecuteStop(napi_env env, void *data)
 {
     (void)env;
-    ClashicStopWork *request = (ClashicStopWork *)data;
-    request->result = ClashicStopChecked((unsigned long long)request->epoch, request->timeout_ms);
+    clashic_core_run_sync(run_stop_on_worker, data);
 }
 
 static void RejectStop(napi_env env, napi_deferred deferred)

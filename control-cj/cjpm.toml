@@ -1,0 +1,11 @@
+[package]
+name = "clashic_control"
+version = "1.0.0"
+cjc-version = "1.2.1"
+description = "CLASHIC pure Cangjie control plane (Phase 1, zero Harbor debt, dual-target compatible)"
+output-type = "static"
+src-dir = "src"
+
+[profile.customized-option]
+debug = "-g"
+release = ""

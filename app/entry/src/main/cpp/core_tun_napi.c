@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "core_napi_epoch.h"
 #include "core_tun_fd.h"
+#include "core_worker.h"
 
 /* ClashicStartTunAtEpoch consumes its descriptor on ALL paths. */
 extern int ClashicStartTunAtEpoch(int fd, unsigned long long epoch);
@@ -15,14 +16,19 @@ typedef struct {
     int result;
 } ClashicTunWork;
 
-static void ExecuteTunStart(napi_env env, void *data)
+static void run_tun_start_on_worker(void *ctx)
 {
-    (void)env;
-    ClashicTunWork *request = (ClashicTunWork *)data;
+    ClashicTunWork *request = (ClashicTunWork *)ctx;
     /* The Go ABI owns the duplicate from entry, including all errors. */
     int transferred_fd = request->owned_fd;
     request->owned_fd = -1;
     request->result = ClashicStartTunAtEpoch(transferred_fd, (unsigned long long)request->epoch);
+}
+
+static void ExecuteTunStart(napi_env env, void *data)
+{
+    (void)env;
+    clashic_core_run_sync(run_tun_start_on_worker, data);
 }
 
 static void RejectTunStart(napi_env env, napi_deferred deferred)

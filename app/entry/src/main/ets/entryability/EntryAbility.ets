@@ -1,68 +1,110 @@
-/*
- * Copyright (c) 2026 Huawei Device Co., Ltd.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
-import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
-import { stopVpnKeepAliveNow } from '../vpn/VpnKeepAlive';
+import { installOhosPlatformRuntime } from '../platform/ohos/OhosRuntime';
+import { ClashicControlClient } from '../ClashicControlClient';
+import { OhosStorageBackend } from '../control/OhosStorageBackend';
+import { OhosHttpTransport } from '../control/OhosHttpTransport';
+import {
+  CLASHIC_BOTTOM_INSET_KEY,
+  CLASHIC_BP_KEY,
+  CLASHIC_TOP_INSET_KEY,
+  resolveBreakpoint
+} from '../pages/ClashicTheme';
 
 const DOMAIN = 0x0000;
+const TAG = 'ClashicAbility';
 
 export default class EntryAbility extends UIAbility {
-  onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    try {
-      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
-    } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
+  private mainWindow: window.Window | undefined;
+  private uiContextReady: boolean = false;
+
+  private updateBreakpoint(widthPx: number): void {
+    const widthVp = this.toVp(widthPx);
+    if (widthVp > 0) {
+      AppStorage.setOrCreate(CLASHIC_BP_KEY, resolveBreakpoint(widthVp));
     }
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
   }
 
-  onDestroy(): void {
-    stopVpnKeepAliveNow();
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
+  private toVp(px: number): number {
+    try {
+      if (this.mainWindow && this.uiContextReady) {
+        return this.mainWindow.getUIContext().px2vp(px);
+      }
+    } catch (_) {
+    }
+    return px / 3;
+  }
+
+  private updateAvoidAreas(): void {
+    if (!this.mainWindow) return;
+    try {
+      const sysArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, Math.max(0, this.toVp(sysArea.topRect.height)));
+      AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, Math.max(0, this.toVp(navArea.bottomRect.height)));
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Failed to read avoid area: %{public}s', JSON.stringify(err));
+    }
+  }
+
+  onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    installOhosPlatformRuntime(this.context);
+    const filesDir = this.context.filesDir;
+    ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
+    ClashicControlClient.init(filesDir);
+    hilog.info(DOMAIN, TAG, 'mortis control plane initialized at %{public}s', filesDir);
+    try {
+      this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    } catch (_) {
+    }
+    AppStorage.setOrCreate(CLASHIC_BP_KEY, 'sm');
+    AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, 0);
+    AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, 0);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    // Main window is created, set main page for this ability
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
+    windowStage.getMainWindow((err, win) => {
+      if (!err.code && win) {
+        this.mainWindow = win;
+        try { win.setWindowLayoutFullScreen(true); } catch (_) { }
+        try { this.updateBreakpoint(win.getWindowProperties().windowRect.width); } catch (_) { }
+        try {
+          win.on('windowSizeChange', (size: window.Size) => {
+            this.updateBreakpoint(size.width);
+            this.updateAvoidAreas();
+          });
+          win.on('avoidAreaChange', () => { this.updateAvoidAreas(); });
+        } catch (_) { }
+      }
+    });
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        hilog.error(DOMAIN, TAG, 'Failed to load Index: %{public}s', JSON.stringify(err));
         return;
       }
-      hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      this.uiContextReady = true;
+      if (this.mainWindow) {
+        try { this.updateBreakpoint(this.mainWindow.getWindowProperties().windowRect.width); } catch (_) { }
+        this.updateAvoidAreas();
+      }
     });
   }
 
   onWindowStageDestroy(): void {
-    // Main window is destroyed, release UI related resources
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
+    if (this.mainWindow) {
+      try {
+        this.mainWindow.off('windowSizeChange');
+        this.mainWindow.off('avoidAreaChange');
+      } catch (_) { }
+      this.mainWindow = undefined;
+    }
+    this.uiContextReady = false;
   }
 
   onForeground(): void {
-    reconcileVpnControlForeground();
-    rebuildVpnUiPolling();
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
-  }
-
-  onBackground(): void {
-    // Ability has back to background
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
+    const snap = ClashicControlClient.getSnapshot();
+    ClashicControlClient.reconcileVpnState(snap.state === 'Running', snap.activeProfileId ?? '');
   }
 }

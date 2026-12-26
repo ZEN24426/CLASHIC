@@ -1,16 +1,23 @@
 {
   "color": [
-    {
-      "name": "start_window_background",
-      "value": "#FFFFFF"
-    },
-    { "name": "clashic_canvas", "value": "#F1F4F7" },
-    { "name": "clashic_card", "value": "#FFFFFF" },
-    { "name": "clashic_text", "value": "#142833" },
-    { "name": "clashic_secondary", "value": "#415763" },
-    { "name": "clashic_muted", "value": "#526A76" },
-    { "name": "clashic_line", "value": "#E0E8EA" },
-    { "name": "clashic_brand", "value": "#006674" },
-    { "name": "clashic_tint", "value": "#E7F4F6" }
+    { "name": "start_window_background", "value": "#EEF3F6" },
+    { "name": "clashic_canvas", "value": "#EEF3F6" },
+    { "name": "clashic_card", "value": "#E8FFFFFF" },
+    { "name": "clashic_card_solid", "value": "#FFFFFF" },
+    { "name": "clashic_surface_border", "value": "#1A0D2B36" },
+    { "name": "clashic_text", "value": "#12242E" },
+    { "name": "clashic_secondary", "value": "#3E5663" },
+    { "name": "clashic_muted", "value": "#58707D" },
+    { "name": "clashic_line", "value": "#D9E4E8" },
+    { "name": "clashic_brand", "value": "#006A78" },
+    { "name": "clashic_brand_on", "value": "#FFFFFF" },
+    { "name": "clashic_tint", "value": "#E2F2F5" },
+    { "name": "clashic_light_glow", "value": "#88FFFFFF" },
+    { "name": "clashic_ambient_orb_a", "value": "#382BB3C5" },
+    { "name": "clashic_ambient_orb_b", "value": "#2A7AE0EC" },
+    { "name": "clashic_shadow", "value": "#180C2A35" },
+    { "name": "clashic_hero_top", "value": "#0D3440" },
+    { "name": "clashic_hero_bottom", "value": "#0B5C68" },
+    { "name": "clashic_hero_border", "value": "#38B6F0F7" }
   ]
 }
