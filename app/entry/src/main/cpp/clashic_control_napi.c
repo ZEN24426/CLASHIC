@@ -32,15 +32,7 @@ static void preload_runtime_deps(const char* origin_dir) {
   static const char* const kRuntimeLibs[] = {
     "libcangjie-std-io.so",
     "libcangjie-std-binary.so",
-    "libcangjie-std-math.numeric.so",
-    "libohos.labels.so",
-    "libohos.business_exception.so",
-    "libohos.callback_invoke.so",
-    "libohos.hilog.so",
-    "libohos.ffi.so",
-    "libohos.ark_interop.so",
-    "libohos.net.connection.so",
-    "libohos.net.http.so"
+    "libcangjie-std-math.numeric.so"
   };
   char path[512];
   for (size_t i = 0; i < sizeof(kOriginLibs) / sizeof(kOriginLibs[0]); i++) {
@@ -195,6 +187,8 @@ DEFINE_WRAPPER(fn_reconcileVpnState, "reconcileVpnState")
 DEFINE_WRAPPER(fn_switchProfile, "switchProfile")
 DEFINE_WRAPPER(fn_listProfiles, "listProfiles")
 DEFINE_WRAPPER(fn_deleteProfile, "deleteProfile")
+DEFINE_WRAPPER(fn_startHttpFlow, "startHttpFlow")
+DEFINE_WRAPPER(fn_submitHttpResponse, "submitHttpResponse")
 DEFINE_WRAPPER(fn_parseAndImportPayload, "parseAndImportPayload")
 DEFINE_WRAPPER(fn_readmeLoginAndImport, "readmeLoginAndImport")
 DEFINE_WRAPPER(fn_refreshProfile, "refreshProfile")
@@ -253,6 +247,8 @@ static napi_value Init(napi_env env, napi_value exports) {
     {"switchProfile", NULL, fn_switchProfile, NULL, NULL, NULL, napi_default, NULL},
     {"listProfiles", NULL, fn_listProfiles, NULL, NULL, NULL, napi_default, NULL},
     {"deleteProfile", NULL, fn_deleteProfile, NULL, NULL, NULL, napi_default, NULL},
+    {"startHttpFlow", NULL, fn_startHttpFlow, NULL, NULL, NULL, napi_default, NULL},
+    {"submitHttpResponse", NULL, fn_submitHttpResponse, NULL, NULL, NULL, napi_default, NULL},
     {"parseAndImportPayload", NULL, fn_parseAndImportPayload, NULL, NULL, NULL, napi_default, NULL},
     {"importRawFileBytes", NULL, fn_importRawFileBytes, NULL, NULL, NULL, napi_default, NULL},
     {"readmeLoginAndImport", NULL, fn_readmeLoginAndImport, NULL, NULL, NULL, napi_default, NULL},

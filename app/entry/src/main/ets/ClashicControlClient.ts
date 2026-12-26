@@ -113,6 +113,39 @@ export interface DelayGenerationDto {
   error?: ControlErrorDto | null;
 }
 
+export interface HttpStepRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  timeoutMs: number;
+  maxBytes: number;
+}
+
+export interface HttpStepResponse {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export type HttpStepExecutor = (req: HttpStepRequest) => Promise<HttpStepResponse>;
+
+interface HttpFlowStepDto {
+  status: 'need_http' | 'done' | 'error';
+  sessionId?: number;
+  request?: HttpStepRequest;
+  ok?: boolean;
+  kind?: string;
+  profileId?: string;
+  panelType?: string;
+  redirectCount?: number;
+  byteSize?: number;
+  nodeCount?: number;
+  decodedFromBase64?: boolean;
+  traffic?: ControlTrafficDto | null;
+  error?: ControlErrorDto | null;
+}
+
 export interface NativeClashicControlModule {
   init(filesDir: string): string;
   getSnapshot(): string;
@@ -128,6 +161,8 @@ export interface NativeClashicControlModule {
   switchProfile(targetId: string, autoRollback: boolean, keepSelectionOnFailure: boolean): string;
   listProfiles(): string;
   deleteProfile(id: string): string;
+  startHttpFlow?(kind: string, a1: string, a2: string, a3: string): string;
+  submitHttpResponse?(sessionId: number, statusCode: number, headersJson: string, bodyOrErr: string): string;
   parseAndImportPayload(rawText: string, name: string): string;
   importRawFileBytes(bytes: ArrayBuffer, name: string): string;
   readmeLoginAndImport(origin: string, email: string, password: string, name: string): string;
@@ -144,7 +179,12 @@ export interface NativeClashicControlModule {
 type LoaderRecord = Record<string, Object | undefined>;
 
 let injectedModule: NativeClashicControlModule | undefined;
+let injectedHttpExecutor: HttpStepExecutor | undefined;
 let lastLoadError: string = '';
+
+export function registerHttpExecutor(executor: HttpStepExecutor | undefined): void {
+  injectedHttpExecutor = executor;
+}
 
 function isValidModule(candidate: Object | undefined): candidate is NativeClashicControlModule {
   if (!candidate || typeof candidate !== 'object') {
@@ -438,6 +478,65 @@ export class ClashicControlClient {
       return { ok: false, error: makeLoadError() };
     }
     return parseJson<ImportResultDto>(mod.parseAndImportPayload(rawText, name), { ok: false, error: makeLoadError() });
+  }
+
+  static async runHttpFlow(kind: string, a1: string, a2: string = '', a3: string = ''): Promise<ImportResultDto> {
+    const mod = resolveNativeModule();
+    if (!mod) {
+      return { ok: false, error: makeLoadError() };
+    }
+    if (typeof mod.startHttpFlow !== 'function' || typeof mod.submitHttpResponse !== 'function') {
+      return { ok: false, error: { code: 'FLOW_UNSUPPORTED', message: 'Native module missing startHttpFlow/submitHttpResponse', detail: '' } };
+    }
+    let step = parseJson<HttpFlowStepDto>(mod.startHttpFlow(kind, a1, a2, a3), {
+      status: 'error',
+      ok: false,
+      error: { code: 'CONTROL_PARSE_ERROR', message: 'Invalid startHttpFlow JSON', detail: '' }
+    });
+    for (let guard = 0; guard < 12; guard++) {
+      if (step.status === 'done') {
+        return {
+          ok: true,
+          kind: step.kind,
+          profileId: step.profileId,
+          panelType: step.panelType,
+          redirectCount: step.redirectCount,
+          byteSize: step.byteSize,
+          nodeCount: step.nodeCount,
+          decodedFromBase64: step.decodedFromBase64,
+          traffic: step.traffic
+        };
+      }
+      if (step.status !== 'need_http' || !step.request || step.sessionId === undefined) {
+        return { ok: false, panelType: step.panelType, redirectCount: step.redirectCount, error: step.error ?? makeLoadError() };
+      }
+      if (!injectedHttpExecutor) {
+        return { ok: false, error: { code: 'HTTP_EXECUTOR_MISSING', message: 'ArkTS HTTP executor is not registered', detail: '' } };
+      }
+      let resp: HttpStepResponse;
+      try {
+        resp = await injectedHttpExecutor(step.request);
+      } catch (e) {
+        resp = { statusCode: -1, headers: {}, body: e instanceof Error ? e.message : String(e) };
+      }
+      step = parseJson<HttpFlowStepDto>(
+        mod.submitHttpResponse(step.sessionId, resp.statusCode, JSON.stringify(resp.headers ?? {}), resp.body ?? ''),
+        { status: 'error', ok: false, error: { code: 'CONTROL_PARSE_ERROR', message: 'Invalid submitHttpResponse JSON', detail: '' } }
+      );
+    }
+    return { ok: false, error: { code: 'FLOW_STEP_LIMIT', message: 'HTTP flow exceeded max steps', detail: '' } };
+  }
+
+  static parseAndImportPayloadAsync(rawText: string, name: string = 'Imported Profile'): Promise<ImportResultDto> {
+    return ClashicControlClient.runHttpFlow('payload', rawText, name, '');
+  }
+
+  static readmeLoginAndImportAsync(origin: string, email: string, password: string): Promise<ImportResultDto> {
+    return ClashicControlClient.runHttpFlow('readme', origin, email, password);
+  }
+
+  static refreshProfileAsync(profileId: string): Promise<ImportResultDto> {
+    return ClashicControlClient.runHttpFlow('refresh', profileId, '', '');
   }
 
   static importRawFileBytes(bytes: ArrayBuffer, name: string = 'Imported File'): ImportResultDto {

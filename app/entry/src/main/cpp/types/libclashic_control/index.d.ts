@@ -12,6 +12,8 @@ export function reconcileVpnState(actualRunning: boolean, activeProfileId?: stri
 export function switchProfile(targetId: string, autoRollback?: boolean, keepSelectionOnFailure?: boolean): string;
 export function listProfiles(): string;
 export function deleteProfile(id: string): string;
+export function startHttpFlow(kind: string, a1?: string, a2?: string, a3?: string): string;
+export function submitHttpResponse(sessionId: number, statusCode: number, headersJson: string, bodyOrErr: string): string;
 export function parseAndImportPayload(rawText: string, name?: string): string;
 export function importRawFileBytes(bytes: ArrayBuffer, name?: string): string;
 export function readmeLoginAndImport(origin: string, email: string, password: string, name?: string): string;

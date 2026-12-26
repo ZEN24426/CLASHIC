@@ -4,6 +4,7 @@ import {
   ClashicControlClient,
   formatControlError,
   getControlLoadError,
+  registerHttpExecutor,
   registerNativeControlModuleForTest
 } from '../../entry/src/main/ets/ClashicControlClient.ts';
 
@@ -110,6 +111,63 @@ test('ClashicControlClient wires VPN lifecycle, large import, optimistic select,
   }
 });
 
+test('Sans-I/O runHttpFlow drives redirect hops and surfaces transport errors', async () => {
+  const base = makeMockNative();
+  let stepCount = 0;
+  const requests = [];
+  base.startHttpFlow = (kind, a1) => {
+    assert.equal(kind, 'payload');
+    return JSON.stringify({
+      status: 'need_http',
+      sessionId: 7,
+      request: { method: 'GET', url: a1, headers: { 'User-Agent': 'clash.meta/v1.18.0' }, body: '', timeoutMs: 15000, maxBytes: 16777216 }
+    });
+  };
+  base.submitHttpResponse = (sid, code, headersJson, body) => {
+    assert.equal(sid, 7);
+    stepCount += 1;
+    if (code === -1) {
+      return JSON.stringify({ status: 'error', ok: false, error: { code: 'SUB_NETWORK_ERROR', message: body, detail: '' } });
+    }
+    if (code === 302) {
+      const h = JSON.parse(headersJson);
+      return JSON.stringify({
+        status: 'need_http',
+        sessionId: 7,
+        request: { method: 'GET', url: h.location, headers: { 'User-Agent': 'clash.meta/v1.18.0' }, body: '', timeoutMs: 15000, maxBytes: 16777216 }
+      });
+    }
+    return JSON.stringify({ status: 'done', ok: true, kind: 'RemoteSubscription', profileId: 'imp-7', redirectCount: 1, byteSize: body.length });
+  };
+
+  registerNativeControlModuleForTest(base);
+  registerHttpExecutor(async (req) => {
+    requests.push(req.url);
+    if (req.url.endsWith('/hop1')) {
+      return { statusCode: 302, headers: { location: 'https://cdn.test/final.yaml' }, body: '' };
+    }
+    if (req.url.endsWith('/fail')) {
+      throw new Error('socket reset');
+    }
+    return { statusCode: 200, headers: { 'subscription-userinfo': 'total=1000' }, body: 'proxies: []' };
+  });
+  try {
+    const okRes = await ClashicControlClient.parseAndImportPayloadAsync('https://sub.test/hop1', 'Sub');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.redirectCount, 1);
+    assert.equal(okRes.profileId, 'imp-7');
+    assert.deepEqual(requests, ['https://sub.test/hop1', 'https://cdn.test/final.yaml']);
+
+    const errRes = await ClashicControlClient.parseAndImportPayloadAsync('https://sub.test/fail', 'Fail');
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.error?.code, 'SUB_NETWORK_ERROR');
+    assert.match(errRes.error?.message ?? '', /socket reset/);
+  } finally {
+    registerHttpExecutor(undefined);
+    registerNativeControlModuleForTest(undefined);
+  }
+});
+
 test('QR scan payload import surfaces explicit success and structured error without silent drop', () => {
   registerNativeControlModuleForTest(makeMockNative());
   try {
@@ -159,6 +217,63 @@ test('getSnapshot normalizes empty, populated-with-traffic, and raw error envelo
     assert.equal(errSnap.canSwitchProfile, true);
     assert.equal(errSnap.lastError?.code, 'CONTROL_MODULE_LOAD_FAILED');
   } finally {
+    registerNativeControlModuleForTest(undefined);
+  }
+});
+
+test('Sans-I/O runHttpFlow drives redirect hops and surfaces transport errors', async () => {
+  const base = makeMockNative();
+  let stepCount = 0;
+  const requests = [];
+  base.startHttpFlow = (kind, a1) => {
+    assert.equal(kind, 'payload');
+    return JSON.stringify({
+      status: 'need_http',
+      sessionId: 7,
+      request: { method: 'GET', url: a1, headers: { 'User-Agent': 'clash.meta/v1.18.0' }, body: '', timeoutMs: 15000, maxBytes: 16777216 }
+    });
+  };
+  base.submitHttpResponse = (sid, code, headersJson, body) => {
+    assert.equal(sid, 7);
+    stepCount += 1;
+    if (code === -1) {
+      return JSON.stringify({ status: 'error', ok: false, error: { code: 'SUB_NETWORK_ERROR', message: body, detail: '' } });
+    }
+    if (code === 302) {
+      const h = JSON.parse(headersJson);
+      return JSON.stringify({
+        status: 'need_http',
+        sessionId: 7,
+        request: { method: 'GET', url: h.location, headers: { 'User-Agent': 'clash.meta/v1.18.0' }, body: '', timeoutMs: 15000, maxBytes: 16777216 }
+      });
+    }
+    return JSON.stringify({ status: 'done', ok: true, kind: 'RemoteSubscription', profileId: 'imp-7', redirectCount: 1, byteSize: body.length });
+  };
+
+  registerNativeControlModuleForTest(base);
+  registerHttpExecutor(async (req) => {
+    requests.push(req.url);
+    if (req.url.endsWith('/hop1')) {
+      return { statusCode: 302, headers: { location: 'https://cdn.test/final.yaml' }, body: '' };
+    }
+    if (req.url.endsWith('/fail')) {
+      throw new Error('socket reset');
+    }
+    return { statusCode: 200, headers: { 'subscription-userinfo': 'total=1000' }, body: 'proxies: []' };
+  });
+  try {
+    const okRes = await ClashicControlClient.parseAndImportPayloadAsync('https://sub.test/hop1', 'Sub');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.redirectCount, 1);
+    assert.equal(okRes.profileId, 'imp-7');
+    assert.deepEqual(requests, ['https://sub.test/hop1', 'https://cdn.test/final.yaml']);
+
+    const errRes = await ClashicControlClient.parseAndImportPayloadAsync('https://sub.test/fail', 'Fail');
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.error?.code, 'SUB_NETWORK_ERROR');
+    assert.match(errRes.error?.message ?? '', /socket reset/);
+  } finally {
+    registerHttpExecutor(undefined);
     registerNativeControlModuleForTest(undefined);
   }
 });

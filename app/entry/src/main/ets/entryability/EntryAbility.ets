@@ -14,7 +14,10 @@
  */
 
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { http } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
 import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
 import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
@@ -23,8 +26,11 @@ import { installOhosPlatformRuntime } from '../platform/ohos/OhosRuntime';
 import clashicControlNative from 'libclashic_control.so';
 import {
   ClashicControlClient,
+  HttpStepRequest,
+  HttpStepResponse,
   NativeClashicControlModule,
   formatControlError,
+  registerHttpExecutor,
   registerNativeControlModule
 } from '../ClashicControlClient';
 import {
@@ -35,6 +41,51 @@ import {
 } from '../pages/ClashicTheme';
 
 const DOMAIN = 0x0000;
+
+async function executeSingleHttpStep(req: HttpStepRequest): Promise<HttpStepResponse> {
+  const session = http.createHttp();
+  try {
+    const methodMap: Record<string, http.RequestMethod> = {
+      'GET': http.RequestMethod.GET,
+      'POST': http.RequestMethod.POST,
+      'PUT': http.RequestMethod.PUT,
+      'DELETE': http.RequestMethod.DELETE,
+      'HEAD': http.RequestMethod.HEAD
+    };
+    const options: http.HttpRequestOptions = {
+      method: methodMap[req.method.toUpperCase()] ?? http.RequestMethod.GET,
+      header: req.headers,
+      extraData: req.body.length > 0 ? req.body : undefined,
+      expectDataType: http.HttpDataType.ARRAY_BUFFER,
+      connectTimeout: req.timeoutMs > 0 ? req.timeoutMs : 15000,
+      readTimeout: req.timeoutMs > 0 ? req.timeoutMs : 15000,
+      maxLimit: req.maxBytes > 0 ? req.maxBytes : 16 * 1024 * 1024,
+      usingCache: false,
+      maxRedirects: 0 // Single hop only; Cangjie state machine drives <=5 redirects & loop check
+    };
+    const res = await session.request(req.url, options);
+    const headersOut: Record<string, string> = {};
+    const rawHeaders = res.header as Record<string, Object> | undefined;
+    if (rawHeaders) {
+      for (const k of Object.keys(rawHeaders)) {
+        const v = rawHeaders[k];
+        headersOut[k.toLowerCase()] = Array.isArray(v) ? v.join('\n') : String(v);
+      }
+    }
+    let bodyText = '';
+    if (res.result instanceof ArrayBuffer) {
+      bodyText = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(new Uint8Array(res.result));
+    } else if (typeof res.result === 'string') {
+      bodyText = res.result;
+    }
+    return { statusCode: res.responseCode, headers: headersOut, body: bodyText };
+  } catch (err) {
+    const e = err as BusinessError;
+    return { statusCode: -1, headers: {}, body: `[HTTP_${e.code ?? 'ERR'}] ${e.message ?? String(err)}` };
+  } finally {
+    session.destroy();
+  }
+}
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined;
@@ -76,6 +127,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     installOhosPlatformRuntime(this.context);
     registerNativeControlModule(clashicControlNative as Object as NativeClashicControlModule);
+    registerHttpExecutor(executeSingleHttpStep);
     const controlInit = ClashicControlClient.init(this.context.filesDir);
     if (!controlInit.ok) {
       hilog.error(DOMAIN, 'ClashicControl', 'Failed to init clashicControl: %{public}s', formatControlError(controlInit.error));

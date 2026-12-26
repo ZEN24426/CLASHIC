@@ -468,7 +468,7 @@ struct Index {
       this.refreshingProfileId = id;
       this.saveStatus = '正在刷新订阅……';
       try {
-        const res = ClashicControlClient.refreshProfile(id);
+        const res = await ClashicControlClient.refreshProfileAsync(id);
         if (!this.pageActive || this.pageGeneration !== generation) return;
         if (res.ok) {
           this.saveStatus = `刷新成功（${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）。`;
@@ -1780,7 +1780,7 @@ struct Index {
       return;
     }
     const text: string = scanned.text.trim();
-    const cjRes = ClashicControlClient.parseAndImportPayload(text, '二维码配置');
+    const cjRes = await ClashicControlClient.parseAndImportPayloadAsync(text, '二维码配置');
     try {
       hilog.info(0x0000, 'ClashicQR', '[ClashicQR] import ok=%{public}s kind=%{public}s size=%{public}d err=%{public}s',
         String(cjRes.ok), cjRes.kind ?? '', cjRes.byteSize ?? 0, cjRes.error ? cjRes.error.code : '');

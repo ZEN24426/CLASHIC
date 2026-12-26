@@ -82,7 +82,7 @@ export struct ClashicReadmeImport {
     this.busy = true;
     this.status = '正在登录并获取订阅地址…';
     try {
-      const res = ClashicControlClient.readmeLoginAndImport(this.origin, email, password, this.origin);
+      const res = await ClashicControlClient.readmeLoginAndImportAsync(this.origin, email, password);
       if (!this.isCurrent(revision)) return;
       if (!res.ok) {
         this.status = formatControlError(res.error);
@@ -119,7 +119,7 @@ export struct ClashicReadmeImport {
     this.busy = true;
     this.status = '正在使用已保存的账号查询订阅…';
     try {
-      const res = ClashicControlClient.readmeLoginAndImport(account.origin, account.email, account.password, account.origin);
+      const res = await ClashicControlClient.readmeLoginAndImportAsync(account.origin, account.email, account.password);
       if (!this.isCurrent(revision)) return;
       if (!res.ok) {
         this.status = formatControlError(res.error);
