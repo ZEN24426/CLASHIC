@@ -307,8 +307,9 @@ struct Index {
     if (ClashicControlClient.isAvailable()) {
       const snap = ClashicControlClient.getSnapshot();
       if (!this.pageActive || this.pageGeneration !== generation) return;
+      const rawProfiles = Array.isArray(snap.profiles) ? snap.profiles : [];
       const activeId = snap.activeProfileId ?? snap.selectedProfileId ?? '';
-      const list: SubscriptionProfile[] = snap.profiles.map((dto): SubscriptionProfile => ({
+      const list: SubscriptionProfile[] = rawProfiles.map((dto): SubscriptionProfile => ({
         id: dto.id,
         name: dto.name,
         url: dto.sourceUrl,
@@ -318,7 +319,7 @@ struct Index {
         updatedAt: dto.updatedAtMs
       }));
       const map: Record<string, TrafficInfo | undefined> = {};
-      for (const dto of snap.profiles) {
+      for (const dto of rawProfiles) {
         if (dto.traffic !== null) {
           map[dto.id] = {
             upload: dto.traffic.upload,
@@ -334,6 +335,9 @@ struct Index {
       this.trafficMap = map;
       this.savedProfileReady = list.length > 0;
       this.profileListReady = true;
+      if (snap.lastError !== null && list.length === 0) {
+        this.saveStatus = formatControlError(snap.lastError);
+      }
       return;
     }
     if (this.profileManager === undefined) return;
@@ -1399,7 +1403,7 @@ struct Index {
   private connectionSettingsEditable(): boolean {
     if (ClashicControlClient.isAvailable()) {
       const snap = ClashicControlClient.getSnapshot();
-      return snap.canEditOrImport && snap.canSwitchProfile;
+      return snap.canEditOrImport !== false && snap.canSwitchProfile !== false;
     }
     return true;
   }

@@ -129,3 +129,36 @@ test('QR scan payload import surfaces explicit success and structured error with
   assert.equal(unavailable.error?.code, 'CONTROL_MODULE_LOAD_FAILED');
   assert.match(formatControlError(unavailable.error), /CONTROL_MODULE_LOAD_FAILED/);
 });
+
+test('getSnapshot normalizes empty, populated-with-traffic, and raw error envelopes without locking UI', () => {
+  const base = makeMockNative();
+  // 1) Empty vault snapshot matching clashic_control_facade.cj exact JSON shape
+  base.getSnapshot = () => '{"state":"Idle","derivedState":"Idle","runId":0,"activeProfileId":null,"selectedProfileId":null,"canEditOrImport":true,"canSwitchProfile":true,"delayGeneration":0,"lastError":null,"lastErrorText":"","profiles":[]}';
+  registerNativeControlModuleForTest(base);
+  try {
+    const emptySnap = ClashicControlClient.getSnapshot();
+    assert.ok(Array.isArray(emptySnap.profiles));
+    assert.equal(emptySnap.profiles.length, 0);
+    assert.equal(emptySnap.canEditOrImport, true);
+    assert.equal(emptySnap.canSwitchProfile, true);
+
+    // 2) Populated snapshot with subscription-userinfo traffic
+    base.getSnapshot = () => '{"state":"Running","derivedState":"Running","runId":3,"activeProfileId":"rm-1","selectedProfileId":"rm-1","canEditOrImport":true,"canSwitchProfile":true,"delayGeneration":2,"lastError":null,"lastErrorText":"","profiles":[{"id":"rm-1","name":"Main","sourceUrl":"https://sub.test/a","sourceKind":"readme-subscription","panelType":"V2Board","updatedAtMs":1700000000000,"revision":2,"byteSize":210000,"traffic":{"upload":100,"download":200,"total":1000,"expire":2000000000}}]}';
+    const fullSnap = ClashicControlClient.getSnapshot();
+    assert.equal(fullSnap.profiles.length, 1);
+    assert.equal(fullSnap.profiles[0].traffic?.total, 1000);
+    assert.equal(fullSnap.canEditOrImport, true);
+    assert.equal(fullSnap.canSwitchProfile, true);
+
+    // 3) Raw error envelope (e.g. dlopen failure / CONTROL_NOT_INITIALIZED) must NEVER yield undefined profiles or lock UI
+    base.getSnapshot = () => '{"ok":false,"error":{"code":"CONTROL_MODULE_LOAD_FAILED","message":"dlopen libohos_app_cangjie_entry.so failed","detail":""}}';
+    const errSnap = ClashicControlClient.getSnapshot();
+    assert.ok(Array.isArray(errSnap.profiles));
+    assert.equal(errSnap.profiles.length, 0);
+    assert.equal(errSnap.canEditOrImport, true);
+    assert.equal(errSnap.canSwitchProfile, true);
+    assert.equal(errSnap.lastError?.code, 'CONTROL_MODULE_LOAD_FAILED');
+  } finally {
+    registerNativeControlModuleForTest(undefined);
+  }
+});

@@ -250,6 +250,48 @@ function makeErrorSnapshot(err: ControlErrorDto): ControlSnapshotDto {
   };
 }
 
+function normalizeSnapshot(raw: string): ControlSnapshotDto {
+  const fallbackErr: ControlErrorDto = { code: 'CONTROL_PARSE_ERROR', message: 'Invalid snapshot JSON', detail: raw };
+  let parsed: Record<string, Object | null | undefined>;
+  try {
+    const obj: Object = JSON.parse(raw) as Object;
+    if (!obj || typeof obj !== 'object') {
+      return makeErrorSnapshot(fallbackErr);
+    }
+    parsed = obj as Record<string, Object | null | undefined>;
+  } catch (_) {
+    return makeErrorSnapshot(fallbackErr);
+  }
+  // If native bridge returned an error envelope ({ ok: false, error: ... })
+  // or omitted profiles, normalize cleanly without losing lock-free UI defaults.
+  if (parsed['ok'] === false && parsed['error'] && typeof parsed['error'] === 'object') {
+    return makeErrorSnapshot(parsed['error'] as ControlErrorDto);
+  }
+  const rawProfiles = parsed['profiles'];
+  const profiles: ProfileCardDto[] = Array.isArray(rawProfiles) ? (rawProfiles as ProfileCardDto[]) : [];
+  const lastErr = (parsed['lastError'] && typeof parsed['lastError'] === 'object')
+    ? (parsed['lastError'] as ControlErrorDto)
+    : null;
+  const lastErrText = typeof parsed['lastErrorText'] === 'string'
+    ? (parsed['lastErrorText'] as string)
+    : (lastErr ? `[${lastErr.code}] ${lastErr.message}` : '');
+  const state = (typeof parsed['state'] === 'string' ? parsed['state'] : 'Idle') as ControlVpnState;
+  const derivedState = (typeof parsed['derivedState'] === 'string' ? parsed['derivedState'] : state) as ControlVpnState;
+  return {
+    state,
+    derivedState,
+    runId: typeof parsed['runId'] === 'number' ? (parsed['runId'] as number) : 0,
+    activeProfileId: typeof parsed['activeProfileId'] === 'string' ? (parsed['activeProfileId'] as string) : null,
+    selectedProfileId: typeof parsed['selectedProfileId'] === 'string' ? (parsed['selectedProfileId'] as string) : null,
+    canEditOrImport: parsed['canEditOrImport'] !== false,
+    canSwitchProfile: parsed['canSwitchProfile'] !== false,
+    delayGeneration: typeof parsed['delayGeneration'] === 'number' ? (parsed['delayGeneration'] as number) : 0,
+    lastError: lastErr,
+    lastErrorText: lastErrText,
+    profiles
+  };
+}
+
 export class ClashicControlClient {
   private static initialized: boolean = false;
   private static currentFilesDir: string = '';
@@ -290,10 +332,7 @@ export class ClashicControlClient {
     if (!mod) {
       return makeErrorSnapshot(makeLoadError());
     }
-    return parseJson<ControlSnapshotDto>(
-      mod.getSnapshot(),
-      makeErrorSnapshot({ code: 'CONTROL_PARSE_ERROR', message: 'Invalid snapshot JSON', detail: '' })
-    );
+    return normalizeSnapshot(mod.getSnapshot());
   }
 
   static clearError(): ControlSnapshotDto {
@@ -301,7 +340,7 @@ export class ClashicControlClient {
     if (!mod) {
       return makeErrorSnapshot(makeLoadError());
     }
-    return parseJson<ControlSnapshotDto>(mod.clearError(), makeErrorSnapshot(makeLoadError()));
+    return normalizeSnapshot(mod.clearError());
   }
 
   static beginStart(profileId: string): { ok: boolean; runId: number; state: ControlVpnState; error?: ControlErrorDto | null } {
@@ -381,7 +420,8 @@ export class ClashicControlClient {
     if (!mod) {
       return [];
     }
-    return parseJson<ProfileCardDto[]>(mod.listProfiles(), []);
+    const parsed = parseJson<Object>(mod.listProfiles(), []);
+    return Array.isArray(parsed) ? (parsed as ProfileCardDto[]) : [];
   }
 
   static deleteProfile(id: string): { ok: boolean; error?: ControlErrorDto | null } {

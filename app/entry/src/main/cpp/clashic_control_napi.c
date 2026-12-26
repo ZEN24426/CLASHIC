@@ -23,14 +23,60 @@ static cj_invoke_bytes_fn g_invoke_bytes = NULL;
 static cj_free_fn g_free = NULL;
 static char g_load_err[512] = {0};
 
+static void preload_runtime_deps(const char* origin_dir) {
+  static const char* const kRuntimeLibs[] = {
+    "libcangjie-std-io.so",
+    "libcangjie-std-binary.so",
+    "libcangjie-std-math.numeric.so",
+    "libohos.labels.so",
+    "libohos.business_exception.so",
+    "libohos.callback_invoke.so",
+    "libohos.hilog.so",
+    "libohos.ffi.so",
+    "libohos.ark_interop.so",
+    "libohos.net.connection.so",
+    "libohos.net.http.so"
+  };
+  char path[512];
+  for (size_t i = 0; i < sizeof(kRuntimeLibs) / sizeof(kRuntimeLibs[0]); i++) {
+    snprintf(path, sizeof(path), "%s/runtime/%s", origin_dir, kRuntimeLibs[i]);
+    void* h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+    if (!h) {
+      const char* err = dlerror();
+      OH_LOG_WARN(LOG_APP, "preload %s skipped: %{public}s", path, err ? err : "unknown");
+    }
+  }
+}
+
 static int ensure_loaded(void) {
   pthread_mutex_lock(&g_lock);
   if (g_invoke != NULL && g_invoke_bytes != NULL && g_free != NULL) {
     pthread_mutex_unlock(&g_lock);
     return 1;
   }
+
+  // Derive $ORIGIN from this .so's own path and preload runtime/*.so deps first
+  // because HarmonyOS musl does not inherit RUNPATH into transitive dlopen calls.
+  char origin_dir[256] = {0};
+  Dl_info info;
+  if (dladdr((void*)&ensure_loaded, &info) != 0 && info.dli_fname != NULL) {
+    strncpy(origin_dir, info.dli_fname, sizeof(origin_dir) - 1);
+    char* slash = strrchr(origin_dir, '/');
+    if (slash != NULL) {
+      *slash = '\0';
+      preload_runtime_deps(origin_dir);
+    }
+  }
+
   dlerror();
-  g_cj_handle = dlopen("libohos_app_cangjie_entry.so", RTLD_LAZY | RTLD_GLOBAL);
+  if (origin_dir[0] != '\0') {
+    char entry_path[512];
+    snprintf(entry_path, sizeof(entry_path), "%s/libohos_app_cangjie_entry.so", origin_dir);
+    g_cj_handle = dlopen(entry_path, RTLD_LAZY | RTLD_GLOBAL);
+  }
+  if (!g_cj_handle) {
+    g_cj_handle = dlopen("libohos_app_cangjie_entry.so", RTLD_LAZY | RTLD_GLOBAL);
+  }
   if (!g_cj_handle) {
     const char* err = dlerror();
     snprintf(g_load_err, sizeof(g_load_err), "dlopen libohos_app_cangjie_entry.so failed: %s", err ? err : "unknown");
