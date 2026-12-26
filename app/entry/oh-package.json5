@@ -7,8 +7,6 @@
   "license": "",
   "dependencies": {
     "libclashic_core_info.so": "file:./src/main/cpp/types/libclashic_core_info",
-    "libclashic_config_inspection.so": "file:./src/main/cpp/types/libclashic_config_inspection",
-    "libclashic_control.so": "file:./src/main/cpp/types/libclashic_control"
+    "libclashic_config_inspection.so": "file:./src/main/cpp/types/libclashic_config_inspection"
   }
 }
-

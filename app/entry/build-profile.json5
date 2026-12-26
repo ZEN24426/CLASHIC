@@ -1,15 +1,6 @@
 {
   "apiType": "stageMode",
   "buildOption": {
-    "cangjieOptions": {
-      "path": "./src/main/cangjie/cjpm.toml",
-      "abiFilters": [
-        "arm64-v8a"
-      ],
-      "strictCheckDependencies": false,
-      "collectSDKLibs": true,
-      "checkDeviceTypes": false
-    },
     "externalNativeOptions": {
       "path": "./src/main/cpp/CMakeLists.txt",
       "arguments": "",
@@ -17,22 +8,6 @@
       "abiFilters": [
         "arm64-v8a"
       ]
-    },
-    "nativeLib": {
-      "filter": {
-        "excludes": [
-          "**/runtime/libboundscheck.so",
-          "**/runtime/libcangjie-runtime.so",
-          "**/runtime/libcangjie-std-collection.so",
-          "**/runtime/libcangjie-std-convert.so",
-          "**/runtime/libcangjie-std-core.so",
-          "**/runtime/libcangjie-std-fs.so",
-          "**/runtime/libcangjie-std-math.so",
-          "**/runtime/libcangjie-std-random.so",
-          "**/runtime/libcangjie-std-sync.so",
-          "**/runtime/libcangjie-std-time.so"
-        ]
-      }
     },
     "resOptions": {
       "copyCodeResource": {
@@ -53,14 +28,14 @@
           }
         }
       }
-    },
+    }
   ],
   "targets": [
     {
       "name": "default"
     },
     {
-      "name": "ohosTest",
+      "name": "ohosTest"
     }
   ]
 }

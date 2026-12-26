@@ -1,47 +1,25 @@
-/**
- * Strongly-typed ArkTS/TS client wrapping the pure Cangjie `clashicControl`
- * ark_interop facade (libohos_app_cangjie_entry.so).
- *
- * Guarantees:
- * - Zero silent fallback to legacy Harbor 48 KiB / maxRedirects:0 logic.
- * - Surfaces explicit CONTROL_MODULE_LOAD_FAILED errors when native module cannot be loaded.
- * - Pure TypeScript with no @kit.* imports so it is directly unit-testable under Node.
- */
+import { ImportPayloadParser } from './control/ImportPayloadParser.ts';
+import { MemoryStorageBackend, ProfileVault } from './control/ProfileVault.ts';
+import { ProxySelectionState } from './control/ProxySelectionState.ts';
+import { ReadmeSubscriptionService } from './control/ReadmeSubscriptionService.ts';
+import { SubscriptionEngine } from './control/SubscriptionEngine.ts';
+import { VpnSessionMachine } from './control/VpnSessionMachine.ts';
+import type { VpnAdapterResult, VpnRuntimeAdapter } from './control/VpnSessionMachine.ts';
+import {
+  formatError,
+  makeError,
+  utf8Encode
+} from './control/types.ts';
+import type {
+  ControlError,
+  ControlVpnState,
+  HttpTransport,
+  ProfileMetadata,
+  StorageBackend,
+  TrafficInfo
+} from './control/types.ts';
 
-export type ControlVpnState =
-  | 'Idle'
-  | 'PreparingVpn'
-  | 'TunReady'
-  | 'CoreStarting'
-  | 'Running'
-  | 'Switching'
-  | 'Stopping'
-  | 'Error';
-
-export interface ControlErrorDto {
-  code: string;
-  message: string;
-  detail: string;
-}
-
-export interface ControlTrafficDto {
-  upload: number;
-  download: number;
-  total: number;
-  expire: number;
-}
-
-export interface ProfileCardDto {
-  id: string;
-  name: string;
-  sourceUrl: string;
-  sourceKind: string;
-  panelType: string;
-  updatedAtMs: number;
-  revision: number;
-  byteSize: number;
-  traffic: ControlTrafficDto | null;
-}
+export type { ControlError as ControlErrorDto, ControlVpnState, TrafficInfo as ControlTrafficDto, ProfileMetadata as ProfileCardDto };
 
 export interface ControlSnapshotDto {
   state: ControlVpnState;
@@ -52,9 +30,9 @@ export interface ControlSnapshotDto {
   canEditOrImport: boolean;
   canSwitchProfile: boolean;
   delayGeneration: number;
-  lastError: ControlErrorDto | null;
+  lastError: ControlError | null;
   lastErrorText: string;
-  profiles: ProfileCardDto[];
+  profiles: ProfileMetadata[];
 }
 
 export interface VpnTransitionDto {
@@ -66,7 +44,7 @@ export interface VpnTransitionDto {
   usedHotReload: boolean;
   rolledBack: boolean;
   discardedStaleTun: boolean;
-  error: ControlErrorDto | null;
+  error: ControlError | null;
 }
 
 export interface ImportResultDto {
@@ -78,8 +56,8 @@ export interface ImportResultDto {
   byteSize?: number;
   nodeCount?: number;
   decodedFromBase64?: boolean;
-  traffic?: ControlTrafficDto | null;
-  error?: ControlErrorDto | null;
+  traffic?: TrafficInfo | null;
+  error?: ControlError | null;
 }
 
 export interface ProfileContentDto {
@@ -87,7 +65,7 @@ export interface ProfileContentDto {
   profileId?: string;
   byteSize?: number;
   content?: string;
-  error?: ControlErrorDto | null;
+  error?: ControlError | null;
 }
 
 export interface ActiveProfilePathDto {
@@ -96,7 +74,7 @@ export interface ActiveProfilePathDto {
   activeConfigPath?: string;
   coreHomeDir?: string;
   vaultDir?: string;
-  error?: ControlErrorDto | null;
+  error?: ControlError | null;
 }
 
 export interface ProxySelectDto {
@@ -104,527 +82,351 @@ export interface ProxySelectDto {
   group?: string;
   selected?: string | null;
   previous?: string;
-  error?: ControlErrorDto | null;
+  error?: ControlError | null;
 }
 
 export interface DelayGenerationDto {
   ok: boolean;
   generation?: number;
-  error?: ControlErrorDto | null;
+  error?: ControlError | null;
 }
 
-export interface HttpStepRequest {
-  method: string;
-  url: string;
-  headers: Record<string, string>;
-  body: string;
-  timeoutMs: number;
-  maxBytes: number;
-}
+class VaultVpnRuntimeAdapter implements VpnRuntimeAdapter {
+  private readonly vault: ProfileVault;
+  private running: boolean = false;
+  private activeId: string | null = null;
 
-export interface HttpStepResponse {
-  statusCode: number;
-  headers: Record<string, string>;
-  body: string;
-}
-
-export type HttpStepExecutor = (req: HttpStepRequest) => Promise<HttpStepResponse>;
-
-interface HttpFlowStepDto {
-  status: 'need_http' | 'done' | 'error';
-  sessionId?: number;
-  request?: HttpStepRequest;
-  ok?: boolean;
-  kind?: string;
-  profileId?: string;
-  panelType?: string;
-  redirectCount?: number;
-  byteSize?: number;
-  nodeCount?: number;
-  decodedFromBase64?: boolean;
-  traffic?: ControlTrafficDto | null;
-  error?: ControlErrorDto | null;
-}
-
-export interface NativeClashicControlModule {
-  init(filesDir: string): string;
-  getSnapshot(): string;
-  clearError(): string;
-  beginStart(profileId: string): string;
-  markTunReady(runId: number, tunFd: number): string;
-  markCoreStarting(runId: number): string;
-  completeCoreStart(runId: number, profileId: string, tunFd: number): string;
-  failTransition(runId: number, code: string, message: string, detail: string): string;
-  stopVpn(): string;
-  handleWatchdogTimeout(reason: string): string;
-  reconcileVpnState(actualRunning: boolean, activeProfileId: string): string;
-  switchProfile(targetId: string, autoRollback: boolean, keepSelectionOnFailure: boolean): string;
-  listProfiles(): string;
-  deleteProfile(id: string): string;
-  startHttpFlow?(kind: string, a1: string, a2: string, a3: string): string;
-  submitHttpResponse?(sessionId: number, statusCode: number, headersJson: string, bodyOrErr: string): string;
-  parseAndImportPayload(rawText: string, name: string): string;
-  importRawFileBytes(bytes: ArrayBuffer, name: string): string;
-  readmeLoginAndImport(origin: string, email: string, password: string, name: string): string;
-  refreshProfile(profileId: string): string;
-  optimisticSelectProxy(group: string, proxy: string): string;
-  confirmSelectProxy(group: string, proxy: string): string;
-  rollbackSelectProxy(group: string): string;
-  nextDelayGeneration(): string;
-  cancelDelayTests(): string;
-  getProfileContent(profileId: string): string;
-  getActiveProfilePath(): string;
-}
-
-type LoaderRecord = Record<string, Object | undefined>;
-
-let injectedModule: NativeClashicControlModule | undefined;
-let injectedHttpExecutor: HttpStepExecutor | undefined;
-let lastLoadError: string = '';
-
-export function registerHttpExecutor(executor: HttpStepExecutor | undefined): void {
-  injectedHttpExecutor = executor;
-}
-
-function isValidModule(candidate: Object | undefined): candidate is NativeClashicControlModule {
-  if (!candidate || typeof candidate !== 'object') {
-    return false;
-  }
-  const rec = candidate as Record<string, Object | undefined>;
-  return typeof rec['init'] === 'function' &&
-    typeof rec['getSnapshot'] === 'function' &&
-    typeof rec['parseAndImportPayload'] === 'function' &&
-    typeof rec['beginStart'] === 'function';
-}
-
-export function registerNativeControlModule(mod: NativeClashicControlModule | undefined): void {
-  injectedModule = mod;
-  lastLoadError = '';
-}
-
-export function registerNativeControlModuleForTest(mod: NativeClashicControlModule | undefined): void {
-  registerNativeControlModule(mod);
-}
-
-export function getControlLoadError(): string {
-  return lastLoadError;
-}
-
-function resolveNativeModule(): NativeClashicControlModule | undefined {
-  if (injectedModule) {
-    return injectedModule;
-  }
-  const root = globalThis as Object as LoaderRecord;
-  const attempts: string[] = [];
-
-  // 1) Direct globalThis mount (if registered via EntryAbility or ark_interop)
-  const direct = root['clashicControl'];
-  if (isValidModule(direct)) {
-    return direct;
-  }
-  attempts.push('globalThis.clashicControl: unavailable');
-
-  // 2) Standard HarmonyOS NAPI bridge (libclashic_control.so wrapping @C exports)
-  const reqNapi = root['requireNapi'];
-  if (typeof reqNapi === 'function') {
-    try {
-      const mod = (reqNapi as (name: string) => Object | undefined)('clashic_control');
-      if (isValidModule(mod)) {
-        return mod;
-      }
-      attempts.push('requireNapi(clashic_control): invalid exports');
-    } catch (e) {
-      attempts.push(`requireNapi(clashic_control) error: ${String(e)}`);
-    }
-  } else {
-    attempts.push('globalThis.requireNapi: missing');
+  constructor(vault: ProfileVault) {
+    this.vault = vault;
   }
 
-  // 3) Optional requireCJLib probe (only when SDK ships libark_interop_loader.so)
-  const reqCj = root['requireCJLib'];
-  if (typeof reqCj === 'function') {
-    try {
-      const mod = (reqCj as (name: string) => Object | undefined)('libohos_app_cangjie_entry.so');
-      if (isValidModule(mod)) {
-        return mod;
-      }
-      attempts.push('requireCJLib(libohos_app_cangjie_entry.so): invalid exports');
-    } catch (e) {
-      attempts.push(`requireCJLib error: ${String(e)}`);
-    }
+  supportsHotReload(): boolean { return false; }
+
+  activateProfile(profileId: string): VpnAdapterResult {
+    const res = this.vault.setActive(profileId);
+    if (!res.ok) return { ok: false, error: res.error };
+    this.activeId = profileId;
+    return { ok: true };
   }
 
-  lastLoadError = `[CONTROL_MODULE_LOAD_FAILED] ${attempts.join(' | ')}`;
-  return undefined;
-}
-
-function parseJson<T>(raw: string, fallback: T): T {
-  try {
-    return JSON.parse(raw) as T;
-  } catch (_) {
-    return fallback;
+  start(profileId: string, _timeoutMs: number): VpnAdapterResult {
+    this.running = true;
+    this.activeId = profileId;
+    return { ok: true };
   }
-}
 
-function makeLoadError(): ControlErrorDto {
-  return {
-    code: 'CONTROL_MODULE_LOAD_FAILED',
-    message: 'Pure Cangjie clashicControl module could not be loaded',
-    detail: lastLoadError || 'libohos_app_cangjie_entry.so not registered'
-  };
-}
-
-function makeErrorSnapshot(err: ControlErrorDto): ControlSnapshotDto {
-  return {
-    state: 'Error',
-    derivedState: 'Error',
-    runId: 0,
-    activeProfileId: null,
-    selectedProfileId: null,
-    canEditOrImport: true,
-    canSwitchProfile: true,
-    delayGeneration: 0,
-    lastError: err,
-    lastErrorText: `[${err.code}] ${err.message}${err.detail ? ': ' + err.detail : ''}`,
-    profiles: []
-  };
-}
-
-function normalizeSnapshot(raw: string): ControlSnapshotDto {
-  const fallbackErr: ControlErrorDto = { code: 'CONTROL_PARSE_ERROR', message: 'Invalid snapshot JSON', detail: raw };
-  let parsed: Record<string, Object | null | undefined>;
-  try {
-    const obj: Object = JSON.parse(raw) as Object;
-    if (!obj || typeof obj !== 'object') {
-      return makeErrorSnapshot(fallbackErr);
-    }
-    parsed = obj as Record<string, Object | null | undefined>;
-  } catch (_) {
-    return makeErrorSnapshot(fallbackErr);
+  stop(_timeoutMs: number): VpnAdapterResult {
+    this.running = false;
+    return { ok: true };
   }
-  // If native bridge returned an error envelope ({ ok: false, error: ... })
-  // or omitted profiles, normalize cleanly without losing lock-free UI defaults.
-  if (parsed['ok'] === false && parsed['error'] && typeof parsed['error'] === 'object') {
-    return makeErrorSnapshot(parsed['error'] as ControlErrorDto);
+
+  reload(_profileId: string, _timeoutMs: number): VpnAdapterResult {
+    return { ok: false, error: makeError('HOT_RELOAD_UNSUPPORTED', 'Using atomic stop-activate-start') };
   }
-  const rawProfiles = parsed['profiles'];
-  const profiles: ProfileCardDto[] = Array.isArray(rawProfiles) ? (rawProfiles as ProfileCardDto[]) : [];
-  const lastErr = (parsed['lastError'] && typeof parsed['lastError'] === 'object')
-    ? (parsed['lastError'] as ControlErrorDto)
-    : null;
-  const lastErrText = typeof parsed['lastErrorText'] === 'string'
-    ? (parsed['lastErrorText'] as string)
-    : (lastErr ? `[${lastErr.code}] ${lastErr.message}` : '');
-  const state = (typeof parsed['state'] === 'string' ? parsed['state'] : 'Idle') as ControlVpnState;
-  const derivedState = (typeof parsed['derivedState'] === 'string' ? parsed['derivedState'] : state) as ControlVpnState;
-  return {
-    state,
-    derivedState,
-    runId: typeof parsed['runId'] === 'number' ? (parsed['runId'] as number) : 0,
-    activeProfileId: typeof parsed['activeProfileId'] === 'string' ? (parsed['activeProfileId'] as string) : null,
-    selectedProfileId: typeof parsed['selectedProfileId'] === 'string' ? (parsed['selectedProfileId'] as string) : null,
-    canEditOrImport: parsed['canEditOrImport'] !== false,
-    canSwitchProfile: parsed['canSwitchProfile'] !== false,
-    delayGeneration: typeof parsed['delayGeneration'] === 'number' ? (parsed['delayGeneration'] as number) : 0,
-    lastError: lastErr,
-    lastErrorText: lastErrText,
-    profiles
-  };
+
+  discardTun(_runId: number, _tunFd: number): void {}
+  isActuallyRunning(): boolean { return this.running; }
+  currentActiveProfileId(): string | null { return this.activeId; }
 }
 
+const unconfiguredTransport: HttpTransport = {
+  async send(req) {
+    return { ok: false, error: makeError('HTTP_TRANSPORT_MISSING', 'HTTP transport is not configured', req.url) };
+  }
+};
+
+export function formatControlError(err?: ControlError | null): string {
+  return formatError(err);
+}
+
+/**
+ * Pure ArkTS / TypeScript control plane facade.
+ * Zero ark_interop, zero dlopen, zero cangjieOptions runtime risk.
+ */
 export class ClashicControlClient {
+  private static storage: StorageBackend = new MemoryStorageBackend();
+  private static transport: HttpTransport = unconfiguredTransport;
+  private static vault: ProfileVault = new ProfileVault(ClashicControlClient.storage);
+  private static subEngine: SubscriptionEngine = new SubscriptionEngine(ClashicControlClient.transport);
+  private static readmeService: ReadmeSubscriptionService = new ReadmeSubscriptionService(ClashicControlClient.transport, ClashicControlClient.subEngine);
+  private static vpnMachine: VpnSessionMachine = new VpnSessionMachine(new VaultVpnRuntimeAdapter(ClashicControlClient.vault));
+  private static selectionState: ProxySelectionState = new ProxySelectionState();
+  private static lastErrorText: string = '';
   private static initialized: boolean = false;
   private static currentFilesDir: string = '';
 
-  static isAvailable(): boolean {
-    return resolveNativeModule() !== undefined;
+  static configureAdapters(storage: StorageBackend, transport: HttpTransport): void {
+    ClashicControlClient.storage = storage;
+    ClashicControlClient.transport = transport;
+    ClashicControlClient.vault = new ProfileVault(storage);
+    ClashicControlClient.subEngine = new SubscriptionEngine(transport);
+    ClashicControlClient.readmeService = new ReadmeSubscriptionService(transport, ClashicControlClient.subEngine);
+    ClashicControlClient.vpnMachine = new VpnSessionMachine(new VaultVpnRuntimeAdapter(ClashicControlClient.vault));
+    ClashicControlClient.selectionState = new ProxySelectionState();
+    ClashicControlClient.lastErrorText = '';
+    ClashicControlClient.initialized = true;
   }
 
-  static init(filesDir: string): { ok: boolean; snapshot?: ControlSnapshotDto; error?: ControlErrorDto } {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
+  static isAvailable(): boolean {
+    return true;
+  }
+
+  static init(filesDir: string): { ok: boolean; snapshot?: ControlSnapshotDto; error?: ControlError } {
     ClashicControlClient.currentFilesDir = filesDir;
-    const raw = mod.init(filesDir);
-    const parsed = parseJson<{ ok: boolean; snapshot?: ControlSnapshotDto; error?: ControlErrorDto }>(
-      raw,
-      { ok: false, error: { code: 'CONTROL_PARSE_ERROR', message: 'Invalid init response JSON', detail: raw } }
-    );
-    if (parsed.ok) {
-      ClashicControlClient.initialized = true;
-    }
-    return parsed;
+    ClashicControlClient.initialized = true;
+    return { ok: true, snapshot: ClashicControlClient.getSnapshot() };
   }
 
   static ensureInitialized(): boolean {
-    if (ClashicControlClient.initialized) {
-      return true;
-    }
-    if (ClashicControlClient.currentFilesDir.length > 0) {
-      return ClashicControlClient.init(ClashicControlClient.currentFilesDir).ok;
-    }
-    return false;
+    return ClashicControlClient.initialized || ClashicControlClient.currentFilesDir.length > 0;
   }
 
   static getSnapshot(): ControlSnapshotDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return makeErrorSnapshot(makeLoadError());
-    }
-    return normalizeSnapshot(mod.getSnapshot());
+    const sm = ClashicControlClient.vpnMachine;
+    const activeId = sm.activeProfileId ?? ClashicControlClient.vault.activeProfileId;
+    return {
+      state: sm.state,
+      derivedState: sm.deriveState(),
+      runId: sm.currentRunId,
+      activeProfileId: activeId,
+      selectedProfileId: sm.selectedProfileId ?? ClashicControlClient.vault.activeProfileId,
+      canEditOrImport: sm.canEditOrImportProfile(),
+      canSwitchProfile: sm.canSwitchProfile(),
+      delayGeneration: ClashicControlClient.selectionState.delayGeneration,
+      lastError: sm.lastError,
+      lastErrorText: ClashicControlClient.lastErrorText,
+      profiles: ClashicControlClient.vault.listProfiles()
+    };
   }
 
   static clearError(): ControlSnapshotDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return makeErrorSnapshot(makeLoadError());
-    }
-    return normalizeSnapshot(mod.clearError());
+    ClashicControlClient.lastErrorText = '';
+    return ClashicControlClient.getSnapshot();
   }
 
-  static beginStart(profileId: string): { ok: boolean; runId: number; state: ControlVpnState; error?: ControlErrorDto | null } {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId: 0, state: 'Error', error: makeLoadError() };
-    }
-    return parseJson(mod.beginStart(profileId), { ok: false, runId: 0, state: 'Error', error: makeLoadError() });
+  static beginStart(profileId: string): { ok: boolean; runId: number; state: ControlVpnState; error?: ControlError | null } {
+    const res = ClashicControlClient.vpnMachine.beginStart(profileId);
+    return { ok: res.ok, runId: res.runId, state: res.state, error: res.error };
   }
 
   static markTunReady(runId: number, tunFd: number): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.markTunReady(runId, tunFd), { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    return ClashicControlClient.vpnMachine.markTunReady(runId, tunFd);
   }
 
   static markCoreStarting(runId: number): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.markCoreStarting(runId), { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    return ClashicControlClient.vpnMachine.markCoreStarting(runId);
   }
 
   static completeCoreStart(runId: number, profileId: string, tunFd: number = -1): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.completeCoreStart(runId, profileId, tunFd), { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    return ClashicControlClient.vpnMachine.completeCoreStart(runId, profileId, tunFd);
   }
 
   static failTransition(runId: number, code: string, message: string, detail: string = ''): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.failTransition(runId, code, message, detail), { ok: false, runId, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    const err = makeError(code, message, detail);
+    ClashicControlClient.lastErrorText = formatError(err);
+    return ClashicControlClient.vpnMachine.failTransition(runId, err);
   }
 
   static stopVpn(): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId: 0, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.stopVpn(), { ok: false, runId: 0, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    ClashicControlClient.selectionState.cancelDelayTests();
+    return ClashicControlClient.vpnMachine.stop();
   }
 
   static handleWatchdogTimeout(reason: string): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId: 0, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.handleWatchdogTimeout(reason), { ok: false, runId: 0, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    const res = ClashicControlClient.vpnMachine.handleWatchdogTimeout(reason);
+    if (res.error) ClashicControlClient.lastErrorText = formatError(res.error);
+    return res;
   }
 
   static reconcileVpnState(actualRunning: boolean, activeProfileId: string = ''): ControlSnapshotDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return makeErrorSnapshot(makeLoadError());
-    }
-    return parseJson<ControlSnapshotDto>(mod.reconcileVpnState(actualRunning, activeProfileId), makeErrorSnapshot(makeLoadError()));
+    ClashicControlClient.vpnMachine.reconcile(actualRunning, activeProfileId || null);
+    return ClashicControlClient.getSnapshot();
   }
 
   static switchProfile(targetId: string, autoRollback: boolean = true, keepSelectionOnFailure: boolean = true): VpnTransitionDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, runId: 0, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() };
-    }
-    return parseJson<VpnTransitionDto>(mod.switchProfile(targetId, autoRollback, keepSelectionOnFailure), { ok: false, runId: 0, state: 'Error', activeProfileId: null, selectedProfileId: null, usedHotReload: false, rolledBack: false, discardedStaleTun: false, error: makeLoadError() });
+    ClashicControlClient.selectionState.cancelDelayTests();
+    const res = ClashicControlClient.vpnMachine.switchProfile(targetId, autoRollback, keepSelectionOnFailure);
+    if (res.error) ClashicControlClient.lastErrorText = formatError(res.error);
+    return res;
   }
 
-  static listProfiles(): ProfileCardDto[] {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return [];
-    }
-    const parsed = parseJson<Object>(mod.listProfiles(), []);
-    return Array.isArray(parsed) ? (parsed as ProfileCardDto[]) : [];
+  static listProfiles(): ProfileMetadata[] {
+    return ClashicControlClient.vault.listProfiles();
   }
 
-  static deleteProfile(id: string): { ok: boolean; error?: ControlErrorDto | null } {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson(mod.deleteProfile(id), { ok: false, error: makeLoadError() });
+  static deleteProfile(id: string): { ok: boolean; error?: ControlError | null } {
+    return ClashicControlClient.vault.deleteProfile(id);
   }
 
   static parseAndImportPayload(rawText: string, name: string = 'Imported Profile'): ImportResultDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
+    const parsed = ImportPayloadParser.parse(rawText);
+    if (!parsed.ok || !parsed.kind) {
+      if (parsed.error) ClashicControlClient.lastErrorText = formatError(parsed.error);
+      return { ok: false, error: parsed.error };
     }
-    return parseJson<ImportResultDto>(mod.parseAndImportPayload(rawText, name), { ok: false, error: makeLoadError() });
-  }
-
-  static async runHttpFlow(kind: string, a1: string, a2: string = '', a3: string = ''): Promise<ImportResultDto> {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
+    if (parsed.kind === 'RemoteSubscription') {
+      return { ok: false, kind: 'RemoteSubscription', error: makeError('USE_ASYNC_IMPORT', 'Use parseAndImportPayloadAsync for remote URLs', parsed.subscriptionUrl) };
     }
-    if (typeof mod.startHttpFlow !== 'function' || typeof mod.submitHttpResponse !== 'function') {
-      return { ok: false, error: { code: 'FLOW_UNSUPPORTED', message: 'Native module missing startHttpFlow/submitHttpResponse', detail: '' } };
-    }
-    let step = parseJson<HttpFlowStepDto>(mod.startHttpFlow(kind, a1, a2, a3), {
-      status: 'error',
-      ok: false,
-      error: { code: 'CONTROL_PARSE_ERROR', message: 'Invalid startHttpFlow JSON', detail: '' }
+    const profileId = `imp-${Date.now()}`;
+    const bytes = utf8Encode(parsed.yamlContent);
+    const saveRes = ClashicControlClient.vault.saveProfile(profileId, name, bytes, {
+      sourceKind: parsed.sourceLabel,
+      updatedAtMs: Date.now(),
+      setAsActive: true
     });
-    for (let guard = 0; guard < 12; guard++) {
-      if (step.status === 'done') {
-        return {
-          ok: true,
-          kind: step.kind,
-          profileId: step.profileId,
-          panelType: step.panelType,
-          redirectCount: step.redirectCount,
-          byteSize: step.byteSize,
-          nodeCount: step.nodeCount,
-          decodedFromBase64: step.decodedFromBase64,
-          traffic: step.traffic
-        };
-      }
-      if (step.status !== 'need_http' || !step.request || step.sessionId === undefined) {
-        return { ok: false, panelType: step.panelType, redirectCount: step.redirectCount, error: step.error ?? makeLoadError() };
-      }
-      if (!injectedHttpExecutor) {
-        return { ok: false, error: { code: 'HTTP_EXECUTOR_MISSING', message: 'ArkTS HTTP executor is not registered', detail: '' } };
-      }
-      let resp: HttpStepResponse;
-      try {
-        resp = await injectedHttpExecutor(step.request);
-      } catch (e) {
-        resp = { statusCode: -1, headers: {}, body: e instanceof Error ? e.message : String(e) };
-      }
-      step = parseJson<HttpFlowStepDto>(
-        mod.submitHttpResponse(step.sessionId, resp.statusCode, JSON.stringify(resp.headers ?? {}), resp.body ?? ''),
-        { status: 'error', ok: false, error: { code: 'CONTROL_PARSE_ERROR', message: 'Invalid submitHttpResponse JSON', detail: '' } }
-      );
+    if (!saveRes.ok) {
+      return { ok: false, kind: parsed.kind, error: saveRes.error };
     }
-    return { ok: false, error: { code: 'FLOW_STEP_LIMIT', message: 'HTTP flow exceeded max steps', detail: '' } };
+    return {
+      ok: true,
+      kind: parsed.kind,
+      profileId,
+      byteSize: bytes.length,
+      nodeCount: parsed.nodeCount,
+      decodedFromBase64: parsed.decodedFromBase64
+    };
   }
 
-  static parseAndImportPayloadAsync(rawText: string, name: string = 'Imported Profile'): Promise<ImportResultDto> {
-    return ClashicControlClient.runHttpFlow('payload', rawText, name, '');
-  }
-
-  static readmeLoginAndImportAsync(origin: string, email: string, password: string): Promise<ImportResultDto> {
-    return ClashicControlClient.runHttpFlow('readme', origin, email, password);
-  }
-
-  static refreshProfileAsync(profileId: string): Promise<ImportResultDto> {
-    return ClashicControlClient.runHttpFlow('refresh', profileId, '', '');
+  static async parseAndImportPayloadAsync(rawText: string, name: string = 'Imported Profile'): Promise<ImportResultDto> {
+    const parsed = ImportPayloadParser.parse(rawText);
+    if (!parsed.ok || !parsed.kind) {
+      if (parsed.error) ClashicControlClient.lastErrorText = formatError(parsed.error);
+      return { ok: false, error: parsed.error };
+    }
+    const profileId = `imp-${Date.now()}`;
+    if (parsed.kind === 'RemoteSubscription') {
+      const fetched = await ClashicControlClient.subEngine.refreshProfile(
+        ClashicControlClient.vault,
+        profileId,
+        name,
+        parsed.subscriptionUrl,
+        { sourceKind: parsed.sourceLabel, panelType: 'direct', setAsActive: true }
+      );
+      if (!fetched.ok) {
+        if (fetched.error) ClashicControlClient.lastErrorText = formatError(fetched.error);
+        return { ok: false, kind: 'RemoteSubscription', redirectCount: fetched.redirectCount, error: fetched.error };
+      }
+      return {
+        ok: true,
+        kind: 'RemoteSubscription',
+        profileId,
+        redirectCount: fetched.redirectCount,
+        byteSize: fetched.byteSize,
+        traffic: fetched.traffic
+      };
+    }
+    const bytes = utf8Encode(parsed.yamlContent);
+    const saveRes = ClashicControlClient.vault.saveProfile(profileId, name, bytes, {
+      sourceKind: parsed.sourceLabel,
+      updatedAtMs: Date.now(),
+      setAsActive: true
+    });
+    if (!saveRes.ok) {
+      return { ok: false, kind: parsed.kind, error: saveRes.error };
+    }
+    return {
+      ok: true,
+      kind: parsed.kind,
+      profileId,
+      byteSize: bytes.length,
+      nodeCount: parsed.nodeCount,
+      decodedFromBase64: parsed.decodedFromBase64
+    };
   }
 
   static importRawFileBytes(bytes: ArrayBuffer, name: string = 'Imported File'): ImportResultDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
+    const data = new Uint8Array(bytes);
+    const profileId = `file-${Date.now()}`;
+    const saveRes = ClashicControlClient.vault.saveProfile(profileId, name, data, {
+      sourceKind: 'file',
+      updatedAtMs: Date.now(),
+      setAsActive: true
+    });
+    if (!saveRes.ok) {
+      if (saveRes.error) ClashicControlClient.lastErrorText = formatError(saveRes.error);
+      return { ok: false, error: saveRes.error };
     }
-    return parseJson<ImportResultDto>(mod.importRawFileBytes(bytes, name), { ok: false, error: makeLoadError() });
+    return { ok: true, profileId, byteSize: data.length };
   }
 
-  static readmeLoginAndImport(origin: string, email: string, password: string, name: string = 'README Subscription'): ImportResultDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
+  static async readmeLoginAndImportAsync(origin: string, email: string, password: string, name?: string): Promise<ImportResultDto> {
+    const profileId = `readme-${Date.now()}`;
+    const res = await ClashicControlClient.readmeService.loginAndImportToVault(
+      ClashicControlClient.vault,
+      profileId,
+      name || origin,
+      origin,
+      email,
+      password
+    );
+    if (!res.ok) {
+      if (res.error) ClashicControlClient.lastErrorText = formatError(res.error);
+      return { ok: false, panelType: res.panelType, redirectCount: res.redirectCount, error: res.error };
     }
-    return parseJson<ImportResultDto>(mod.readmeLoginAndImport(origin, email, password, name), { ok: false, error: makeLoadError() });
+    return {
+      ok: true,
+      profileId: res.profileId,
+      panelType: res.panelType,
+      redirectCount: res.redirectCount,
+      byteSize: res.byteSize,
+      traffic: res.traffic
+    };
   }
 
-  static refreshProfile(profileId: string): ImportResultDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
+  static async refreshProfileAsync(profileId: string): Promise<ImportResultDto> {
+    const res = await ClashicControlClient.readmeService.refreshExisting(ClashicControlClient.vault, profileId);
+    if (!res.ok) {
+      if (res.error) ClashicControlClient.lastErrorText = formatError(res.error);
+      return { ok: false, profileId, redirectCount: res.redirectCount, error: res.error };
     }
-    return parseJson<ImportResultDto>(mod.refreshProfile(profileId), { ok: false, error: makeLoadError() });
+    return {
+      ok: true,
+      profileId: res.profileId,
+      panelType: res.panelType,
+      redirectCount: res.redirectCount,
+      byteSize: res.byteSize,
+      traffic: res.traffic
+    };
   }
 
   static optimisticSelectProxy(group: string, proxy: string): ProxySelectDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<ProxySelectDto>(mod.optimisticSelectProxy(group, proxy), { ok: false, error: makeLoadError() });
+    const prev = ClashicControlClient.selectionState.optimisticSelect(group, proxy);
+    return { ok: true, group, selected: proxy, previous: prev };
   }
 
   static confirmSelectProxy(group: string, proxy: string = ''): ProxySelectDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<ProxySelectDto>(mod.confirmSelectProxy(group, proxy), { ok: false, error: makeLoadError() });
+    ClashicControlClient.selectionState.confirmSelection(group, proxy || undefined);
+    return { ok: true, group };
   }
 
   static rollbackSelectProxy(group: string): ProxySelectDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<ProxySelectDto>(mod.rollbackSelectProxy(group), { ok: false, error: makeLoadError() });
+    const reverted = ClashicControlClient.selectionState.rollbackSelection(group);
+    return { ok: true, group, selected: reverted };
   }
 
   static nextDelayGeneration(): DelayGenerationDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<DelayGenerationDto>(mod.nextDelayGeneration(), { ok: false, error: makeLoadError() });
+    return { ok: true, generation: ClashicControlClient.selectionState.nextDelayTestGeneration() };
   }
 
   static cancelDelayTests(): DelayGenerationDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<DelayGenerationDto>(mod.cancelDelayTests(), { ok: false, error: makeLoadError() });
+    return { ok: true, generation: ClashicControlClient.selectionState.cancelDelayTests() };
   }
 
   static getProfileContent(profileId: string): ProfileContentDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<ProfileContentDto>(mod.getProfileContent(profileId), { ok: false, error: makeLoadError() });
+    if (!profileId) return { ok: false, error: makeError('VAULT_EMPTY_ID', 'Profile id must not be empty') };
+    const text = ClashicControlClient.vault.readProfileString(profileId);
+    if (text === null) return { ok: false, profileId, error: makeError('VAULT_NOT_FOUND', 'Profile content not found', profileId) };
+    return { ok: true, profileId, byteSize: text.length, content: text };
   }
 
   static getActiveProfilePath(): ActiveProfilePathDto {
-    const mod = resolveNativeModule();
-    if (!mod) {
-      return { ok: false, error: makeLoadError() };
-    }
-    return parseJson<ActiveProfilePathDto>(mod.getActiveProfilePath(), { ok: false, error: makeLoadError() });
+    const paths = ClashicControlClient.vault.getCorePaths();
+    return {
+      ok: true,
+      activeProfileId: ClashicControlClient.vault.activeProfileId,
+      activeConfigPath: paths.activeConfigPath,
+      coreHomeDir: paths.coreHomeDir,
+      vaultDir: paths.vaultDir
+    };
   }
-}
-
-export function formatControlError(err?: ControlErrorDto | null): string {
-  if (!err) {
-    return '未知错误';
-  }
-  return err.detail && err.detail.length > 0
-    ? `[${err.code}] ${err.message} (${err.detail})`
-    : `[${err.code}] ${err.message}`;
 }
