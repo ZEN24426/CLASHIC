@@ -1,6 +1,6 @@
 import { LocalGeoResource } from './LocalGeoResource.ts';
 import type { LocalGeoHasher, LocalGeoReader } from './LocalGeoResource.ts';
-import type { GeoRequest, ResourcePlan } from './RestrictedStartWorkflow.ts';
+import type { GeoRequest, ResourcePlan } from './LocalGeoResource.ts';
 
 /** One session's explicitly supplied local GEO source. This class does not
  * approve a pin or open a network connection. Native submission must verify

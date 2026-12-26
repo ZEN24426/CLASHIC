@@ -1,5 +1,0 @@
-{
-  "name": "libclashic_config_inspection.so",
-  "version": "1.0.0",
-  "types": "./index.d.ts"
-}

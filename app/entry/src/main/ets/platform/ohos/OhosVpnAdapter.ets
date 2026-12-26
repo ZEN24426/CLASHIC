@@ -5,12 +5,10 @@ import type {
   PlatformVpnStatus,
   PlatformVpnStopReceipt
 } from '../PlatformRuntime';
-import { getVpnControlClient } from '../../vpn/VpnControlClientNative';
+import { ClashicControlClient } from '../../ClashicControlClient';
 
 /**
- * OHOS PlatformVpnHost wrapper.
- * Full protected launch continues to run through SystemTunConnection +
- * ClashicVpnAbility + VpnPanelController so existing safety checks remain intact.
+ * OHOS PlatformVpnHost wrapper backed directly by the mortis control plane.
  */
 export class OhosVpnAdapter implements PlatformVpnHost {
   private readonly context: common.UIAbilityContext;
@@ -24,38 +22,38 @@ export class OhosVpnAdapter implements PlatformVpnHost {
   }
 
   async start(_configJson: string): Promise<PlatformVpnStartReceipt> {
+    const paths = ClashicControlClient.getActiveProfilePath();
+    const res = ClashicControlClient.beginStart(paths.activeProfileId ?? 'active');
     return {
-      accepted: false,
-      sessionId: '',
-      reason: 'Use VpnPanelController/startWithSavedListenerChoice for OHOS protected VPN launch'
+      accepted: res.ok,
+      sessionId: String(res.runId),
+      reason: res.state
     };
   }
 
   async stop(): Promise<PlatformVpnStopReceipt> {
-    const client = getVpnControlClient(this.context);
-    const nextState = await client.stop();
+    const res = ClashicControlClient.stopVpn();
     return {
       requested: true,
-      verifiedStopped: nextState === 'idle' || nextState === 'cancelled',
-      reason: nextState
+      verifiedStopped: res.ok && res.state === 'Idle',
+      reason: res.state
     };
   }
 
   async status(): Promise<PlatformVpnStatus> {
-    const client = getVpnControlClient(this.context);
-    const currentState = await client.refresh();
-    if (currentState === 'reported-active') {
-      return { state: 'running', detail: currentState };
+    const snap = ClashicControlClient.getSnapshot();
+    if (snap.state === 'Running') {
+      return { state: 'running', detail: snap.state };
     }
-    if (currentState === 'starting') {
-      return { state: 'starting', detail: currentState };
+    if (snap.state === 'PreparingVpn' || snap.state === 'TunReady' || snap.state === 'CoreStarting') {
+      return { state: 'starting', detail: snap.state };
     }
-    if (currentState === 'stopping') {
-      return { state: 'stopping', detail: currentState };
+    if (snap.state === 'Stopping') {
+      return { state: 'stopping', detail: snap.state };
     }
-    if (currentState === 'idle' || currentState === 'cancelled') {
-      return { state: 'stopped', detail: currentState };
+    if (snap.state === 'Idle') {
+      return { state: 'stopped', detail: snap.state };
     }
-    return { state: 'unverified', detail: currentState };
+    return { state: 'unverified', detail: snap.state };
   }
 }

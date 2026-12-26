@@ -179,7 +179,57 @@ test('ClashicControlClient works natively with zero ark_interop or dlopen', asyn
   assert.equal(imp.ok, true);
   assert.equal(ClashicControlClient.getSnapshot().profiles.length, 1);
   assert.equal(ClashicControlClient.getSnapshot().canEditOrImport, true);
-  assert.equal(ClashicControlClient.getActiveProfilePath().activeConfigPath, '/memory/clashic_core/config.yaml');
+  assert.equal(ClashicControlClient.getActiveProfilePath().activeConfigPath, '/memory/clashic-core/config.yaml');
+});
+
+test('mortis flow: minimal YAML without health-check group imports, summarizes, switches, and syncs clashic-core/config.yaml', async () => {
+  const backend = new MemoryStorageBackend();
+  const http = makeMockHttp({});
+  ClashicControlClient.configureAdapters(backend, http);
+
+  const minimalYaml = [
+    'mixed-port: 7890',
+    'proxies:',
+    '  - name: "Tokyo-HY2"',
+    '    type: hysteria2',
+    '    server: 1.2.3.4',
+    '    port: 443',
+    '    password: secret',
+    'rules:',
+    '  - MATCH,Tokyo-HY2'
+  ].join('\n');
+
+  // No proxy-groups / no health-check group — must import & activate cleanly
+  const imp = await ClashicControlClient.parseAndImportPayloadAsync(minimalYaml, 'Minimal');
+  assert.equal(imp.ok, true);
+  assert.equal(ClashicControlClient.getSnapshot().profiles.length, 1);
+
+  const summary = ClashicControlClient.getActiveProfileSummary();
+  assert.equal(summary.nodeCount, 1);
+  assert.equal(summary.groupCount, 0);
+  assert.equal(summary.ruleCount, 1);
+  assert.deepEqual(summary.nodeNames, ['Tokyo-HY2']);
+
+  // Must mirror directly to clashic-core/config.yaml for mutsumi launch
+  assert.equal(ClashicControlClient.getActiveProfilePath().activeConfigPath, '/memory/clashic-core/config.yaml');
+  assert.equal(utf8Decode(backend.readActiveCoreConfig()), minimalYaml);
+
+  // Start flow proceeds without any health-group gate
+  const started = ClashicControlClient.beginStart(imp.profileId);
+  assert.equal(started.ok, true);
+  assert.equal(started.state, 'PreparingVpn');
+  assert.equal(ClashicControlClient.markTunReady(started.runId, 42).state, 'TunReady');
+  assert.equal(ClashicControlClient.markCoreStarting(started.runId).state, 'CoreStarting');
+  assert.equal(ClashicControlClient.completeCoreStart(started.runId, imp.profileId, 42).state, 'Running');
+
+  // Lock-free switch even while Running
+  const imp2 = ClashicControlClient.parseAndImportPayload('mixed-port: 7890\nproxies:\n  - name: "SG-1"\n    type: direct\nrules:\n  - MATCH,DIRECT\n', 'Second');
+  assert.equal(imp2.ok, true);
+  const sw = ClashicControlClient.switchProfile(imp2.profileId, true, true);
+  assert.equal(sw.ok, true);
+  assert.equal(ClashicControlClient.getSnapshot().activeProfileId, imp2.profileId);
+  assert.equal(ClashicControlClient.getSnapshot().canEditOrImport, true);
+  assert.equal(ClashicControlClient.getSnapshot().canSwitchProfile, true);
 });
 
 test('Callback regression: adapter flag, file/URL/QR import refresh, README onImported & OhosHttpTransport redirects', async () => {
@@ -218,5 +268,6 @@ test('Callback regression: adapter flag, file/URL/QR import refresh, README onIm
   const indexSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/Index.ets', 'utf8');
   assert.match(indexSrc, /ensureControlReady\(\)/);
   assert.match(indexSrc, /onImported:\s*\(result:\s*ImportResultDto\)/);
-  assert.match(indexSrc, /ClashicControlClient\.parseAndImportPayloadAsync\(trimmed, '订阅配置'\)/);
+  assert.match(indexSrc, /DEFAULT_PROBE_URL/);
+  assert.match(indexSrc, /ClashicControlClient\.parseAndImportPayloadAsync\(cleaned, label\)/);
 });

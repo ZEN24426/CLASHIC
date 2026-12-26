@@ -5,7 +5,7 @@ import type { PlatformId } from './PlatformRuntime.ts';
  * ArkUI-X Platform Bridge protocol definition for CLASHIC.
  *
  * Host mapping:
- * - OHOS:    Direct ArkTS @kit.* and NAPI calls (libclashic_core_info.so / libclashic_config_inspection.so).
+ * - OHOS:    Direct ArkTS @kit.* and NAPI calls (libclashic_core_info.so).
  * - Android: StageActivity + ClashicBridgePlugin (Java/Kotlin) + ClashicVpnService (VpnService)
  *            + JNI wrapper around libclashic_core.so (once cross-compiled for arm64-v8a).
  * - iOS:     Future StageViewController + NEPacketTunnelProvider.

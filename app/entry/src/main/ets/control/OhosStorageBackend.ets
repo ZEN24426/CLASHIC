@@ -40,8 +40,8 @@ function writeAtomicFile(targetPath: string, data: Uint8Array): ControlError | n
 /**
  * Native HarmonyOS @kit.CoreFileKit StorageBackend.
  * Writes vault files under ${filesDir}/clashic_vault/ and atomically mirrors
- * the active YAML (up to 16 MiB) into ${filesDir}/clashic_core/config.yaml so
- * ClashicVpnAbility / HuksVaultReader immediately picks up the latest config.
+ * the active YAML (up to 16 MiB) into ${filesDir}/clashic-core/config.yaml —
+ * the exact CLASHIC_HOME directory consumed by core_launch_napi.c / mutsumi.
  */
 export class OhosStorageBackend implements StorageBackend {
   readonly filesDir: string;
@@ -52,7 +52,7 @@ export class OhosStorageBackend implements StorageBackend {
   constructor(filesDir: string) {
     this.filesDir = filesDir;
     this.vaultDir = `${filesDir}/clashic_vault`;
-    this.coreHomeDir = `${filesDir}/clashic_core`;
+    this.coreHomeDir = `${filesDir}/clashic-core`;
     this.activeConfigPath = `${this.coreHomeDir}/config.yaml`;
     ensureDir(this.filesDir);
     ensureDir(this.vaultDir);

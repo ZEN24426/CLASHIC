@@ -1,12 +1,11 @@
 {
   "name": "entry",
   "version": "1.0.0",
-  "description": "Please describe the basic information.",
+  "description": "CLASHIC HarmonyOS client powered by mutsumi v1.3.1 and mortis control plane.",
   "main": "",
   "author": "",
   "license": "",
   "dependencies": {
-    "libclashic_core_info.so": "file:./src/main/cpp/types/libclashic_core_info",
-    "libclashic_config_inspection.so": "file:./src/main/cpp/types/libclashic_config_inspection"
+    "libclashic_core_info.so": "file:./src/main/cpp/types/libclashic_core_info"
   }
 }

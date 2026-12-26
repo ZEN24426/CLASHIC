@@ -6,8 +6,10 @@ import { SubscriptionEngine } from './control/SubscriptionEngine.ts';
 import { VpnSessionMachine } from './control/VpnSessionMachine.ts';
 import type { VpnAdapterResult, VpnRuntimeAdapter } from './control/VpnSessionMachine.ts';
 import {
+  DEFAULT_PROBE_URL,
   formatError,
   makeError,
+  summarizeProfileYaml,
   utf8Encode
 } from './control/types.ts';
 import type {
@@ -15,11 +17,13 @@ import type {
   ControlVpnState,
   HttpTransport,
   ProfileMetadata,
+  ProfileSummary,
   StorageBackend,
   TrafficInfo
 } from './control/types.ts';
 
-export type { ControlError as ControlErrorDto, ControlVpnState, TrafficInfo as ControlTrafficDto, ProfileMetadata as ProfileCardDto };
+export type { ControlError as ControlErrorDto, ControlVpnState, TrafficInfo as ControlTrafficDto, ProfileMetadata as ProfileCardDto, ProfileSummary };
+export { DEFAULT_PROBE_URL };
 
 export interface ControlSnapshotDto {
   state: ControlVpnState;
@@ -434,5 +438,17 @@ export class ClashicControlClient {
       coreHomeDir: paths.coreHomeDir,
       vaultDir: paths.vaultDir
     };
+  }
+
+  static getActiveProfileSummary(): ProfileSummary {
+    const activeId = ClashicControlClient.vault.activeProfileId;
+    if (!activeId) {
+      return { nodeCount: 0, groupCount: 0, ruleCount: 0, nodeNames: [], groupNames: [] };
+    }
+    const text = ClashicControlClient.vault.readProfileString(activeId);
+    if (!text) {
+      return { nodeCount: 0, groupCount: 0, ruleCount: 0, nodeNames: [], groupNames: [] };
+    }
+    return summarizeProfileYaml(text);
   }
 }

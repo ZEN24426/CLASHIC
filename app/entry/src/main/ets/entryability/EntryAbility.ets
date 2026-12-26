@@ -1,9 +1,6 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
-import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
-import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
-import { stopVpnKeepAliveNow } from '../vpn/VpnKeepAlive';
 import { installOhosPlatformRuntime } from '../platform/ohos/OhosRuntime';
 import { ClashicControlClient } from '../ClashicControlClient';
 import { OhosStorageBackend } from '../control/OhosStorageBackend';
@@ -16,6 +13,7 @@ import {
 } from '../pages/ClashicTheme';
 
 const DOMAIN = 0x0000;
+const TAG = 'ClashicAbility';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined;
@@ -39,18 +37,14 @@ export default class EntryAbility extends UIAbility {
   }
 
   private updateAvoidAreas(): void {
-    if (!this.mainWindow) {
-      return;
-    }
+    if (!this.mainWindow) return;
     try {
       const sysArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const navArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      const topVp = Math.max(0, this.toVp(sysArea.topRect.height));
-      const bottomVp = Math.max(0, this.toVp(navArea.bottomRect.height));
-      AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, topVp);
-      AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, bottomVp);
+      AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, Math.max(0, this.toVp(sysArea.topRect.height)));
+      AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, Math.max(0, this.toVp(navArea.bottomRect.height)));
     } catch (err) {
-      hilog.warn(DOMAIN, 'testTag', 'Failed to read avoid area. Cause: %{public}s', JSON.stringify(err));
+      hilog.warn(DOMAIN, TAG, 'Failed to read avoid area: %{public}s', JSON.stringify(err));
     }
   }
 
@@ -59,65 +53,42 @@ export default class EntryAbility extends UIAbility {
     const filesDir = this.context.filesDir;
     ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
     ClashicControlClient.init(filesDir);
-    hilog.info(DOMAIN, 'ClashicControl', 'Native ArkTS control plane initialized for %{public}s', filesDir);
+    hilog.info(DOMAIN, TAG, 'mortis control plane initialized at %{public}s', filesDir);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
-    } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
+    } catch (_) {
     }
     AppStorage.setOrCreate(CLASHIC_BP_KEY, 'sm');
     AppStorage.setOrCreate(CLASHIC_TOP_INSET_KEY, 0);
     AppStorage.setOrCreate(CLASHIC_BOTTOM_INSET_KEY, 0);
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
-  }
-
-  onDestroy(): void {
-    stopVpnKeepAliveNow();
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
     windowStage.getMainWindow((err, win) => {
       if (!err.code && win) {
         this.mainWindow = win;
-        try {
-          win.setWindowLayoutFullScreen(true);
-        } catch (fsErr) {
-          hilog.warn(DOMAIN, 'testTag', 'setWindowLayoutFullScreen skipped. Cause: %{public}s', JSON.stringify(fsErr));
-        }
-        try {
-          const rect = win.getWindowProperties().windowRect;
-          this.updateBreakpoint(rect.width);
-        } catch (_) {
-        }
+        try { win.setWindowLayoutFullScreen(true); } catch (_) { }
+        try { this.updateBreakpoint(win.getWindowProperties().windowRect.width); } catch (_) { }
         try {
           win.on('windowSizeChange', (size: window.Size) => {
             this.updateBreakpoint(size.width);
             this.updateAvoidAreas();
           });
-          win.on('avoidAreaChange', () => {
-            this.updateAvoidAreas();
-          });
-        } catch (_) {
-        }
+          win.on('avoidAreaChange', () => { this.updateAvoidAreas(); });
+        } catch (_) { }
       }
     });
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
-        hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
+        hilog.error(DOMAIN, TAG, 'Failed to load Index: %{public}s', JSON.stringify(err));
         return;
       }
       this.uiContextReady = true;
       if (this.mainWindow) {
-        try {
-          this.updateBreakpoint(this.mainWindow.getWindowProperties().windowRect.width);
-        } catch (_) {
-        }
+        try { this.updateBreakpoint(this.mainWindow.getWindowProperties().windowRect.width); } catch (_) { }
         this.updateAvoidAreas();
       }
-      hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
     });
   }
 
@@ -126,23 +97,14 @@ export default class EntryAbility extends UIAbility {
       try {
         this.mainWindow.off('windowSizeChange');
         this.mainWindow.off('avoidAreaChange');
-      } catch (_) {
-      }
+      } catch (_) { }
       this.mainWindow = undefined;
     }
     this.uiContextReady = false;
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
   }
 
   onForeground(): void {
-    reconcileVpnControlForeground();
-    rebuildVpnUiPolling();
     const snap = ClashicControlClient.getSnapshot();
     ClashicControlClient.reconcileVpnState(snap.state === 'Running', snap.activeProfileId ?? '');
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
-  }
-
-  onBackground(): void {
-    hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
   }
 }

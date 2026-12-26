@@ -1,5 +1,6 @@
 import { decodeResourcePlan } from './ResourcePlanBinary.ts';
-import type { GeoRequest, ResourcePlan } from './RestrictedStartWorkflow.ts';
+export interface GeoRequest { kind: 'geoip' | 'geosite'; name: string; }
+export interface ResourcePlan { resources?: unknown[]; geo?: GeoRequest; }
 
 // This local slot is not a URL and is never populated from a subscription.
 const LOCAL_SLOT = [99, 108, 97, 115, 104, 105, 99, 45, 108, 111, 99, 97, 108, 45, 103, 101, 111, 45, 118, 49];

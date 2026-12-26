@@ -1,4 +1,4 @@
-import type { ResourceRequest } from './RestrictedStartWorkflow';
+export interface ResourceRequest { kind: string; name: string; url?: string; behavior?: number; }
 
 export interface DecodedResourcePlan { resources: ResourceRequest[]; needsGeo: boolean; }
 

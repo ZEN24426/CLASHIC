@@ -78,6 +78,70 @@ export interface StorageBackend {
 export const MAX_PROFILE_BYTES: number = 16 * 1024 * 1024;
 export const DEFAULT_MAX_REDIRECTS: number = 5;
 export const DEFAULT_USER_AGENT: string = 'clash.meta/v1.18.0';
+export const DEFAULT_PROBE_URL: string = 'http://www.gstatic.com/generate_204';
+
+export interface ProfileSummary {
+  nodeCount: number;
+  groupCount: number;
+  ruleCount: number;
+  nodeNames: string[];
+  groupNames: string[];
+}
+
+/**
+ * Lightweight pure-TS YAML summary parser used solely for UI display.
+ * Imposes zero restriction or health-group gate on the profile.
+ */
+export function summarizeProfileYaml(yaml: string): ProfileSummary {
+  let section: '' | 'proxies' | 'proxy-groups' | 'rules' = '';
+  const nodeNames: string[] = [];
+  const groupNames: string[] = [];
+  let ruleCount = 0;
+
+  const lines = yaml.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const isTopLevel = !raw.startsWith(' ') && !raw.startsWith('\t');
+    if (isTopLevel) {
+      if (trimmed.startsWith('proxies:')) section = 'proxies';
+      else if (trimmed.startsWith('proxy-groups:')) section = 'proxy-groups';
+      else if (trimmed.startsWith('rules:')) section = 'rules';
+      else section = '';
+      continue;
+    }
+    if (section === 'rules' && trimmed.startsWith('- ')) {
+      ruleCount++;
+      continue;
+    }
+    if (section === 'proxies' || section === 'proxy-groups') {
+      const m = /^(?:-\s+)?name:\s*(.+)$/.exec(trimmed);
+      if (m) {
+        let name = m[1].trim();
+        if ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith("'") && name.endsWith("'"))) {
+          name = name.slice(1, -1);
+        } else {
+          const comma = name.indexOf(',');
+          if (comma >= 0 && trimmed.startsWith('- {')) {
+            name = name.slice(0, comma).trim();
+          }
+        }
+        if (name.length > 0) {
+          if (section === 'proxies') nodeNames.push(name);
+          else groupNames.push(name);
+        }
+      }
+    }
+  }
+  return {
+    nodeCount: nodeNames.length,
+    groupCount: groupNames.length,
+    ruleCount,
+    nodeNames,
+    groupNames
+  };
+}
 
 export function makeError(code: string, message: string, detail: string = ''): ControlError {
   return { code, message, detail };

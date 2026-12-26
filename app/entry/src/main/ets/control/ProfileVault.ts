@@ -59,8 +59,8 @@ export class MemoryStorageBackend implements StorageBackend {
 
   getCorePaths(): CorePaths {
     return {
-      activeConfigPath: '/memory/clashic_core/config.yaml',
-      coreHomeDir: '/memory/clashic_core',
+      activeConfigPath: '/memory/clashic-core/config.yaml',
+      coreHomeDir: '/memory/clashic-core',
       vaultDir: '/memory/clashic_vault'
     };
   }
