@@ -133,7 +133,7 @@ class VaultVpnRuntimeAdapter implements VpnRuntimeAdapter {
     this.vault = vault;
   }
 
-  supportsHotReload(): boolean { return false; }
+  supportsHotReload(): boolean { return true; }
 
   activateProfile(profileId: string): VpnAdapterResult {
     const res = this.vault.setActive(profileId);

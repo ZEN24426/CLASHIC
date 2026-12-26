@@ -1,10 +1,10 @@
-import { VpnExtensionAbility } from '@kit.NetworkKit';
+import { VpnExtensionAbility, connection } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import coreInfo from 'libclashic_core_info.so';
 import { SystemProtection } from './SystemProtection';
 import { SystemTunConnection } from './SystemTunConnection';
-import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
+import { ClashicControlClient } from '../ClashicControlClient';
 import { OhosStorageBackend } from '../control/OhosStorageBackend';
 import { OhosHttpTransport } from '../control/OhosHttpTransport';
 import { VpnControlCommand, VpnControlPhase, VpnControlStatus } from './VpnControlProtocol';
@@ -15,16 +15,17 @@ const DOMAIN = 0x0000;
 const STOP_TIMEOUT_MS = 5000;
 
 /**
- * Clean VPN extension driven by the mortis control plane and mutsumi v1.3.1
- * minimal NAPI bridge (libclashic_core_info.so).
- * Sequence: beginStart(runId) -> protectProcessNet -> create TUN ->
- *   markTunReady(runId, tunFd) -> launchAtEpochAsync(clashic-core) ->
- *   startTunAtEpochAsync(tunFd, epoch) -> completeCoreStart(runId).
+ * VPN extension driven by the mortis control plane and the 10-symbol
+ * mutsumi_embed.h NAPI bridge (libclashic_core_info.so).
+ * Supports same-PID in-place reload via mutsumi_reload and network handoff
+ * notifications via mutsumi_on_network_changed.
  */
 export default class ClashicVpnAbility extends VpnExtensionAbility {
   private protection: SystemProtection = new SystemProtection();
   private tunAdapter: SystemTunConnection | undefined;
   private unsubscribeControl: (() => void) | undefined;
+  private netConn: connection.NetConnection | undefined;
+  private netConnInitialSeen: boolean = false;
   private controlTimer: number = -1;
   private destroyed: boolean = false;
   private activeEpoch: string = '';
@@ -32,6 +33,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
   private activeReady: boolean = false;
   private activeRunId: number = 0;
   private activeProfileId: string = '';
+  private activeTunFd: number = -1;
   private lastHandledSessionId: string = '';
   private busy: boolean = false;
 
@@ -47,6 +49,8 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
     }
     ClashicControlClient.init(filesDir);
+
+    this.registerNetworkObserver();
 
     try {
       const unsub = await subscribeVpnCommands(
@@ -64,6 +68,43 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
     this.controlTimer = setInterval((): void => {
       void this.handleCommand();
     }, 2000);
+  }
+
+  private registerNetworkObserver(): void {
+    try {
+      const conn = connection.createNetConnection();
+      this.netConn = conn;
+      conn.on('netAvailable', (): void => {
+        if (!this.netConnInitialSeen) {
+          this.netConnInitialSeen = true;
+          return;
+        }
+        this.notifyCoreNetworkChanged('netAvailable');
+      });
+      conn.on('netCapabilitiesChange', (): void => {
+        if (!this.netConnInitialSeen) {
+          this.netConnInitialSeen = true;
+          return;
+        }
+        this.notifyCoreNetworkChanged('netCapabilitiesChange');
+      });
+      conn.register((err): void => {
+        if (err) {
+          hilog.warn(DOMAIN, TAG, '[mortis-vpn] netConnection register failed: %{public}s', String(err));
+        }
+      });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, '[mortis-vpn] netConnection init failed: %{public}s', String(err));
+    }
+  }
+
+  private notifyCoreNetworkChanged(reason: string): void {
+    if (!this.activeReady || this.destroyed) return;
+    void coreInfo.onNetworkChangedAsync().then((ok: number): void => {
+      hilog.info(DOMAIN, TAG, '[mortis-vpn] mutsumi_on_network_changed reason=%{public}s ok=%{public}d', reason, ok);
+    }).catch((err: Error): void => {
+      hilog.warn(DOMAIN, TAG, '[mortis-vpn] mutsumi_on_network_changed failed: %{public}s', err.message);
+    });
   }
 
   private async publishStatus(phase: VpnControlPhase): Promise<void> {
@@ -89,14 +130,59 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
     if (!cmd) return;
     if (cmd.action === 'start' && cmd.id !== this.lastHandledSessionId && this.activeSessionId !== cmd.id) {
       this.lastHandledSessionId = cmd.id;
-      if (this.activeSessionId.length > 0 || this.activeEpoch.length > 0 || this.tunAdapter !== undefined) {
-        hilog.info(DOMAIN, TAG, '[mortis-vpn] hot-switching from %{public}s to %{public}s', this.activeSessionId, cmd.id);
-        await this.cleanupTunAndCore();
+      if (this.activeReady && this.activeEpoch.length > 0 && this.activeTunFd >= 0 && this.tunAdapter !== undefined) {
+        hilog.info(DOMAIN, TAG, '[mortis-vpn] in-place reload from %{public}s to %{public}s (tunFd=%{public}d)',
+          this.activeSessionId, cmd.id, this.activeTunFd);
+        await this.reloadSession(cmd.id);
+      } else {
+        if (this.activeSessionId.length > 0 || this.activeEpoch.length > 0 || this.tunAdapter !== undefined) {
+          hilog.info(DOMAIN, TAG, '[mortis-vpn] restarting from %{public}s to %{public}s', this.activeSessionId, cmd.id);
+          await this.cleanupTunAndCore();
+        }
+        await this.startSession(cmd.id);
       }
-      await this.startSession(cmd.id);
     } else if (cmd.action === 'stop' && cmd.id !== this.lastHandledSessionId && (this.activeSessionId.length > 0 || this.activeEpoch.length > 0)) {
       this.lastHandledSessionId = cmd.id;
       await this.stopSession();
+    }
+  }
+
+  private async reloadSession(sessionId: string): Promise<void> {
+    this.busy = true;
+    const filesDir = this.context.filesDir;
+    const coreHome = `${filesDir}/clashic-core`;
+    const prevSessionId = this.activeSessionId;
+    try {
+      ClashicControlClient.reloadVaultIndex();
+      const mirrorDiag = ClashicControlClient.refreshActiveCoreMirror();
+      const paths = ClashicControlClient.getActiveProfilePath();
+      const profileId = paths.activeProfileId ?? '';
+      const reloadStart = Date.now();
+      const ok = await coreInfo.reloadAtEpochAsync(coreHome, this.activeEpoch);
+      const reloadMs = Date.now() - reloadStart;
+      let statusJson = '';
+      try { statusJson = await coreInfo.statusJsonAsync(); } catch (_) { /* best-effort */ }
+      hilog.info(DOMAIN, TAG,
+        '[mortis-vpn] mutsumi_reload ok=%{public}d reloadMs=%{public}d bytes=%{public}d profile=%{public}s tunFd=%{public}d epoch=%{public}s status=%{public}s',
+        ok, reloadMs, mirrorDiag.byteLen, profileId, this.activeTunFd, this.activeEpoch, statusJson);
+      if (ok === 1) {
+        this.activeSessionId = sessionId;
+        this.activeProfileId = profileId;
+        await this.publishStatus('active');
+      } else {
+        hilog.error(DOMAIN, TAG, '[mortis-vpn] in-place reload failed; keeping previous session %{public}s', prevSessionId);
+        this.activeSessionId = sessionId;
+        await this.publishStatus('unavailable');
+        this.activeSessionId = prevSessionId;
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      hilog.error(DOMAIN, TAG, '[mortis-vpn] in-place reload exception: %{public}s', msg);
+      this.activeSessionId = sessionId;
+      await this.publishStatus('unavailable');
+      this.activeSessionId = prevSessionId;
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -173,16 +259,18 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
         return;
       }
 
+      this.activeTunFd = tunFd;
       this.activeReady = true;
       ClashicControlClient.completeCoreStart(this.activeRunId, profileId, tunFd);
       await this.publishStatus('active');
-      hilog.info(DOMAIN, TAG, '[mortis-vpn] active runId=%{public}d tunFd=%{public}d epoch=%{public}s',
-        this.activeRunId, tunFd, epoch);
+      let statusJson = '';
+      try { statusJson = await coreInfo.statusJsonAsync(); } catch (_) { /* best-effort */ }
+      hilog.info(DOMAIN, TAG, '[mortis-vpn] active runId=%{public}d tunFd=%{public}d epoch=%{public}s status=%{public}s',
+        this.activeRunId, tunFd, epoch, statusJson);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       hilog.error(DOMAIN, TAG, '[mortis-vpn] start failed: %{public}s', msg);
       ClashicControlClient.failTransition(this.activeRunId, 'VPN_START_EXCEPTION', msg);
-      // Publish terminal status BEFORE teardown so UI never hangs in PreparingVpn
       await this.publishStatus('unavailable');
       await this.cleanupTunAndCore();
     } finally {
@@ -215,6 +303,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       try { await tun.destroy(); } catch (_) { /* best-effort */ }
     }
     try { this.protection.close(); } catch (_) { /* best-effort */ }
+    this.activeTunFd = -1;
     this.activeReady = false;
     this.activeSessionId = '';
     this.activeRunId = 0;
@@ -224,6 +313,11 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
     this.destroyed = true;
     if (this.controlTimer >= 0) { clearInterval(this.controlTimer); this.controlTimer = -1; }
     if (this.unsubscribeControl !== undefined) { this.unsubscribeControl(); this.unsubscribeControl = undefined; }
+    if (this.netConn !== undefined) {
+      const conn = this.netConn;
+      this.netConn = undefined;
+      try { conn.unregister((): void => {}); } catch (_) { /* best-effort */ }
+    }
     void this.publishStatus('cancelled');
     void this.cleanupTunAndCore();
     hilog.info(DOMAIN, TAG, '[mortis-vpn] destroyed');

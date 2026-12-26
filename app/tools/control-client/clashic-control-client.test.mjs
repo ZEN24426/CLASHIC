@@ -389,11 +389,19 @@ test('VPN hard gates: startTun failure never enters active, VpnConfig has defaul
   assert.match(indexSrc, /VPN_PROCESS_LOST/);
 
   const cmakeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/CMakeLists.txt', 'utf8');
-  assert.match(cmakeSrc, /core_worker\.c/);
-  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_launch_napi.c', 'utf8'), /clashic_core_run_sync/);
-  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_tun_napi.c', 'utf8'), /clashic_core_run_sync/);
-  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_lifecycle_napi.c', 'utf8'), /clashic_core_run_sync/);
-  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_stop_napi.c', 'utf8'), /clashic_core_run_sync/);
+  assert.match(cmakeSrc, /mutsumi_embed\.h/);
+  assert.doesNotMatch(cmakeSrc, /core_worker\.c/);
+  const bridgeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/clashic_core_info.c', 'utf8');
+  const dlsymMatches = bridgeSrc.match(/dlsym\(g_core_dl, "mutsumi_[a-z_]+"/g) || [];
+  assert.equal(dlsymMatches.length, 10);
+  assert.doesNotMatch(bridgeSrc, /ClashicLaunch|ClashicStartTun|ClashicStop|ClashicFree|ClashicCoreRuntime/);
+  assert.match(bridgeSrc, /MutsumiCore/);
+  assert.match(bridgeSrc, /bridge_protect_fd_cb/);
+  assert.match(bridgeSrc, /opts\.lenient_mode = 1/);
+  assert.match(bridgeSrc, /opts\.low_memory = 0/);
+  assert.match(vpnSrc, /reloadAtEpochAsync/);
+  assert.match(vpnSrc, /onNetworkChangedAsync/);
+  assert.match(vpnSrc, /statusJsonAsync/);
 });
 
 test('summarizeProfileYaml handles block, inline flow JSON/YAML, unindented, quoted keys, mixed indent & comments', () => {
