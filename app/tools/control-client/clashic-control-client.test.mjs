@@ -7,7 +7,7 @@ import { ProxySelectionState } from '../../entry/src/main/ets/control/ProxySelec
 import { ReadmeSubscriptionService } from '../../entry/src/main/ets/control/ReadmeSubscriptionService.ts';
 import { SubscriptionEngine } from '../../entry/src/main/ets/control/SubscriptionEngine.ts';
 import { VpnSessionMachine } from '../../entry/src/main/ets/control/VpnSessionMachine.ts';
-import { utf8Decode, utf8Encode } from '../../entry/src/main/ets/control/types.ts';
+import { utf8Decode, utf8Encode, summarizeProfileYaml } from '../../entry/src/main/ets/control/types.ts';
 
 function makeMockHttp(routes) {
   const seen = [];
@@ -394,4 +394,158 @@ test('VPN hard gates: startTun failure never enters active, VpnConfig has defaul
   assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_tun_napi.c', 'utf8'), /clashic_core_run_sync/);
   assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_lifecycle_napi.c', 'utf8'), /clashic_core_run_sync/);
   assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_stop_napi.c', 'utf8'), /clashic_core_run_sync/);
+});
+
+test('summarizeProfileYaml handles block, inline flow JSON/YAML, unindented, quoted keys, mixed indent & comments', () => {
+  // 1. Block YAML with nested ws-opts headers.name (must not double count)
+  const blockYaml = [
+    'mixed-port: 7890',
+    'proxies: # main nodes',
+    '  - name: "Node-A"',
+    '    type: vless',
+    '    ws-opts:',
+    '      headers:',
+    '        name: ignored-nested',
+    '  - type: ss',
+    "    name: 'Node-B, East' # trailing comment",
+    '  -',
+    '    name: Node-C',
+    '    type: direct',
+    'proxy-groups: # groups',
+    '  - name: PROXY',
+    '    type: select',
+    '    proxies:',
+    '      - Node-A',
+    'rules:',
+    '  - MATCH,PROXY'
+  ].join('\n');
+  const s1 = summarizeProfileYaml(blockYaml);
+  assert.equal(s1.nodeCount, 3);
+  assert.deepEqual(s1.nodeNames, ['Node-A', 'Node-B, East', 'Node-C']);
+  assert.equal(s1.groupCount, 1);
+  assert.deepEqual(s1.groupNames, ['PROXY']);
+  assert.equal(s1.ruleCount, 1);
+
+  // 2. Inline flow YAML / JSON style with quoted section keys and column-0 items
+  const flowYaml = [
+    '\uFEFF"proxies": # inline JSON-style',
+    '- { name: "Alpha", type: vless, server: 198.51.100.1, port: 443 }',
+    '- {"type":"trojan","name":"Beta, 02","server":"198.51.100.2","port":443}',
+    '    - { type: ss, name: \'Gamma\'\'s Node\', server: 198.51.100.3, port: 8388 }',
+    '\t- {name: Delta, type: direct}',
+    "'proxy-groups':",
+    '- { name: "AUTO", type: url-test, proxies: [Alpha, Beta] }',
+    '- {"name":"MANUAL","type":"select","proxies":["AUTO","DIRECT"]}',
+    'rules:',
+    '- DOMAIN-SUFFIX,example.com,AUTO',
+    '- MATCH,MANUAL'
+  ].join('\n');
+  const s2 = summarizeProfileYaml(flowYaml);
+  assert.equal(s2.nodeCount, 4);
+  assert.deepEqual(s2.nodeNames, ['Alpha', 'Beta, 02', "Gamma's Node", 'Delta']);
+  assert.equal(s2.groupCount, 2);
+  assert.deepEqual(s2.groupNames, ['AUTO', 'MANUAL']);
+  assert.equal(s2.ruleCount, 2);
+
+  // 3. Single-line and multi-line flow sequence right after key
+  const inlineSeqYaml = [
+    'proxies: [{ name: "S1", type: direct }, { "name": "S2", "type": "direct" }]',
+    'proxy-groups: [',
+    '  { name: "G1", type: select, proxies: ["S1", "S2"] },',
+    '  { name: "G2", type: url-test, proxies: ["S1"] }',
+    ']',
+    'rules: [MATCH,G1]'
+  ].join('\n');
+  const s3 = summarizeProfileYaml(inlineSeqYaml);
+  assert.equal(s3.nodeCount, 2);
+  assert.deepEqual(s3.nodeNames, ['S1', 'S2']);
+  assert.equal(s3.groupCount, 2);
+  assert.deepEqual(s3.groupNames, ['G1', 'G2']);
+  assert.equal(s3.ruleCount, 1);
+});
+
+test('ClashicControlClient wires GET /proxies, PUT /proxies/<group>, and GET /proxies/<node>/delay', async () => {
+  const backend = new MemoryStorageBackend();
+  let putBody = '';
+  let failPut = false;
+  const http = makeMockHttp({
+    'http://127.0.0.1:9090/proxies': {
+      ok: true,
+      response: {
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        setCookies: [],
+        body: utf8Encode(JSON.stringify({
+          proxies: {
+            DIRECT: { type: 'Direct', history: [] },
+            PROXY: { type: 'Selector', now: 'HK-01', all: ['HK-01', 'JP-02'], history: [] },
+            'HK-01': { type: 'Vless', history: [{ delay: 42 }] },
+            'JP-02': { type: 'Trojan', history: [] }
+          }
+        }))
+      }
+    },
+    'http://127.0.0.1:9090/proxies/PROXY': (req) => {
+      assert.equal(req.method, 'PUT');
+      putBody = req.body;
+      if (failPut) {
+        return { ok: true, response: { statusCode: 500, headers: {}, setCookies: [], body: utf8Encode('{"message":"err"}') } };
+      }
+      return { ok: true, response: { statusCode: 204, headers: {}, setCookies: [], body: new Uint8Array(0) } };
+    },
+    'http://127.0.0.1:9090/proxies/HK-01/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204': {
+      ok: true,
+      response: { statusCode: 200, headers: {}, setCookies: [], body: utf8Encode('{"delay":88}') }
+    },
+    'http://127.0.0.1:9090/proxies/JP-02/delay?timeout=5000&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204': {
+      ok: true,
+      response: { statusCode: 504, headers: {}, setCookies: [], body: utf8Encode('{"message":"timeout"}') }
+    }
+  });
+  ClashicControlClient.configureAdapters(backend, http);
+
+  const list = await ClashicControlClient.fetchControllerProxies();
+  assert.equal(list.ok, true);
+  assert.equal(list.primaryGroup, 'PROXY');
+  assert.equal(list.currentNode, 'HK-01');
+  assert.equal(list.proxies.find((p) => p.name === 'HK-01')?.delayMs, 42);
+
+  const selOk = await ClashicControlClient.selectControllerProxy('PROXY', 'JP-02');
+  assert.equal(selOk.ok, true);
+  assert.equal(selOk.selected, 'JP-02');
+  assert.deepEqual(JSON.parse(putBody), { name: 'JP-02' });
+
+  failPut = true;
+  const selFail = await ClashicControlClient.selectControllerProxy('PROXY', 'HK-01');
+  assert.equal(selFail.ok, false);
+  assert.equal(selFail.selected, 'JP-02'); // rolled back
+
+  const d1 = await ClashicControlClient.testNodeDelay('HK-01');
+  assert.equal(d1.ok, true);
+  assert.equal(d1.delayMs, 88);
+
+  const d2 = await ClashicControlClient.testNodeDelay('JP-02');
+  assert.equal(d2.ok, false);
+  assert.equal(d2.delayMs, 0);
+
+  // Verify default runtime secret (`clashic-mortis`) when YAML omits `secret:`,
+  // and YAML `secret:` override when present
+  const secBackend = new MemoryStorageBackend();
+  const seenAuth = [];
+  const secHttp = makeMockHttp({
+    'http://127.0.0.1:9090/proxies': (req) => {
+      seenAuth.push(req.headers['Authorization']);
+      return { ok: true, response: { statusCode: 200, headers: {}, setCookies: [], body: utf8Encode('{"proxies":{}}') } };
+    }
+  });
+  ClashicControlClient.configureAdapters(secBackend, secHttp);
+  ClashicControlClient.parseAndImportPayload('proxies:\n  - name: n0\n    type: direct\nrules:\n  - MATCH,DIRECT\n', 'NoSecret');
+  const defRes = await ClashicControlClient.fetchControllerProxies();
+  assert.equal(defRes.ok, true);
+  assert.equal(seenAuth[0], 'Bearer clashic-mortis');
+
+  ClashicControlClient.parseAndImportPayload('secret: "test-secret-123" # controller\nproxies:\n  - name: n1\n    type: direct\nrules:\n  - MATCH,DIRECT\n', 'WithSecret');
+  const secRes = await ClashicControlClient.fetchControllerProxies();
+  assert.equal(secRes.ok, true);
+  assert.equal(seenAuth[1], 'Bearer test-secret-123');
 });

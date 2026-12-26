@@ -197,6 +197,7 @@ struct Index {
   @State private ruleCount: number = 0;
   @State private nodes: NodeItemVm[] = [];
   @State private selectedNode: string = '';
+  @State private activeProxyGroup: string = 'PROXY';
   @State private delayGeneration: number = 0;
   @State private lastErrorText: string = '';
   @State private statusMessage: string = '';
@@ -268,6 +269,37 @@ struct Index {
     this.currentTab = tab;
     if (this.breakpoint === 'sm') {
       this.tabsController.changeIndex(tab);
+    }
+    if (tab === NODES_TAB && this.vpnState === 'Running') {
+      void this.syncControllerProxies();
+    }
+  }
+
+  private async syncControllerProxies(): Promise<void> {
+    this.ensureControlReady();
+    const res = await ClashicControlClient.fetchControllerProxies();
+    if (!res.ok) return;
+    if (res.primaryGroup.length > 0) {
+      this.activeProxyGroup = res.primaryGroup;
+    }
+    if (res.currentNode.length > 0) {
+      this.selectedNode = res.currentNode;
+    }
+    const delayMap: Map<string, number> = new Map<string, number>();
+    for (let i = 0; i < res.proxies.length; i++) {
+      delayMap.set(res.proxies[i].name, res.proxies[i].delayMs);
+    }
+    const primaryObj = res.groups.find((g) => g.name === this.activeProxyGroup);
+    const orderedNames: string[] = (primaryObj && Array.isArray(primaryObj.all) && primaryObj.all.length > 0)
+      ? primaryObj.all
+      : this.nodes.map((n: NodeItemVm): string => n.name);
+    if (orderedNames.length > 0) {
+      this.nodes = orderedNames.map((name: string): NodeItemVm => {
+        const existing = this.nodes.find((n: NodeItemVm): boolean => n.name === name);
+        const liveDelay = delayMap.get(name);
+        const delayMs = liveDelay !== undefined && liveDelay >= 0 ? liveDelay : (existing ? existing.delayMs : -1);
+        return { name, selected: name === this.selectedNode, delayMs };
+      });
     }
   }
 
@@ -491,19 +523,37 @@ struct Index {
 
   private handleSelectNode(name: string): void {
     this.ensureControlReady();
-    ClashicControlClient.optimisticSelectProxy('PROXY', name);
+    const prevNode = this.selectedNode;
+    const group = this.activeProxyGroup || 'PROXY';
+    ClashicControlClient.optimisticSelectProxy(group, name);
     this.selectedNode = name;
     this.nodes = this.nodes.map((n: NodeItemVm): NodeItemVm => ({ name: n.name, selected: n.name === name, delayMs: n.delayMs }));
-    ClashicControlClient.confirmSelectProxy('PROXY', name);
-    this.showFeedback(`已选中节点：${name}`);
+    if (this.vpnState === 'Running') {
+      void ClashicControlClient.selectControllerProxy(group, name).then((res): void => {
+        if (res.ok) {
+          this.showFeedback(`已切换节点：${name}`);
+        } else {
+          this.selectedNode = prevNode;
+          this.nodes = this.nodes.map((n: NodeItemVm): NodeItemVm => ({ name: n.name, selected: n.name === prevNode, delayMs: n.delayMs }));
+          this.showFeedback(`切换节点失败：${formatControlError(res.error)}`);
+        }
+      });
+    } else {
+      ClashicControlClient.confirmSelectProxy(group, name);
+      this.showFeedback(`已选中节点：${name}（连接后生效）`);
+    }
   }
 
   private handleRestoreAuto(): void {
     this.ensureControlReady();
     ClashicControlClient.cancelDelayTests();
-    ClashicControlClient.optimisticSelectProxy('PROXY', '');
+    const group = this.activeProxyGroup || 'PROXY';
+    ClashicControlClient.optimisticSelectProxy(group, '');
     this.selectedNode = '';
     this.syncSnapshot();
+    if (this.vpnState === 'Running') {
+      void this.syncControllerProxies();
+    }
     this.showFeedback('已恢复自动选择。');
   }
 
@@ -511,7 +561,43 @@ struct Index {
     this.ensureControlReady();
     const gen = ClashicControlClient.nextDelayGeneration().generation ?? 0;
     this.delayGeneration = gen;
-    this.showFeedback(`已发起测速代际 #${gen}（探针：${DEFAULT_PROBE_URL}）`);
+    if (this.vpnState !== 'Running') {
+      this.showFeedback('请先连接 VPN 后再测速。');
+      return;
+    }
+    const targetNames = this.nodes.map((n: NodeItemVm): string => n.name);
+    if (targetNames.length === 0) {
+      this.showFeedback('当前没有可测速的节点。');
+      return;
+    }
+    this.showFeedback(`正在测速（#${gen}，共 ${targetNames.length} 项）…`);
+    void this.runDelayTests(gen, targetNames);
+  }
+
+  private async runDelayTests(gen: number, names: string[]): Promise<void> {
+    let okCount = 0;
+    const batchSize = 4;
+    for (let i = 0; i < names.length; i += batchSize) {
+      if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
+      const chunk = names.slice(i, i + batchSize);
+      const results = await Promise.all(
+        chunk.map((name: string) => ClashicControlClient.testNodeDelay(name, DEFAULT_PROBE_URL, 5000))
+      );
+      if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
+      const updated = [...this.nodes];
+      for (let j = 0; j < results.length; j++) {
+        const r = results[j];
+        if (r.delayMs > 0) okCount++;
+        const idx = updated.findIndex((n: NodeItemVm): boolean => n.name === r.node);
+        if (idx >= 0) {
+          updated[idx] = { name: updated[idx].name, selected: updated[idx].selected, delayMs: r.delayMs };
+        }
+      }
+      this.nodes = updated;
+    }
+    if (ClashicControlClient.isDelayGenerationCurrent(gen)) {
+      this.showFeedback(`测速完成：${okCount}/${names.length} 可用`);
+    }
   }
 
   private statusAccent(): string {

@@ -7,9 +7,11 @@ import { VpnSessionMachine } from './control/VpnSessionMachine.ts';
 import type { VpnAdapterResult, VpnRuntimeAdapter } from './control/VpnSessionMachine.ts';
 import {
   DEFAULT_PROBE_URL,
+  extractControllerSecret,
   formatError,
   makeError,
   summarizeProfileYaml,
+  utf8Decode,
   utf8Encode
 } from './control/types.ts';
 import type {
@@ -86,6 +88,33 @@ export interface ProxySelectDto {
   group?: string;
   selected?: string | null;
   previous?: string;
+  error?: ControlError | null;
+}
+
+export const DEFAULT_CONTROLLER_URL: string = 'http://127.0.0.1:9090';
+export const DEFAULT_CONTROLLER_SECRET: string = 'clashic-mortis';
+
+export interface ControllerProxyInfo {
+  name: string;
+  type: string;
+  now?: string;
+  all?: string[];
+  delayMs: number; // -1 untested, 0 timeout/error, >0 ms
+}
+
+export interface ControllerProxiesResultDto {
+  ok: boolean;
+  primaryGroup: string;
+  currentNode: string;
+  groups: ControllerProxyInfo[];
+  proxies: ControllerProxyInfo[];
+  error?: ControlError | null;
+}
+
+export interface NodeDelayResultDto {
+  ok: boolean;
+  node: string;
+  delayMs: number; // 0 timeout/error, >0 ms
   error?: ControlError | null;
 }
 
@@ -420,6 +449,189 @@ export class ClashicControlClient {
 
   static cancelDelayTests(): DelayGenerationDto {
     return { ok: true, generation: ClashicControlClient.selectionState.cancelDelayTests() };
+  }
+
+  static isDelayGenerationCurrent(generation: number): boolean {
+    return ClashicControlClient.selectionState.isDelayTestGenerationCurrent(generation);
+  }
+
+  private static getControllerAuthHeaders(base: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const k of Object.keys(base)) {
+      out[k] = base[k];
+    }
+    let secret = DEFAULT_CONTROLLER_SECRET;
+    const activeId = ClashicControlClient.vault.activeProfileId;
+    if (activeId) {
+      const text = ClashicControlClient.vault.readProfileString(activeId);
+      if (text) {
+        const yamlSecret = extractControllerSecret(text);
+        if (yamlSecret.length > 0) {
+          secret = yamlSecret;
+        }
+      }
+    }
+    if (secret.length > 0) {
+      out['Authorization'] = `Bearer ${secret}`;
+    }
+    return out;
+  }
+
+  static async fetchControllerProxies(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<ControllerProxiesResultDto> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/proxies`,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: 5000,
+      maxBytes: 2 * 1024 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        primaryGroup: '',
+        currentNode: '',
+        groups: [],
+        proxies: [],
+        error: res.error ?? makeError('CONTROLLER_UNREACHABLE', 'Failed to query /proxies')
+      };
+    }
+    if (res.response.statusCode < 200 || res.response.statusCode >= 300) {
+      return {
+        ok: false,
+        primaryGroup: '',
+        currentNode: '',
+        groups: [],
+        proxies: [],
+        error: makeError('CONTROLLER_HTTP_ERROR', `Controller /proxies returned HTTP ${res.response.statusCode}`)
+      };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as { proxies?: Record<string, Record<string, Object>> };
+      const rawMap = parsed.proxies ?? {};
+      const groups: ControllerProxyInfo[] = [];
+      const proxies: ControllerProxyInfo[] = [];
+      const builtInTypes = new Set(['Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass']);
+      const groupTypes = new Set(['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay']);
+
+      for (const name of Object.keys(rawMap)) {
+        const entry = rawMap[name];
+        if (!entry) continue;
+        const type = typeof entry['type'] === 'string' ? (entry['type'] as string) : '';
+        const now = typeof entry['now'] === 'string' ? (entry['now'] as string) : undefined;
+        const all = Array.isArray(entry['all']) ? (entry['all'] as Object[]).map((x) => String(x)) : undefined;
+        let delayMs = -1;
+        const history = entry['history'];
+        if (Array.isArray(history) && history.length > 0) {
+          const last = history[history.length - 1] as Record<string, Object>;
+          if (last && typeof last['delay'] === 'number') {
+            delayMs = last['delay'] as number;
+          }
+        }
+        const info: ControllerProxyInfo = { name, type, now, all, delayMs };
+        if (groupTypes.has(type)) {
+          groups.push(info);
+        } else if (!builtInTypes.has(type)) {
+          proxies.push(info);
+        }
+      }
+
+      let primaryGroup = '';
+      const proxyGroup = groups.find((g) => g.name === 'PROXY' && g.type === 'Selector');
+      if (proxyGroup) {
+        primaryGroup = proxyGroup.name;
+      } else {
+        const firstSelector = groups.find((g) => g.type === 'Selector' && g.name !== 'GLOBAL');
+        if (firstSelector) primaryGroup = firstSelector.name;
+        else {
+          const globalGroup = groups.find((g) => g.name === 'GLOBAL');
+          if (globalGroup) primaryGroup = globalGroup.name;
+        }
+      }
+      const activeObj = primaryGroup ? groups.find((g) => g.name === primaryGroup) : undefined;
+      const currentNode = activeObj?.now ?? '';
+
+      return { ok: true, primaryGroup, currentNode, groups, proxies };
+    } catch (err) {
+      return {
+        ok: false,
+        primaryGroup: '',
+        currentNode: '',
+        groups: [],
+        proxies: [],
+        error: makeError('CONTROLLER_PARSE_ERROR', err instanceof Error ? err.message : String(err))
+      };
+    }
+  }
+
+  static async selectControllerProxy(
+    group: string,
+    node: string,
+    baseUrl: string = DEFAULT_CONTROLLER_URL
+  ): Promise<ProxySelectDto> {
+    if (!group || !node) {
+      return { ok: false, group, error: makeError('PROXY_SELECT_INVALID', 'Group and node must not be empty') };
+    }
+    const prev = ClashicControlClient.selectionState.optimisticSelect(group, node);
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/proxies/${encodeURIComponent(group)}`,
+      method: 'PUT',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify({ name: node }),
+      timeoutMs: 5000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response || res.response.statusCode < 200 || res.response.statusCode >= 300) {
+      const reverted = ClashicControlClient.selectionState.rollbackSelection(group);
+      const err = res.error ?? makeError(
+        'PROXY_SELECT_FAILED',
+        `Controller PUT /proxies/${group} returned HTTP ${res.response?.statusCode ?? 0}`
+      );
+      return { ok: false, group, selected: reverted, previous: prev, error: err };
+    }
+    ClashicControlClient.selectionState.confirmSelection(group, node);
+    return { ok: true, group, selected: node, previous: prev };
+  }
+
+  static async testNodeDelay(
+    node: string,
+    probeUrl: string = DEFAULT_PROBE_URL,
+    timeoutMs: number = 5000,
+    baseUrl: string = DEFAULT_CONTROLLER_URL
+  ): Promise<NodeDelayResultDto> {
+    if (!node) {
+      return { ok: false, node, delayMs: 0, error: makeError('DELAY_INVALID_NODE', 'Node name must not be empty') };
+    }
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const url = `${cleanBase}/proxies/${encodeURIComponent(node)}/delay?timeout=${timeoutMs}&url=${encodeURIComponent(probeUrl)}`;
+    const res = await ClashicControlClient.transport.send({
+      url,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: timeoutMs + 2000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return { ok: false, node, delayMs: 0, error: res.error ?? makeError('DELAY_REQUEST_FAILED', 'Delay probe failed') };
+    }
+    if (res.response.statusCode < 200 || res.response.statusCode >= 300) {
+      return {
+        ok: false,
+        node,
+        delayMs: 0,
+        error: makeError('DELAY_HTTP_ERROR', `Delay probe returned HTTP ${res.response.statusCode}`)
+      };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as { delay?: number };
+      const delayMs = typeof parsed.delay === 'number' && parsed.delay > 0 ? parsed.delay : 0;
+      return { ok: delayMs > 0, node, delayMs };
+    } catch (err) {
+      return { ok: false, node, delayMs: 0, error: makeError('DELAY_PARSE_ERROR', err instanceof Error ? err.message : String(err)) };
+    }
   }
 
   static getProfileContent(profileId: string): ProfileContentDto {
