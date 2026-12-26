@@ -304,7 +304,7 @@ test('Watchdog timeout exits PreparingVpn cleanly without locking UI & reloadVau
   assert.equal(ClashicControlClient.getActiveProfilePath().activeProfileId, 'ext-id');
 });
 
-test('normalizeCoreYamlForMutsumi drops unsupported vless xhttp/splithttp nodes and prunes group refs without mutating vault source', () => {
+test('normalizeCoreYamlForMutsumi passes raw YAML through unchanged for native Lenient parsing', () => {
   const raw = [
     'mixed-port: 7890',
     'proxies:',
@@ -328,46 +328,31 @@ test('normalizeCoreYamlForMutsumi drops unsupported vless xhttp/splithttp nodes 
     '    server: 198.51.100.5',
     '    port: 443',
     '    network: http',
-    '  - {name: "Bad-Flow", type: vless, server: 198.51.100.3, port: 443, network: xhttp}',
-    '  - {name: "Bad-VLESS-HTTP-Flow", type: vless, server: 198.51.100.6, port: 443, network: "http"}',
     'proxy-groups:',
     '  - name: "AUTO"',
     '    type: select',
     '    proxies:',
     '      - "Good-1"',
-    '      - "Good-Vmess-HTTP"',
     '      - "Bad-XHTTP"',
     '      - "Bad-VLESS-HTTP"',
-    '      - "Bad-Flow"',
-    '      - "Bad-VLESS-HTTP-Flow"',
-    '  - name: "ONLY_BAD"',
-    '    type: select',
-    '    proxies:',
-    '      - "Bad-XHTTP"',
-    '  - name: "FLOW_GRP"',
-    '    type: select',
-    '    proxies: [Bad-XHTTP, Bad-VLESS-HTTP, Good-1]',
     'rules:',
     '  - MATCH,AUTO'
   ].join('\n');
 
   const norm = normalizeCoreYamlForMutsumi(raw);
-  assert.equal(norm.removedProxies, 4);
-  assert.match(norm.yaml, /Good-1/);
-  assert.match(norm.yaml, /Good-Vmess-HTTP/);
-  assert.doesNotMatch(norm.yaml, /Bad-XHTTP/);
-  assert.doesNotMatch(norm.yaml, /Bad-VLESS-HTTP/);
-  assert.doesNotMatch(norm.yaml, /Bad-Flow/);
-  assert.doesNotMatch(norm.yaml, /Bad-VLESS-HTTP-Flow/);
-  assert.match(norm.yaml, /- DIRECT/);
+  assert.equal(norm.removedProxies, 0);
+  assert.equal(norm.yaml, raw);
 
-  // Original saved profile in vault remains untouched while core mirror is normalized
+  // Raw profile is mirrored verbatim to core; mutsumi handles unsupported nodes natively
   const backend = new MemoryStorageBackend();
   const vault = new ProfileVault(backend);
   assert.equal(vault.saveProfile('real', 'RealLike', utf8Encode(raw), { setAsActive: true }).ok, true);
   assert.equal(vault.readProfileString('real'), raw);
-  assert.doesNotMatch(utf8Decode(backend.readActiveCoreConfig()), /Bad-XHTTP/);
-  assert.doesNotMatch(utf8Decode(backend.readActiveCoreConfig()), /Bad-Flow/);
+  assert.equal(utf8Decode(backend.readActiveCoreConfig()), raw);
+  const mirrorDiag = vault.refreshActiveCoreMirror();
+  assert.equal(mirrorDiag.removed, 0);
+  assert.equal(mirrorDiag.xhttpMatches, 3);
+  assert.equal(utf8Decode(backend.readActiveCoreConfig()), raw);
 });
 
 test('VPN hard gates: startTun failure never enters active, VpnConfig has default route, 15s watchdog & persistent core worker', async () => {

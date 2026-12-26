@@ -1,7 +1,6 @@
 #include <napi/native_api.h>
 #include <dlfcn.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include "libclashic_core.h"
 
 napi_value ClashicStopCheckedAsync(napi_env env, napi_callback_info info);
@@ -79,12 +78,6 @@ static void InitCangjieKernel(void)
     if (rt == NULL) return;
     typedef int (*InitFn)(const void *);
     typedef int (*LoadInitFn)(const char *);
-    /* HarmonyOS stores the system CA bundle at /etc/ssl/certs/cacert.pem,
-     * whereas OpenSSL defaults to /etc/ssl/cert.pem. Point SSL_CERT_FILE at the
-     * system bundle before any TLS/DoH handshake runs. */
-    if (getenv("SSL_CERT_FILE") == NULL && access("/etc/ssl/certs/cacert.pem", R_OK) == 0) {
-        setenv("SSL_CERT_FILE", "/etc/ssl/certs/cacert.pem", 1);
-    }
     /* 默认堆上限过小（大文件传输会 OOM）；启动前设定，不覆盖用户显式值。 */
     if (getenv("cjHeapSize") == NULL) setenv("cjHeapSize", "1gb", 1);
     InitFn init = (InitFn)dlsym(rt, "InitCJRuntime");
