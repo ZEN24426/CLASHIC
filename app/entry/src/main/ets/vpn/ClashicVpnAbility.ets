@@ -31,6 +31,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
   private activeSessionId: string = '';
   private activeRunId: number = 0;
   private activeProfileId: string = '';
+  private lastHandledSessionId: string = '';
   private busy: boolean = false;
 
   onCreate(_want: Want): void {
@@ -40,7 +41,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
 
   private async bootstrap(): Promise<void> {
     const context = this.context;
-    const filesDir = context.getApplicationContext().filesDir;
+    const filesDir = context.filesDir;
     if (!ClashicControlClient.hasConfiguredAdapters()) {
       ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
     }
@@ -85,16 +86,22 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       return;
     }
     if (!cmd) return;
-    if (cmd.action === 'start' && this.activeSessionId !== cmd.id) {
+    if (cmd.action === 'start' && cmd.id !== this.lastHandledSessionId && this.activeSessionId !== cmd.id) {
+      this.lastHandledSessionId = cmd.id;
+      if (this.activeSessionId.length > 0 || this.activeEpoch.length > 0 || this.tunAdapter !== undefined) {
+        hilog.info(DOMAIN, TAG, '[mortis-vpn] hot-switching from %{public}s to %{public}s', this.activeSessionId, cmd.id);
+        await this.cleanupTunAndCore();
+      }
       await this.startSession(cmd.id);
-    } else if (cmd.action === 'stop' && this.activeSessionId.length > 0) {
+    } else if (cmd.action === 'stop' && cmd.id !== this.lastHandledSessionId && (this.activeSessionId.length > 0 || this.activeEpoch.length > 0)) {
+      this.lastHandledSessionId = cmd.id;
       await this.stopSession();
     }
   }
 
   private async startSession(sessionId: string): Promise<void> {
     this.busy = true;
-    const filesDir = this.context.getApplicationContext().filesDir;
+    const filesDir = this.context.filesDir;
     const paths = ClashicControlClient.getActiveProfilePath();
     const profileId = paths.activeProfileId ?? '';
     const startReq = ClashicControlClient.beginStart(profileId || 'active');

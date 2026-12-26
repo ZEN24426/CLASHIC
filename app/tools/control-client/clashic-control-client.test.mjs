@@ -269,5 +269,9 @@ test('Callback regression: adapter flag, file/URL/QR import refresh, README onIm
   assert.match(indexSrc, /ensureControlReady\(\)/);
   assert.match(indexSrc, /onImported:\s*\(result:\s*ImportResultDto\)/);
   assert.match(indexSrc, /DEFAULT_PROBE_URL/);
-  assert.match(indexSrc, /ClashicControlClient\.parseAndImportPayloadAsync\(cleaned, label\)/);
+  assert.match(indexSrc, /ClashicControlClient\.parseAndImportPayloadAsync\(cleaned, effectiveLabel\)/);
+  assert.match(indexSrc, /writeVpnCommand\(context, startCmd\)/);
+  assert.match(indexSrc, /pollVpnStatus\(\)/);
+  assert.match(vpnSrc, /this\.context\.filesDir/);
+  assert.match(vpnSrc, /lastHandledSessionId/);
 });

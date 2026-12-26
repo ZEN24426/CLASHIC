@@ -9,6 +9,8 @@ import { OhosHttpTransport } from '../control/OhosHttpTransport';
 import { scanConfigQr } from '../control/QrScanner';
 import { OhosFilePickerAdapter } from '../platform/ohos/OhosFilePickerAdapter';
 import { MAX_PROFILE_BYTES } from '../control/types';
+import { readVpnStatus, writeVpnCommand } from '../vpn/VpnControlJournal';
+import type { VpnControlCommand } from '../vpn/VpnControlProtocol';
 import { ClashicConfig } from './ClashicConfig';
 import { ClashicNodes, NodeItemVm } from './ClashicNodes';
 import { ClashicReadmeImport } from './ClashicReadmeImport';
@@ -49,6 +51,61 @@ const DOMAIN: number = 0x0000;
 @Component
 struct Index {
   private tabsController: TabsController = new TabsController();
+  private statusPollTimer: number = -1;
+  private activeRequestId: string = '';
+
+  private makeRequestId(): string {
+    const hex = '0123456789abcdef';
+    let out = '';
+    for (let i = 0; i < 32; i++) {
+      out += hex.charAt(Math.floor(Math.random() * 16));
+    }
+    return out;
+  }
+
+  private startStatusPolling(): void {
+    this.stopStatusPolling();
+    this.statusPollTimer = setInterval((): void => {
+      void this.pollVpnStatus();
+    }, 1000);
+  }
+
+  private stopStatusPolling(): void {
+    if (this.statusPollTimer >= 0) {
+      clearInterval(this.statusPollTimer);
+      this.statusPollTimer = -1;
+    }
+  }
+
+  private async pollVpnStatus(): Promise<void> {
+    if (!this.activeRequestId) return;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const st = await readVpnStatus(context);
+      if (!st || st.id !== this.activeRequestId) return;
+      if (st.phase === 'active') {
+        if (this.vpnState !== 'Running') {
+          ClashicControlClient.reconcileVpnState(true, this.activeProfileId);
+          this.syncSnapshot();
+          this.showFeedback('VPN 已连接。');
+        }
+      } else if (st.phase === 'unavailable') {
+        ClashicControlClient.failTransition(ClashicControlClient.getSnapshot().runId, 'VPN_CORE_UNAVAILABLE', '内核启动或 TUN 接管失败，请查看 hilog');
+        this.activeRequestId = '';
+        this.stopStatusPolling();
+        this.syncSnapshot();
+      } else if (st.phase === 'cancelled') {
+        ClashicControlClient.reconcileVpnState(false, '');
+        this.activeRequestId = '';
+        this.stopStatusPolling();
+        this.syncSnapshot();
+      }
+    } catch (_) { /* polling best-effort */ }
+  }
+
+  aboutToDisappear(): void {
+    this.stopStatusPolling();
+  }
 
   @StorageProp(CLASHIC_BP_KEY) private breakpoint: ClashicBreakpoint = 'sm';
   @StorageProp(CLASHIC_TOP_INSET_KEY) private topInset: number = 0;
@@ -147,15 +204,27 @@ struct Index {
 
   private async handleToggleVpn(): Promise<void> {
     this.ensureControlReady();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (this.vpnState === 'Running' || this.vpnState === 'CoreStarting' || this.vpnState === 'TunReady' || this.vpnState === 'PreparingVpn') {
+      const stopId = this.activeRequestId || this.makeRequestId();
+      const stopCmd: VpnControlCommand = {
+        version: 2,
+        id: stopId,
+        action: 'stop',
+        groupIndex: 0,
+        timeoutMs: 10000,
+        listenerConsent: false
+      };
+      try { await writeVpnCommand(context, stopCmd); } catch (_) { /* best-effort */ }
       const stopRes = ClashicControlClient.stopVpn();
       try {
-        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
         await vpnExtension.stopVpnExtensionAbility({
           bundleName: context.abilityInfo.bundleName,
           abilityName: 'ClashicVpnAbility'
         });
       } catch (_) { /* extension may already be stopped */ }
+      this.activeRequestId = '';
+      this.stopStatusPolling();
       this.syncSnapshot();
       this.showFeedback(stopRes.ok ? 'VPN 已停止。' : formatControlError(stopRes.error));
       return;
@@ -168,20 +237,44 @@ struct Index {
     }
 
     const startRes = ClashicControlClient.beginStart(this.activeProfileId);
+    const reqId = this.makeRequestId();
+    this.activeRequestId = reqId;
+    const startCmd: VpnControlCommand = {
+      version: 2,
+      id: reqId,
+      action: 'start',
+      groupIndex: 0,
+      timeoutMs: 15000,
+      listenerConsent: false
+    };
     this.syncSnapshot();
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await writeVpnCommand(context, startCmd);
       await vpnExtension.startVpnExtensionAbility({
         bundleName: context.abilityInfo.bundleName,
         abilityName: 'ClashicVpnAbility'
       });
+      this.startStatusPolling();
       this.showFeedback(`已发起连接（runId=${startRes.runId}）。`);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       ClashicControlClient.failTransition(startRes.runId, 'VPN_EXT_START_FAILED', msg);
+      this.activeRequestId = '';
+      this.stopStatusPolling();
       this.syncSnapshot();
       this.showFeedback(`启动 VPN 失败：${msg}`);
     }
+  }
+
+  private deriveProfileLabel(raw: string, fallback: string): string {
+    const hash = raw.indexOf('#');
+    if (hash >= 0 && raw.indexOf('://') >= 0 && !raw.includes('\n')) {
+      try {
+        const name = decodeURIComponent(raw.slice(hash + 1)).trim();
+        if (name.length > 0 && name.length <= 48) return name;
+      } catch (_) { /* ignore bad percent escape */ }
+    }
+    return fallback;
   }
 
   private async handleImportPayload(rawText: string, label: string): Promise<void> {
@@ -191,20 +284,21 @@ struct Index {
       this.showFeedback('输入内容为空，未导入。');
       return;
     }
+    const effectiveLabel = this.deriveProfileLabel(cleaned, label);
     this.busy = true;
     this.importSheetVisible = false;
-    this.showFeedback(`正在导入${label}……`);
+    this.showFeedback(`正在导入${effectiveLabel}……`);
     try {
-      const res: ImportResultDto = await ClashicControlClient.parseAndImportPayloadAsync(cleaned, label);
+      const res: ImportResultDto = await ClashicControlClient.parseAndImportPayloadAsync(cleaned, effectiveLabel);
       this.syncSnapshot();
       if (res.ok) {
         this.importDraft = '';
-        this.showFeedback(`${label}导入成功（${res.byteSize ?? 0} B${res.redirectCount ? `，重定向 ${res.redirectCount} 次` : ''}）。`);
+        this.showFeedback(`${effectiveLabel}导入成功（${res.byteSize ?? 0} B${res.redirectCount ? `，重定向 ${res.redirectCount} 次` : ''}）。`);
       } else {
-        this.showFeedback(`${label}导入失败：${formatControlError(res.error)}`);
+        this.showFeedback(`${effectiveLabel}导入失败：${formatControlError(res.error)}`);
       }
     } catch (error) {
-      this.showFeedback(`${label}导入异常：${error instanceof Error ? error.message : String(error)}`);
+      this.showFeedback(`${effectiveLabel}导入异常：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       this.busy = false;
     }
@@ -280,11 +374,32 @@ struct Index {
 
   private handleSwitchProfile(id: string): void {
     this.ensureControlReady();
+    const wasRunning = this.vpnState === 'Running';
     const res = ClashicControlClient.switchProfile(id, true, true);
     this.selectedNode = '';
     this.syncSnapshot();
     if (res.ok) {
-      this.showFeedback(res.usedHotReload ? '已热切换配置。' : '已切换活动配置。');
+      if (wasRunning) {
+        const reqId = this.makeRequestId();
+        this.activeRequestId = reqId;
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const cmd: VpnControlCommand = {
+          version: 2,
+          id: reqId,
+          action: 'start',
+          groupIndex: 0,
+          timeoutMs: 15000,
+          listenerConsent: false
+        };
+        void writeVpnCommand(context, cmd).then((): void => {
+          this.startStatusPolling();
+          this.showFeedback('已无锁热切换，正在重载 VPN 内核…');
+        }).catch((err: Error): void => {
+          this.showFeedback(`配置已切换，但通知 VPN 进程重载失败：${err.message}`);
+        });
+      } else {
+        this.showFeedback(res.usedHotReload ? '已热切换配置。' : '已切换活动配置。');
+      }
     } else if (res.rolledBack) {
       this.showFeedback(`切换失败已回滚：${formatControlError(res.error)}`);
     } else {
