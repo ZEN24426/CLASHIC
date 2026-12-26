@@ -181,3 +181,42 @@ test('ClashicControlClient works natively with zero ark_interop or dlopen', asyn
   assert.equal(ClashicControlClient.getSnapshot().canEditOrImport, true);
   assert.equal(ClashicControlClient.getActiveProfilePath().activeConfigPath, '/memory/clashic_core/config.yaml');
 });
+
+test('Callback regression: adapter flag, file/URL/QR import refresh, README onImported & OhosHttpTransport redirects', async () => {
+  const fs = await import('node:fs');
+  const backend = new MemoryStorageBackend();
+  const http = makeMockHttp({
+    'https://sub.test/r1': { ok: true, response: { statusCode: 302, headers: { location: 'https://sub.test/final' }, setCookies: ['tok=1; Path=/'], body: new Uint8Array(0) } },
+    'https://sub.test/final': { ok: true, response: { statusCode: 200, headers: {}, setCookies: [], body: utf8Encode('mixed-port: 7890\nproxies:\n  - name: rnode\n    type: direct\nrules:\n  - MATCH,DIRECT\n') } }
+  });
+  ClashicControlClient.configureAdapters(backend, http);
+  assert.equal(ClashicControlClient.hasConfiguredAdapters(), true);
+
+  // URL import through ClashicControlClient updates snapshot profiles immediately
+  const urlRes = await ClashicControlClient.parseAndImportPayloadAsync('https://sub.test/r1', 'URLSub');
+  assert.equal(urlRes.ok, true);
+  assert.equal(urlRes.redirectCount, 1);
+  assert.equal(ClashicControlClient.getSnapshot().profiles.length, 1);
+
+  // File bytes import updates snapshot profiles immediately
+  const yamlBytes = utf8Encode('mixed-port: 7890\nproxies:\n  - name: fnode\n    type: direct\nrules:\n  - MATCH,DIRECT\n');
+  const fileRes = ClashicControlClient.importRawFileBytes(yamlBytes.buffer.slice(yamlBytes.byteOffset, yamlBytes.byteOffset + yamlBytes.byteLength), 'Local');
+  assert.equal(fileRes.ok, true);
+  assert.equal(ClashicControlClient.getSnapshot().profiles.length, 2);
+
+  // Static wiring checks preventing regressions in ArkTS UI/extension callbacks
+  const httpSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/control/OhosHttpTransport.ets', 'utf8');
+  assert.match(httpSrc, /maxRedirects:\s*req\.method === 'GET' \? DEFAULT_MAX_REDIRECTS : 0/);
+
+  const vpnSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/vpn/ClashicVpnAbility.ets', 'utf8');
+  assert.match(vpnSrc, /hasConfiguredAdapters\(\)/);
+  assert.match(vpnSrc, /configureAdapters\(new OhosStorageBackend\(filesDir\), new OhosHttpTransport\(\)\)/);
+
+  const readmeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/ClashicReadmeImport.ets', 'utf8');
+  assert.match(readmeSrc, /this\.onImported\(res\)/);
+
+  const indexSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/Index.ets', 'utf8');
+  assert.match(indexSrc, /ensureControlReady\(\)/);
+  assert.match(indexSrc, /onImported:\s*\(result:\s*ImportResultDto\)/);
+  assert.match(indexSrc, /ClashicControlClient\.parseAndImportPayloadAsync\(trimmed, '订阅配置'\)/);
+});

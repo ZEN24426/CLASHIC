@@ -18,6 +18,9 @@ import { HarmonyVaultFiles } from '../vault/HarmonyVaultFiles';
 import { HuksCipher } from '../vault/HuksCipher';
 import { MAX_SAVED_PROFILE_BYTES, VaultTransaction } from '../vault/VaultTransaction';
 import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
+import type { ImportResultDto } from '../ClashicControlClient';
+import { OhosStorageBackend } from '../control/OhosStorageBackend';
+import { OhosHttpTransport } from '../control/OhosHttpTransport';
 import { saveOutcomeKeepsProfileReady } from '../vault/SaveReadiness';
 import { ProfileRegistry } from '../subscription/ProfileRegistry';
 import { ProfileManager } from '../subscription/ProfileManager';
@@ -302,8 +305,24 @@ struct Index {
     if (this.saveWorkflow.commitInProgress) this.saveMayHaveCompleted = true;
   }
 
+  private ensureControlReady(): void {
+    try {
+      if (!ClashicControlClient.hasConfiguredAdapters()) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const filesDir = context.getApplicationContext().filesDir;
+        ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
+        ClashicControlClient.init(filesDir);
+        hilog.info(0x0000, 'ClashicCB', '[ClashicCB] lazy-initialized control plane for %{public}s', filesDir);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      hilog.error(0x0000, 'ClashicCB', '[ClashicCB] ensureControlReady failed: %{public}s', msg);
+    }
+  }
+
   private async refreshProfileList(): Promise<void> {
     const generation = this.pageGeneration;
+    this.ensureControlReady();
     if (ClashicControlClient.isAvailable()) {
       const snap = ClashicControlClient.getSnapshot();
       if (!this.pageActive || this.pageGeneration !== generation) return;
@@ -331,10 +350,11 @@ struct Index {
           };
         }
       }
-      this.profileList = list;
+      this.profileList = [...list];
       this.trafficMap = map;
       this.savedProfileReady = list.length > 0;
       this.profileListReady = true;
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] refreshProfileList count=%{public}d active=%{public}s', list.length, activeId);
       if (snap.lastError !== null && list.length === 0) {
         this.saveStatus = formatControlError(snap.lastError);
       }
@@ -461,23 +481,30 @@ struct Index {
   }
 
   private async onProfileRefresh(id: string): Promise<void> {
+    this.ensureControlReady();
     if (ClashicControlClient.isAvailable()) {
-      if (this.refreshingProfileId !== '' || this.configBusy) return;
+      if (this.refreshingProfileId !== '' || this.configBusy) {
+        this.showImportFeedback('正在执行其他操作，请稍候再刷新。');
+        return;
+      }
       const generation = this.pageGeneration;
       this.configBusy = true;
       this.refreshingProfileId = id;
       this.saveStatus = '正在刷新订阅……';
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] onProfileRefresh start id=%{public}s', id);
       try {
         const res = await ClashicControlClient.refreshProfileAsync(id);
+        hilog.info(0x0000, 'ClashicCB', '[ClashicCB] onProfileRefresh ok=%{public}s err=%{public}s',
+          String(res.ok), res.error ? res.error.code : '');
         if (!this.pageActive || this.pageGeneration !== generation) return;
         if (res.ok) {
-          this.saveStatus = `刷新成功（${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）。`;
           await this.refreshProfileList();
+          this.showImportFeedback(`刷新成功（${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）。`);
         } else {
-          this.saveStatus = `刷新失败，已保留旧配置：${formatControlError(res.error)}`;
+          this.showImportFeedback(`刷新失败，已保留旧配置：${formatControlError(res.error)}`);
         }
       } catch (error) {
-        this.saveStatus = `刷新失败，已保留旧配置：${error instanceof Error ? error.message : String(error)}`;
+        this.showImportFeedback(`刷新失败，已保留旧配置：${error instanceof Error ? error.message : String(error)}`);
       } finally {
         this.refreshingProfileId = '';
         this.configBusy = false;
@@ -535,23 +562,27 @@ struct Index {
   }
 
   private async onProfileSwitch(id: string): Promise<void> {
+    this.ensureControlReady();
     if (ClashicControlClient.isAvailable()) {
       const generation = this.pageGeneration;
       this.configBusy = true;
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] onProfileSwitch start id=%{public}s', id);
       try {
         ClashicControlClient.cancelDelayTests();
         const res = ClashicControlClient.switchProfile(id, true, true);
+        hilog.info(0x0000, 'ClashicCB', '[ClashicCB] onProfileSwitch ok=%{public}s state=%{public}s err=%{public}s',
+          String(res.ok), res.state, res.error ? res.error.code : '');
         if (!this.pageActive || this.pageGeneration !== generation) return;
-        if (res.ok) {
-          this.saveStatus = res.usedHotReload ? '已热切换活动配置。' : '已切换活动配置。';
-        } else if (res.rolledBack) {
-          this.saveStatus = `切换失败，已回滚旧配置：${formatControlError(res.error)}`;
-        } else {
-          this.saveStatus = `切换失败：${formatControlError(res.error)}`;
-        }
         await this.refreshProfileList();
+        if (res.ok) {
+          this.showImportFeedback(res.usedHotReload ? '已热切换活动配置。' : '已切换活动配置。');
+        } else if (res.rolledBack) {
+          this.showImportFeedback(`切换失败，已回滚旧配置：${formatControlError(res.error)}`);
+        } else {
+          this.showImportFeedback(`切换失败：${formatControlError(res.error)}`);
+        }
       } catch (error) {
-        this.saveStatus = `切换失败：${error instanceof Error ? error.message : String(error)}`;
+        this.showImportFeedback(`切换失败：${error instanceof Error ? error.message : String(error)}`);
       } finally {
         this.configBusy = false;
       }
@@ -591,16 +622,20 @@ struct Index {
   }
 
   private async onProfileDelete(id: string): Promise<void> {
+    this.ensureControlReady();
     if (ClashicControlClient.isAvailable()) {
       const generation = this.pageGeneration;
       this.configBusy = true;
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] onProfileDelete start id=%{public}s', id);
       try {
         const res = ClashicControlClient.deleteProfile(id);
+        hilog.info(0x0000, 'ClashicCB', '[ClashicCB] onProfileDelete ok=%{public}s err=%{public}s',
+          String(res.ok), res.error ? res.error.code : '');
         if (!this.pageActive || this.pageGeneration !== generation) return;
-        this.saveStatus = res.ok ? '已删除配置。' : `删除失败：${formatControlError(res.error)}`;
         await this.refreshProfileList();
-      } catch (_) {
-        this.saveStatus = '删除失败，请重试。';
+        this.showImportFeedback(res.ok ? '已删除配置。' : `删除失败：${formatControlError(res.error)}`);
+      } catch (error) {
+        this.showImportFeedback(`删除失败：${error instanceof Error ? error.message : String(error)}`);
       } finally {
         this.configBusy = false;
       }
@@ -1551,12 +1586,16 @@ struct Index {
   }
 
   private async saveConfig(): Promise<void> {
-    if (!this.profileImportAvailable()) return;
-    if (this.profileManager === undefined) return;
+    this.ensureControlReady();
+    if (!this.profileImportAvailable()) {
+      this.showImportFeedback('当前正在执行其他操作，请稍候再导入文件。');
+      return;
+    }
     this.savedProfileInspection.cancel();
     this.configBusy = true;
     this.importSheetVisible = false;
     this.saveStatus = '正在读取文件……';
+    hilog.info(0x0000, 'ClashicCB', '[ClashicCB] saveConfig start');
     const generation = this.pageGeneration;
     let message = '读取文件失败，未保存。';
     let content: Uint8Array | undefined;
@@ -1575,12 +1614,16 @@ struct Index {
         message = '文件超过 16 MiB，未保存。';
       } else {
         if (ClashicControlClient.isAvailable()) {
-          const imported = ClashicControlClient.importRawFileBytes(content.buffer as ArrayBuffer, '本地配置');
+          const copy = content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
+          const imported = ClashicControlClient.importRawFileBytes(copy, '本地配置');
+          hilog.info(0x0000, 'ClashicCB', '[ClashicCB] saveConfig import ok=%{public}s size=%{public}d err=%{public}s',
+            String(imported.ok), imported.byteSize ?? 0, imported.error ? imported.error.code : '');
           if (!imported.ok) {
             message = formatControlError(imported.error);
           } else {
             this.configBusy = false;
-            this.saveStatus = `已导入本地配置（${imported.byteSize ?? content.length} B）。`;
+            await this.refreshProfileList();
+            this.showImportFeedback(`已导入本地配置（${imported.byteSize ?? content.length} B）。`);
             return;
           }
         } else {
@@ -1589,11 +1632,11 @@ struct Index {
           return;
         }
       }
-    } catch (_) {
-      message = '读取文件失败，未保存。';
+    } catch (error) {
+      message = `读取文件失败，未保存：${error instanceof Error ? error.message : String(error)}`;
     }
     this.configBusy = false;
-    if (this.pageActive && this.pageGeneration === generation) this.saveStatus = message;
+    if (this.pageActive && this.pageGeneration === generation) this.showImportFeedback(message);
   }
 
   private async saveProfile(generation: number, localFile: boolean,
@@ -1657,56 +1700,44 @@ struct Index {
     }
   }
 
-  /** Downloads a subscription or configuration URL, captures traffic info,
-   * then imports through ProfileManager. The URL is only a byte source;
-   * nothing skips the structural check or the per-config encrypted save. */
+  /** Downloads a subscription or configuration URL via native ArkTS control
+   * plane so the profile is persisted in clashic_vault and mirrored to
+   * clashic_core/config.yaml consistently with QR/file/README imports. */
   private async importFromUrlText(url: string, panel: PanelType = 'direct'): Promise<void> {
-    if (!this.profileImportAvailable()) return;
-    if (classifyImportText(url) !== 'url') {
-      this.urlError = '请输入以 https:// 或 http:// 开头的链接。';
+    this.ensureControlReady();
+    if (!this.profileImportAvailable()) {
+      this.showImportFeedback('当前正在执行其他操作，请稍候再导入。');
       return;
     }
-    if (this.subscriptionDownloader === undefined) return;
-    const generation = this.pageGeneration;
+    const trimmed = url.trim();
+    if (classifyImportText(trimmed) !== 'url') {
+      this.urlError = '请输入以 https:// 或 http:// 开头的链接。';
+      this.showImportFeedback(this.urlError);
+      return;
+    }
     this.savedProfileInspection.cancel();
     this.configBusy = true;
     this.importSheetVisible = false;
-    this.saveStatus = '正在下载配置……';
-    let message = '下载失败，未保存。';
-    let data: Uint8Array | undefined;
-    let traffic: TrafficInfo | undefined;
-    let downloadName: string | undefined;
+    this.showImportFeedback('正在下载订阅配置……');
+    hilog.info(0x0000, 'ClashicCB', '[ClashicCB] importFromUrlText start panel=%{public}s len=%{public}d', panel, trimmed.length);
     try {
-      const outcome = await this.subscriptionDownloader.download(url, true);
-      if (!this.pageActive || this.pageGeneration !== generation) {
-        outcome.data?.fill(0);
-        this.configBusy = false;
-        return;
+      const res = await ClashicControlClient.parseAndImportPayloadAsync(trimmed, '订阅配置');
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] importFromUrlText ok=%{public}s size=%{public}d redirects=%{public}d err=%{public}s',
+        String(res.ok), res.byteSize ?? 0, res.redirectCount ?? 0, res.error ? res.error.code : '');
+      if (res.ok) {
+        this.urlDraft = '';
+        await this.refreshProfileList();
+        this.showImportFeedback(`订阅导入成功（${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）。`);
+      } else {
+        this.showImportFeedback(`下载失败，未保存：${formatControlError(res.error)}`);
       }
-      if (outcome.status === 'fetched' && outcome.data !== undefined) {
-        data = outcome.data;
-        traffic = outcome.traffic;
-        downloadName = outcome.name;
-      } else if (outcome.status === 'invalid-url') {
-        message = '链接不是 https:// 开头，未下载。';
-      } else if (outcome.status === 'too-large') {
-        message = '下载内容超过 16 MiB，未保存。';
-      } else if (outcome.status === 'bad-response') {
-        message = '服务器未返回可用内容，未保存。';
-      } else if (outcome.status === 'network-error') {
-        message = '网络请求失败，未保存。';
-      }
-    } catch (_) {
-      message = '下载失败，未保存。';
-    }
-    if (data === undefined) {
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      hilog.error(0x0000, 'ClashicCB', '[ClashicCB] importFromUrlText exception: %{public}s', msg);
+      this.showImportFeedback(`下载失败，未保存：${msg}`);
+    } finally {
       this.configBusy = false;
-      if (this.pageActive && this.pageGeneration === generation) this.saveStatus = message;
-      return;
     }
-    this.urlDraft = '';
-    this.configBusy = false;
-    await this.importConfigContent(data, url, panel, downloadName === undefined ? '订阅配置' : downloadName, traffic);
   }
 
   /** Persists one README panel account into the encrypted readme vault so the
@@ -1740,8 +1771,9 @@ struct Index {
   }
 
   /** Scans a QR code with the system scan page and routes the payload through
-   * pure Cangjie clashicControl. Always emits explicit toast + status feedback. */
+   * ClashicControlClient. Always emits explicit toast + status feedback. */
   private async importFromQr(): Promise<void> {
+    this.ensureControlReady();
     if (!this.profileImportAvailable()) {
       this.showImportFeedback('当前正在执行其他操作，请稍候再扫码。');
       return;
@@ -1750,47 +1782,56 @@ struct Index {
       hilog.info(0x0000, 'ClashicQR', '[ClashicQR] start scanConfigQr');
     } catch (_) { /* logging only */ }
     this.configBusy = true;
-    let scanned: QrScanOutcome;
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      scanned = await scanConfigQr(context);
+      let scanned: QrScanOutcome;
+      try {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        scanned = await scanConfigQr(context);
+      } catch (error) {
+        const err = error as Error;
+        scanned = { status: 'unavailable', errorMessage: err?.message ?? String(error) };
+      }
+      const preview = scanned.text ? scanned.text.trim().slice(0, 24) : '';
+      try {
+        hilog.info(0x0000, 'ClashicQR', '[ClashicQR] status=%{public}s len=%{public}d prefix=%{public}s',
+          scanned.status, scanned.text ? scanned.text.length : 0, preview);
+      } catch (_) { /* logging only */ }
+      if (scanned.status === 'unavailable') {
+        const codePart = scanned.errorCode !== undefined ? `code=${scanned.errorCode}` : 'code=UNKNOWN';
+        const msgPart = scanned.errorMessage ? ` ${scanned.errorMessage}` : '';
+        this.showImportFeedback(`二维码扫描失败（${codePart}）${msgPart}`);
+        return;
+      }
+      if (scanned.status === 'cancelled') {
+        this.showImportFeedback('已取消扫码。');
+        return;
+      }
+      if (scanned.status !== 'scanned' || scanned.text === undefined) {
+        this.showImportFeedback('未识别到二维码内容。');
+        return;
+      }
+      const text: string = scanned.text.trim();
+      this.showImportFeedback('已识别二维码，正在下载/解析配置……');
+      const cjRes = await ClashicControlClient.parseAndImportPayloadAsync(text, '二维码配置');
+      try {
+        hilog.info(0x0000, 'ClashicQR', '[ClashicQR] import ok=%{public}s kind=%{public}s size=%{public}d redirects=%{public}d err=%{public}s',
+          String(cjRes.ok), cjRes.kind ?? '', cjRes.byteSize ?? 0, cjRes.redirectCount ?? 0, cjRes.error ? cjRes.error.code : '');
+      } catch (_) { /* logging only */ }
+      if (cjRes.ok) {
+        await this.refreshProfileList();
+        this.showImportFeedback(`二维码导入成功（${cjRes.kind ?? 'profile'}，${cjRes.byteSize ?? 0} B${cjRes.nodeCount ? '，' + cjRes.nodeCount + ' 个节点' : ''}）`);
+        return;
+      }
+      this.showImportFeedback(formatControlError(cjRes.error));
     } catch (error) {
-      const err = error as Error;
-      scanned = { status: 'unavailable', errorMessage: err?.message ?? String(error) };
+      const msg = error instanceof Error ? error.message : String(error);
+      try {
+        hilog.error(0x0000, 'ClashicQR', '[ClashicQR] import exception: %{public}s', msg);
+      } catch (_) { /* logging only */ }
+      this.showImportFeedback(`二维码导入异常：${msg}`);
     } finally {
       this.configBusy = false;
     }
-    const preview = scanned.text ? scanned.text.trim().slice(0, 24) : '';
-    try {
-      hilog.info(0x0000, 'ClashicQR', '[ClashicQR] status=%{public}s len=%{public}d prefix=%{public}s',
-        scanned.status, scanned.text ? scanned.text.length : 0, preview);
-    } catch (_) { /* logging only */ }
-    if (scanned.status === 'unavailable') {
-      const codePart = scanned.errorCode !== undefined ? `code=${scanned.errorCode}` : 'code=UNKNOWN';
-      const msgPart = scanned.errorMessage ? ` ${scanned.errorMessage}` : '';
-      this.showImportFeedback(`二维码扫描失败（${codePart}）${msgPart}`);
-      return;
-    }
-    if (scanned.status === 'cancelled') {
-      this.showImportFeedback('已取消扫码。');
-      return;
-    }
-    if (scanned.status !== 'scanned' || scanned.text === undefined) {
-      this.showImportFeedback('未识别到二维码内容。');
-      return;
-    }
-    const text: string = scanned.text.trim();
-    const cjRes = await ClashicControlClient.parseAndImportPayloadAsync(text, '二维码配置');
-    try {
-      hilog.info(0x0000, 'ClashicQR', '[ClashicQR] import ok=%{public}s kind=%{public}s size=%{public}d err=%{public}s',
-        String(cjRes.ok), cjRes.kind ?? '', cjRes.byteSize ?? 0, cjRes.error ? cjRes.error.code : '');
-    } catch (_) { /* logging only */ }
-    if (cjRes.ok) {
-      await this.refreshProfileList();
-      this.showImportFeedback(`二维码导入成功（${cjRes.kind ?? 'profile'}，${cjRes.byteSize ?? 0} B${cjRes.nodeCount ? '，' + cjRes.nodeCount + ' 个节点' : ''}）`);
-      return;
-    }
-    this.showImportFeedback(formatControlError(cjRes.error));
   }
 
   private async runImportedSave(bytes: Uint8Array, generation: number): Promise<void> {
@@ -2202,6 +2243,15 @@ struct Index {
             this.readmeInputVisible && this.profileImportAvailable(),
           onBack: (): void => { this.readmeInputVisible = false; },
           onImport: (url: string, panel: PanelType): void => { void this.importFromUrlText(url, panel); },
+          onImported: (result: ImportResultDto): void => {
+            hilog.info(0x0000, 'ClashicCB', '[ClashicCB] readme onImported ok=%{public}s id=%{public}s',
+              String(result.ok), result.profileId ?? '');
+            this.importSheetVisible = false;
+            this.readmeInputVisible = false;
+            void this.refreshProfileList().then((): void => {
+              this.showImportFeedback(`README 订阅导入成功（${result.panelType ?? 'panel'}，${result.byteSize ?? 0} B）。`);
+            });
+          },
           onSaveAccount: (account: ReadmePanelAccount): void => { void this.saveReadmeAccount(account); },
           onRemoveAccount: (origin: string): void => { void this.removeReadmeAccount(origin); }
         })

@@ -1,6 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { MAX_PROFILE_BYTES, makeError } from './types';
+import { DEFAULT_MAX_REDIRECTS, MAX_PROFILE_BYTES, makeError } from './types';
 import type { HttpRequest, HttpTransport, HttpTransportResult } from './types';
 
 function extractSetCookies(rawHeaders: Record<string, Object> | undefined, cookiesField: string | undefined): string[] {
@@ -56,7 +56,10 @@ export class OhosHttpTransport implements HttpTransport {
         readTimeout: timeout,
         maxLimit: limit,
         usingCache: false,
-        maxRedirects: 0 // single hop only; SubscriptionEngine enforces <=5 redirects & loop detection
+        // HarmonyOS @kit.NetworkKit throws BusinessError 2300047 on 301/302 when
+        // maxRedirects is 0 (@ohos.net.http.d.ts:392-395). Allow up to 5 hops
+        // for GET so subscription redirects work natively without failing.
+        maxRedirects: req.method === 'GET' ? DEFAULT_MAX_REDIRECTS : 0
       };
       const resp = await session.request(req.url, options);
       const rawHeaders = resp.header as Record<string, Object> | undefined;

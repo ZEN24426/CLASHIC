@@ -153,6 +153,7 @@ export class ClashicControlClient {
   private static selectionState: ProxySelectionState = new ProxySelectionState();
   private static lastErrorText: string = '';
   private static initialized: boolean = false;
+  private static adaptersConfigured: boolean = false;
   private static currentFilesDir: string = '';
 
   static configureAdapters(storage: StorageBackend, transport: HttpTransport): void {
@@ -164,7 +165,12 @@ export class ClashicControlClient {
     ClashicControlClient.vpnMachine = new VpnSessionMachine(new VaultVpnRuntimeAdapter(ClashicControlClient.vault));
     ClashicControlClient.selectionState = new ProxySelectionState();
     ClashicControlClient.lastErrorText = '';
+    ClashicControlClient.adaptersConfigured = true;
     ClashicControlClient.initialized = true;
+  }
+
+  static hasConfiguredAdapters(): boolean {
+    return ClashicControlClient.adaptersConfigured;
   }
 
   static isAvailable(): boolean {

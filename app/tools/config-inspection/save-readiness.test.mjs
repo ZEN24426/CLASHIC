@@ -45,20 +45,21 @@ test('the keep set still fails before any lock is taken in the save workflow', (
 /** Extracts the multi-profile page methods the reload tests exercise and
  * builds a sandboxed Page class around a ProfileManager mock. */
 function pageFixture(options = {}) {
-  const methods = slice('  private async refreshProfileList(', '  private async restoreProfiles(') +
+  const methods = slice('  private ensureControlReady(', '  private async restoreProfiles(') +
     slice('  private async loadActiveForDisplay(', '  private async importConfigContent(') +
     slice('  private async loadRegionSettings(', '  private async updateRegionEnabled(') +
     slice('  private async updateRegionEnabled(', '  private async checkBytes(') +
     slice('  private async reloadSavedConfig(', '  private async inspectConfig(');
   const code = stripTypeScriptTypes(`class Page { ${methods} }`);
   const Page = new Function('NO_HEALTH_GROUP', 'getRegionPreferenceStore', 'invalidateFailedRegionPreferenceStore',
-    'groupNodes', 'notifyRegionPreferences', 'ClashicControlClient', `${code}; return Page;`)(
+    'groupNodes', 'notifyRegionPreferences', 'ClashicControlClient', 'hilog', `${code}; return Page;`)(
     -1,
     options.region?.open ?? (() => { throw new Error('region settings already verified'); }),
     options.region?.invalidate ?? (() => {}),
     (_nodes, disabled) => disabled,
     async () => {},
-    { isAvailable: () => false });
+    { isAvailable: () => false, hasConfiguredAdapters: () => true },
+    { info() {}, warn() {}, error() {} });
   const events = [];
   const active = options.active ?? { id: 'p1', panelType: 'direct' };
   const page = Object.assign(new Page(), {
@@ -94,12 +95,14 @@ function pageFixture(options = {}) {
 
 test('cancelling the file picker neither imports nor inspects and keeps the page ready', async () => {
   const code = stripTypeScriptTypes(`class Page { ${slice('  private async saveConfig(', '  private async saveProfile(')} }`);
-  const Page = new Function('MAX_SAVED_PROFILE_BYTES', `${code}; return Page;`)(48 * 1024);
+  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', 'hilog', `${code}; return Page;`)(16 * 1024 * 1024, { isAvailable: () => false }, { info() {}, warn() {}, error() {} });
   const calls = [];
   let inspectionCancelled = false;
   const page = Object.assign(new Page(), {
     pageActive: true, pageGeneration: 1, configBusy: false, importSheetVisible: true,
     saveStatus: '', savedProfileReady: true,
+    ensureControlReady() {},
+    showImportFeedback(m) { this.saveStatus = m; },
     profileImportAvailable: () => true,
     profileManager: {},
     savedProfileInspection: { cancel() { inspectionCancelled = true; } },
@@ -120,12 +123,14 @@ test('an oversized picked file is rejected before any import', async () => {
   const code = stripTypeScriptTypes(`class Page { ${slice('  private async saveConfig(', '  private async saveProfile(')} }`);
   const MAX_PROFILE_IMPORT_BYTES = 16 * 1024 * 1024;
   const mockClient = { isAvailable: () => false };
-  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', `${code}; return Page;`)(MAX_PROFILE_IMPORT_BYTES, mockClient);
+  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', 'hilog', `${code}; return Page;`)(MAX_PROFILE_IMPORT_BYTES, mockClient, { info() {}, warn() {}, error() {} });
   const calls = [];
   const bytes = new Uint8Array(MAX_PROFILE_IMPORT_BYTES + 1).fill(7);
   const page = Object.assign(new Page(), {
     pageActive: true, pageGeneration: 1, configBusy: false, importSheetVisible: true,
     saveStatus: '', savedProfileReady: true,
+    ensureControlReady() {},
+    showImportFeedback(m) { this.saveStatus = m; },
     profileImportAvailable: () => true,
     profileManager: {},
     savedProfileInspection: { cancel() {} },
@@ -145,12 +150,14 @@ test('a valid picked file is handed to the profile import exactly once', async (
   const code = stripTypeScriptTypes(`class Page { ${slice('  private async saveConfig(', '  private async saveProfile(')} }`);
   const MAX_PROFILE_IMPORT_BYTES = 16 * 1024 * 1024;
   const mockClient = { isAvailable: () => false };
-  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', `${code}; return Page;`)(MAX_PROFILE_IMPORT_BYTES, mockClient);
+  const Page = new Function('MAX_PROFILE_IMPORT_BYTES', 'ClashicControlClient', 'hilog', `${code}; return Page;`)(MAX_PROFILE_IMPORT_BYTES, mockClient, { info() {}, warn() {}, error() {} });
   const imports = [];
   const bytes = Uint8Array.of(1, 2, 3);
   const page = Object.assign(new Page(), {
     pageActive: true, pageGeneration: 1, configBusy: false, importSheetVisible: true,
     saveStatus: '', savedProfileReady: true,
+    ensureControlReady() {},
+    showImportFeedback(m) { this.saveStatus = m; },
     profileImportAvailable: () => true,
     profileManager: {},
     savedProfileInspection: { cancel() {} },

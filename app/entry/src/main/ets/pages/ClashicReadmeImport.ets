@@ -4,6 +4,9 @@ import { discoverReadmeSites, ReadmeSite } from '../subscription/ReadmeDiscovery
 import { ReadmeSubscription, requestReadmeSubscription } from '../subscription/ReadmePanel';
 import { readmeNetwork, readmeUrlParser } from '../subscription/ReadmeSubscriptionNetwork';
 import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
+import type { ImportResultDto } from '../ClashicControlClient';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { promptAction } from '@kit.ArkUI';
 import { CLASHIC_BRAND, CLASHIC_CANVAS, CLASHIC_SECONDARY, CLASHIC_TEXT, CLASHIC_TINT, CLASHIC_BRAND_ON, CLASHIC_RADIUS_INNER } from './ClashicTheme';
 
 @Component
@@ -13,6 +16,7 @@ export struct ClashicReadmeImport {
   canContinue: () => boolean = (): boolean => false;
   onBack: () => void = (): void => {};
   onImport: (url: string, panel: PanelType) => void = (_: string, __: PanelType): void => {};
+  onImported: (result: ImportResultDto) => void = (_: ImportResultDto): void => {};
   onSaveAccount: (account: ReadmePanelAccount) => void = (_: ReadmePanelAccount): void => {};
   onRemoveAccount: (origin: string) => void = (_: string): void => {};
   @State private source: string = '';
@@ -82,10 +86,15 @@ export struct ClashicReadmeImport {
     this.busy = true;
     this.status = '正在登录并获取订阅地址…';
     try {
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] readmeLogin start origin=%{public}s', this.origin);
       const res = await ClashicControlClient.readmeLoginAndImportAsync(this.origin, email, password);
-      if (!this.isCurrent(revision)) return;
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] readmeLogin ok=%{public}s size=%{public}d err=%{public}s',
+        String(res.ok), res.byteSize ?? 0, res.error ? res.error.code : '');
+      if (revision !== this.revision) return;
       if (!res.ok) {
-        this.status = formatControlError(res.error);
+        const msg = formatControlError(res.error);
+        this.status = msg;
+        try { promptAction.showToast({ message: msg, duration: 3000 }); } catch (_) { /* ignore */ }
         return;
       }
       this.email = '';
@@ -93,18 +102,22 @@ export struct ClashicReadmeImport {
         origin: this.origin, email: email, password: password, source: this.source.trim()
       };
       this.onSaveAccount(saved);
-      this.status = `导入成功（${res.panelType ?? 'panel'}，${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）`;
+      const okMsg = `导入成功（${res.panelType ?? 'panel'}，${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）`;
+      this.status = okMsg;
+      try { promptAction.showToast({ message: okMsg, duration: 3000 }); } catch (_) { /* ignore */ }
+      this.onImported(res);
       return;
     } catch (error) {
-      if (!this.isCurrent(revision)) return;
+      if (revision !== this.revision) return;
       const code = (error as Error).message;
       if (code === 'rejected' || code === 'invalid-credentials') {
         this.status = '面板未接受登录，请核对入口、账号和密码。';
       } else if (code === 'unsupported') {
         this.status = '未能从该入口取得订阅。请确认面板类型和账号的订阅状态。';
       } else {
-        this.status = '获取订阅失败，请检查网络和入口地址。';
+        this.status = `获取订阅失败：${code}`;
       }
+      try { promptAction.showToast({ message: this.status, duration: 3000 }); } catch (_) { /* ignore */ }
     } finally {
       if (revision === this.revision) this.busy = false;
     }
@@ -119,24 +132,33 @@ export struct ClashicReadmeImport {
     this.busy = true;
     this.status = '正在使用已保存的账号查询订阅…';
     try {
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] readmeQuery start origin=%{public}s', account.origin);
       const res = await ClashicControlClient.readmeLoginAndImportAsync(account.origin, account.email, account.password);
-      if (!this.isCurrent(revision)) return;
+      hilog.info(0x0000, 'ClashicCB', '[ClashicCB] readmeQuery ok=%{public}s size=%{public}d err=%{public}s',
+        String(res.ok), res.byteSize ?? 0, res.error ? res.error.code : '');
+      if (revision !== this.revision) return;
       if (!res.ok) {
-        this.status = formatControlError(res.error);
+        const msg = formatControlError(res.error);
+        this.status = msg;
+        try { promptAction.showToast({ message: msg, duration: 3000 }); } catch (_) { /* ignore */ }
         return;
       }
-      this.status = `查询并导入成功（${res.panelType ?? 'panel'}，${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）`;
+      const okMsg = `查询并导入成功（${res.panelType ?? 'panel'}，${res.byteSize ?? 0} B，重定向 ${res.redirectCount ?? 0} 次）`;
+      this.status = okMsg;
+      try { promptAction.showToast({ message: okMsg, duration: 3000 }); } catch (_) { /* ignore */ }
+      this.onImported(res);
       return;
     } catch (error) {
-      if (!this.isCurrent(revision)) return;
+      if (revision !== this.revision) return;
       const code = (error as Error).message;
       if (code === 'rejected' || code === 'invalid-credentials') {
         this.status = '面板未接受已保存的账号，请重新登录或更新密码。';
       } else if (code === 'unsupported') {
         this.status = '未能从该入口取得订阅。请确认面板类型和账号的订阅状态。';
       } else {
-        this.status = '查询订阅失败，请检查网络和入口地址。';
+        this.status = `查询订阅失败：${code}`;
       }
+      try { promptAction.showToast({ message: this.status, duration: 3000 }); } catch (_) { /* ignore */ }
     } finally {
       if (revision === this.revision) this.busy = false;
     }

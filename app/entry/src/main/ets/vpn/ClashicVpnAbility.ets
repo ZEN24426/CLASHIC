@@ -18,6 +18,8 @@ import { GEO_PIN_SIZE, GEO_PIN_SHA256 } from '../runtime/GeoPin';
 import { NodeRuntimeMailbox } from './NodeRuntimeMailbox';
 import type { NodeRuntimeAccess } from '../runtime/NodeRuntimeSession';
 import { ClashicControlClient } from '../ClashicControlClient';
+import { OhosStorageBackend } from '../control/OhosStorageBackend';
+import { OhosHttpTransport } from '../control/OhosHttpTransport';
 
 /**
  * The extension owns the system adapter and restricted-session coordinator.
@@ -84,9 +86,14 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       const filesDir = context.getApplicationContext().filesDir;
       let activeControlRunId: number = 0;
       if (ClashicControlClient.isAvailable()) {
+        if (!ClashicControlClient.hasConfiguredAdapters()) {
+          ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
+        }
         ClashicControlClient.init(filesDir);
         const snap = ClashicControlClient.getSnapshot();
         const pid = snap.selectedProfileId ?? snap.activeProfileId ?? '';
+        hilog.info(0x0000, 'ClashicCB', '[ClashicCB] VpnAbility init filesDir=%{public}s active=%{public}s count=%{public}d',
+          filesDir, pid, snap.profiles.length);
         if (pid.length > 0) {
           activeControlRunId = ClashicControlClient.beginStart(pid).runId;
         }
