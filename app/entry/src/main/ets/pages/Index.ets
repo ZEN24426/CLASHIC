@@ -3,7 +3,8 @@
  * Licensed under the Apache License, Version 2.0.
  */
 import { common } from '@kit.AbilityKit';
-import { uiMaterial } from '@kit.ArkUI';
+import { promptAction, uiMaterial } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
 import { OhosFilePickerAdapter } from '../platform/ohos/OhosFilePickerAdapter';
 import configInspection from 'libclashic_config_inspection.so';
@@ -1685,7 +1686,7 @@ struct Index {
       } else if (outcome.status === 'invalid-url') {
         message = '链接不是 https:// 开头，未下载。';
       } else if (outcome.status === 'too-large') {
-        message = '下载内容超过 48 KiB，未保存。';
+        message = '下载内容超过 16 MiB，未保存。';
       } else if (outcome.status === 'bad-response') {
         message = '服务器未返回可用内容，未保存。';
       } else if (outcome.status === 'network-error') {
@@ -1724,42 +1725,68 @@ struct Index {
     if (removed) this.readmeAccounts = await store.list();
   }
 
-  /** Scans a QR code with the system scan page. A scanned URL continues as a
-   * URL import; scanned YAML content is saved directly. Everything still goes
-   * through the same check-and-encrypt-save path. */
+  private showImportFeedback(message: string): void {
+    this.saveStatus = message;
+    try {
+      hilog.info(0x0000, 'ClashicQR', '%{public}s', message);
+    } catch (_) { /* logging only */ }
+    try {
+      promptAction.showToast({ message: message, duration: 3000 });
+    } catch (_) { /* toast fallback */ }
+  }
+
+  /** Scans a QR code with the system scan page and routes the payload through
+   * pure Cangjie clashicControl. Always emits explicit toast + status feedback. */
   private async importFromQr(): Promise<void> {
-    if (!this.profileImportAvailable()) return;
-    const generation = this.pageGeneration;
+    if (!this.profileImportAvailable()) {
+      this.showImportFeedback('当前正在执行其他操作，请稍候再扫码。');
+      return;
+    }
+    try {
+      hilog.info(0x0000, 'ClashicQR', '[ClashicQR] start scanConfigQr');
+    } catch (_) { /* logging only */ }
     this.configBusy = true;
     let scanned: QrScanOutcome;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       scanned = await scanConfigQr(context);
-    } catch (_) {
-      scanned = { status: 'unavailable' };
+    } catch (error) {
+      const err = error as Error;
+      scanned = { status: 'unavailable', errorMessage: err?.message ?? String(error) };
     } finally {
       this.configBusy = false;
     }
-    if (!this.pageActive || this.pageGeneration !== generation) return;
+    const preview = scanned.text ? scanned.text.trim().slice(0, 24) : '';
+    try {
+      hilog.info(0x0000, 'ClashicQR', '[ClashicQR] status=%{public}s len=%{public}d prefix=%{public}s',
+        scanned.status, scanned.text ? scanned.text.length : 0, preview);
+    } catch (_) { /* logging only */ }
     if (scanned.status === 'unavailable') {
       const codePart = scanned.errorCode !== undefined ? `code=${scanned.errorCode}` : 'code=UNKNOWN';
       const msgPart = scanned.errorMessage ? ` ${scanned.errorMessage}` : '';
-      this.saveStatus = `二维码扫描失败（${codePart}）${msgPart}`;
+      this.showImportFeedback(`二维码扫描失败（${codePart}）${msgPart}`);
       return;
     }
-    if (scanned.status !== 'scanned' || scanned.text === undefined) return;
+    if (scanned.status === 'cancelled') {
+      this.showImportFeedback('已取消扫码。');
+      return;
+    }
+    if (scanned.status !== 'scanned' || scanned.text === undefined) {
+      this.showImportFeedback('未识别到二维码内容。');
+      return;
+    }
     const text: string = scanned.text.trim();
     const cjRes = ClashicControlClient.parseAndImportPayload(text, '二维码配置');
+    try {
+      hilog.info(0x0000, 'ClashicQR', '[ClashicQR] import ok=%{public}s kind=%{public}s size=%{public}d err=%{public}s',
+        String(cjRes.ok), cjRes.kind ?? '', cjRes.byteSize ?? 0, cjRes.error ? cjRes.error.code : '');
+    } catch (_) { /* logging only */ }
     if (cjRes.ok) {
-      this.saveStatus = `二维码导入成功（${cjRes.kind ?? 'profile'}，${cjRes.byteSize ?? 0} B${cjRes.nodeCount ? '，' + cjRes.nodeCount + ' 个节点' : ''}）`;
+      await this.refreshProfileList();
+      this.showImportFeedback(`二维码导入成功（${cjRes.kind ?? 'profile'}，${cjRes.byteSize ?? 0} B${cjRes.nodeCount ? '，' + cjRes.nodeCount + ' 个节点' : ''}）`);
       return;
     }
-    if (cjRes.error && cjRes.error.code !== 'CONTROL_MODULE_LOAD_FAILED') {
-      this.saveStatus = formatControlError(cjRes.error);
-      return;
-    }
-    this.saveStatus = formatControlError(cjRes.error);
-    return;
+    this.showImportFeedback(formatControlError(cjRes.error));
   }
 
   private async runImportedSave(bytes: Uint8Array, generation: number): Promise<void> {

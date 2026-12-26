@@ -381,6 +381,8 @@ public class ClashicControlFacade {
                             }
                             return fnCtx.string("{\"ok\":false,\"kind\":\"RemoteSubscription\",\"redirectCount\":${fetched.redirectCount},\"error\":${errorJson(fetched.error)}}").toJSValue()
                         }
+                        let _ = rt.fileVault.vault.setActive(profileId)
+                        let _ = rt.fileVault.writeActiveCoreConfig(fetched.body)
                         return fnCtx.string("{\"ok\":true,\"kind\":\"RemoteSubscription\",\"profileId\":\"${jsonEscape(profileId)}\",\"redirectCount\":${fetched.redirectCount},\"byteSize\":${fetched.byteSize},\"traffic\":${trafficJson(fetched.traffic)}}").toJSValue()
                     }
                     let bytes = parsed.yamlContent.toArray()
@@ -394,6 +396,8 @@ public class ClashicControlFacade {
                     if (!saveRes.ok) {
                         return fnCtx.string("{\"ok\":false,\"kind\":\"${kind.toString()}\",\"error\":${errorJson(saveRes.error)}}").toJSValue()
                     }
+                    let _ = rt.fileVault.vault.setActive(profileId)
+                    let _ = rt.fileVault.writeActiveCoreConfig(bytes)
                     return fnCtx.string("{\"ok\":true,\"kind\":\"${kind.toString()}\",\"profileId\":\"${jsonEscape(profileId)}\",\"byteSize\":${bytes.size},\"nodeCount\":${parsed.nodeCount},\"decodedFromBase64\":${parsed.decodedFromBase64}}").toJSValue()
                 }
                 return fnCtx.string(notInitJson()).toJSValue()
@@ -417,6 +421,8 @@ public class ClashicControlFacade {
                     if (!saveRes.ok) {
                         return fnCtx.string("{\"ok\":false,\"error\":${errorJson(saveRes.error)}}").toJSValue()
                     }
+                    let _ = rt.fileVault.vault.setActive(profileId)
+                    let _ = rt.fileVault.writeActiveCoreConfig(bytes)
                     return fnCtx.string("{\"ok\":true,\"profileId\":\"${jsonEscape(profileId)}\",\"byteSize\":${bytes.size}}").toJSValue()
                 }
                 return fnCtx.string(notInitJson()).toJSValue()

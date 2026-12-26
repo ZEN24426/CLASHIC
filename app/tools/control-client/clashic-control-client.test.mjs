@@ -109,3 +109,23 @@ test('ClashicControlClient wires VPN lifecycle, large import, optimistic select,
     registerNativeControlModuleForTest(undefined);
   }
 });
+
+test('QR scan payload import surfaces explicit success and structured error without silent drop', () => {
+  registerNativeControlModuleForTest(makeMockNative());
+  try {
+    const okRes = ClashicControlClient.parseAndImportPayload('proxies:\n  - name: a\n', '二维码配置');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.profileId, 'imp-1');
+
+    const failRes = ClashicControlClient.parseAndImportPayload('', '二维码配置');
+    assert.equal(failRes.ok, false);
+  } finally {
+    registerNativeControlModuleForTest(undefined);
+  }
+
+  // Missing native module MUST return explicit CONTROL_MODULE_LOAD_FAILED
+  const unavailable = ClashicControlClient.parseAndImportPayload('https://sub.example.com/a.yaml', '二维码配置');
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error?.code, 'CONTROL_MODULE_LOAD_FAILED');
+  assert.match(formatControlError(unavailable.error), /CONTROL_MODULE_LOAD_FAILED/);
+});
