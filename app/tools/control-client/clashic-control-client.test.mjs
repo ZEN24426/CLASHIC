@@ -549,3 +549,77 @@ test('ClashicControlClient wires GET /proxies, PUT /proxies/<group>, and GET /pr
   assert.equal(secRes.ok, true);
   assert.equal(seenAuth[1], 'Bearer test-secret-123');
 });
+
+
+test('Dynamic Selector groups: Chinese/Emoji encodeURIComponent, PUT 204 success, 404/503 rollback', async () => {
+  const groupMain = '主策略 🚀';
+  const groupAlt = '备用分组';
+  const nodeA = '节点 A 🇭🇰';
+  const nodeB = '节点 B 🇺🇸';
+  const encodedMain = encodeURIComponent(groupMain);
+  const encodedNodeB = encodeURIComponent(nodeB);
+  let putCount = 0;
+
+  const mockPayload = {
+    proxies: {
+      GLOBAL: { type: 'Selector', now: groupMain, all: [groupMain, groupAlt, 'DIRECT'] },
+      [groupMain]: { type: 'Selector', now: nodeA, all: [nodeA, nodeB, 'DIRECT'] },
+      [groupAlt]: { type: 'Selector', now: 'DIRECT', all: ['DIRECT', nodeB] },
+      [nodeA]: { type: 'Vless', history: [{ delay: 120 }] },
+      [nodeB]: { type: 'AnyTLS', history: [{ delay: 85 }] },
+      DIRECT: { type: 'Direct', history: [] }
+    }
+  };
+
+  const http = makeMockHttp({
+    'http://127.0.0.1:9090/proxies': {
+      ok: true,
+      response: { statusCode: 200, headers: {}, setCookies: [], body: utf8Encode(JSON.stringify(mockPayload)) }
+    },
+    [`http://127.0.0.1:9090/proxies/${encodedMain}`]: (req) => {
+      putCount++;
+      assert.equal(req.method, 'PUT');
+      const parsed = JSON.parse(req.body);
+      if (parsed.name === nodeB) {
+        return { ok: true, response: { statusCode: 204, headers: {}, setCookies: [], body: new Uint8Array(0) } };
+      }
+      return { ok: true, response: { statusCode: 503, headers: {}, setCookies: [], body: utf8Encode('{"message":"unavailable"}') } };
+    },
+    [`http://127.0.0.1:9090/proxies/${encodeURIComponent('不存在组')}`]: {
+      ok: true,
+      response: { statusCode: 404, headers: {}, setCookies: [], body: utf8Encode('{"message":"Not Found"}') }
+    },
+    [`http://127.0.0.1:9090/proxies/${encodedNodeB}/delay?timeout=5000&url=${encodeURIComponent('http://www.gstatic.com/generate_204')}`]: {
+      ok: true,
+      response: { statusCode: 200, headers: {}, setCookies: [], body: utf8Encode('{"delay":88}') }
+    }
+  });
+
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), http);
+  const fetched = await ClashicControlClient.fetchControllerProxies();
+  assert.equal(fetched.ok, true);
+  assert.equal(fetched.primaryGroup, groupMain);
+  assert.equal(fetched.currentNode, nodeA);
+  assert.equal(fetched.groups.filter((g) => g.type === 'Selector').length, 3);
+
+  // HTTP 204 success updates selected node
+  const selOk = await ClashicControlClient.selectControllerProxy(groupMain, nodeB);
+  assert.equal(selOk.ok, true);
+  assert.equal(selOk.selected, nodeB);
+  assert.equal(putCount, 1);
+
+  // HTTP 503 rolls back to nodeB
+  const sel503 = await ClashicControlClient.selectControllerProxy(groupMain, nodeA);
+  assert.equal(sel503.ok, false);
+  assert.equal(sel503.selected, nodeB);
+
+  // HTTP 404 rolls back
+  const sel404 = await ClashicControlClient.selectControllerProxy('不存在组', nodeA);
+  assert.equal(sel404.ok, false);
+  assert.equal(sel404.selected, null);
+
+  // Delay probe URL encoding
+  const d = await ClashicControlClient.testNodeDelay(nodeB);
+  assert.equal(d.ok, true);
+  assert.equal(d.delayMs, 88);
+});

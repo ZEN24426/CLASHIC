@@ -21,14 +21,18 @@ export interface NodeItemVm {
 @Component
 export struct ClashicNodes {
   @Prop profileReady: boolean = false;
+  @Prop selectorGroups: string[] = [];
+  @Prop activeGroup: string = '';
   @Prop nodes: NodeItemVm[] = [];
   @Prop selectedNode: string = '';
   @Prop probeUrl: string = 'http://www.gstatic.com/generate_204';
   @Prop statusMessage: string = '';
   onImport: () => void = (): void => {};
+  onSelectGroup: (name: string) => void = (_: string): void => {};
   onSelectNode: (name: string) => void = (_: string): void => {};
   onTestAll: () => void = (): void => {};
   onRestoreAuto: () => void = (): void => {};
+  onRefreshGroups: () => void = (): void => {};
 
   private delayLabel(ms: number): string {
     if (ms < 0) return '未测速';
@@ -62,15 +66,33 @@ export struct ClashicNodes {
               Text(this.selectedNode ? `当前选中：${this.selectedNode}` : '模式：自动选择')
                 .fontSize(12).fontColor(CLASHIC_SECONDARY)
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Button('自动', { type: ButtonType.Capsule })
+            Button('刷新', { type: ButtonType.Capsule })
               .height(36).padding({ left: 12, right: 12 })
               .fontSize(12).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
-              .onClick((): void => { this.onRestoreAuto(); })
+              .onClick((): void => { this.onRefreshGroups(); })
             Button('测速', { type: ButtonType.Capsule })
               .height(36).padding({ left: 12, right: 12 })
               .fontSize(12).fontColor(CLASHIC_BRAND_ON).backgroundColor(CLASHIC_BRAND)
               .onClick((): void => { this.onTestAll(); })
           }.width('100%')
+          if (this.selectorGroups.length > 0) {
+            Scroll() {
+              Row({ space: 8 }) {
+                ForEach(this.selectorGroups, (groupName: string) => {
+                  Button(groupName, { type: ButtonType.Capsule })
+                    .height(32)
+                    .padding({ left: 12, right: 12 })
+                    .fontSize(12)
+                    .fontColor(groupName === this.activeGroup ? CLASHIC_BRAND_ON : CLASHIC_TEXT)
+                    .backgroundColor(groupName === this.activeGroup ? CLASHIC_BRAND : CLASHIC_TINT)
+                    .onClick((): void => { this.onSelectGroup(groupName); })
+                }, (groupName: string): string => `${groupName}:${groupName === this.activeGroup}`)
+              }
+            }
+            .width('100%')
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+          }
           Text(`默认探针：${this.probeUrl}`)
             .width('100%').fontSize(11).fontColor(CLASHIC_MUTED)
           if (this.statusMessage.length > 0) {

@@ -3,7 +3,7 @@ import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { ClashicControlClient, DEFAULT_PROBE_URL, formatControlError } from '../ClashicControlClient';
-import type { ControlVpnState, ImportResultDto, ProfileCardDto } from '../ClashicControlClient';
+import type { ControlVpnState, ControllerProxyInfo, ImportResultDto, ProfileCardDto } from '../ClashicControlClient';
 import { OhosStorageBackend } from '../control/OhosStorageBackend';
 import { OhosHttpTransport } from '../control/OhosHttpTransport';
 import { scanConfigQr } from '../control/QrScanner';
@@ -197,7 +197,10 @@ struct Index {
   @State private ruleCount: number = 0;
   @State private nodes: NodeItemVm[] = [];
   @State private selectedNode: string = '';
-  @State private activeProxyGroup: string = 'PROXY';
+  @State private selectorGroups: string[] = [];
+  @State private activeProxyGroup: string = '';
+  private controllerGroups: ControllerProxyInfo[] = [];
+  private nodeDelayCache: Map<string, number> = new Map<string, number>();
   @State private delayGeneration: number = 0;
   @State private lastErrorText: string = '';
   @State private statusMessage: string = '';
@@ -275,32 +278,53 @@ struct Index {
     }
   }
 
+  private applyActiveGroup(groupName: string): void {
+    const target = this.controllerGroups.find((g: ControllerProxyInfo): boolean => g.name === groupName);
+    if (!target) return;
+    this.activeProxyGroup = target.name;
+    this.selectedNode = target.now ?? '';
+    const orderedNames: string[] = (Array.isArray(target.all) && target.all.length > 0) ? target.all : [];
+    this.nodes = orderedNames.map((name: string): NodeItemVm => {
+      const cached = this.nodeDelayCache.get(name);
+      return {
+        name,
+        selected: name === this.selectedNode,
+        delayMs: cached !== undefined ? cached : -1
+      };
+    });
+  }
+
+  private handleSelectGroup(groupName: string): void {
+    if (!groupName || groupName === this.activeProxyGroup) return;
+    this.applyActiveGroup(groupName);
+    this.showFeedback(`已切换策略组：${groupName}`);
+  }
+
   private async syncControllerProxies(): Promise<void> {
     this.ensureControlReady();
     const res = await ClashicControlClient.fetchControllerProxies();
     if (!res.ok) return;
-    if (res.primaryGroup.length > 0) {
-      this.activeProxyGroup = res.primaryGroup;
-    }
-    if (res.currentNode.length > 0) {
-      this.selectedNode = res.currentNode;
-    }
-    const delayMap: Map<string, number> = new Map<string, number>();
+    const selectors = res.groups.filter((g: ControllerProxyInfo): boolean => g.type === 'Selector');
+    this.controllerGroups = selectors;
+    this.selectorGroups = selectors.map((g: ControllerProxyInfo): string => g.name);
     for (let i = 0; i < res.proxies.length; i++) {
-      delayMap.set(res.proxies[i].name, res.proxies[i].delayMs);
+      const p = res.proxies[i];
+      if (p.delayMs >= 0) {
+        this.nodeDelayCache.set(p.name, p.delayMs);
+      }
     }
-    const primaryObj = res.groups.find((g) => g.name === this.activeProxyGroup);
-    const orderedNames: string[] = (primaryObj && Array.isArray(primaryObj.all) && primaryObj.all.length > 0)
-      ? primaryObj.all
-      : this.nodes.map((n: NodeItemVm): string => n.name);
-    if (orderedNames.length > 0) {
-      this.nodes = orderedNames.map((name: string): NodeItemVm => {
-        const existing = this.nodes.find((n: NodeItemVm): boolean => n.name === name);
-        const liveDelay = delayMap.get(name);
-        const delayMs = liveDelay !== undefined && liveDelay >= 0 ? liveDelay : (existing ? existing.delayMs : -1);
-        return { name, selected: name === this.selectedNode, delayMs };
-      });
+    if (selectors.length === 0) {
+      if (res.primaryGroup.length > 0) this.activeProxyGroup = res.primaryGroup;
+      if (res.currentNode.length > 0) this.selectedNode = res.currentNode;
+      return;
     }
+    const stillExists = selectors.some((g: ControllerProxyInfo): boolean => g.name === this.activeProxyGroup);
+    let chosen = stillExists ? this.activeProxyGroup : '';
+    if (!chosen) {
+      const nonGlobal = selectors.find((g: ControllerProxyInfo): boolean => g.name !== 'GLOBAL');
+      chosen = nonGlobal ? nonGlobal.name : selectors[0].name;
+    }
+    this.applyActiveGroup(chosen);
   }
 
   private openImportSheet(): void {
@@ -524,18 +548,26 @@ struct Index {
   private handleSelectNode(name: string): void {
     this.ensureControlReady();
     const prevNode = this.selectedNode;
-    const group = this.activeProxyGroup || 'PROXY';
+    const group = this.activeProxyGroup;
+    if (!group) {
+      this.showFeedback('请先连接 VPN 并刷新策略组。');
+      return;
+    }
     ClashicControlClient.optimisticSelectProxy(group, name);
     this.selectedNode = name;
     this.nodes = this.nodes.map((n: NodeItemVm): NodeItemVm => ({ name: n.name, selected: n.name === name, delayMs: n.delayMs }));
     if (this.vpnState === 'Running') {
       void ClashicControlClient.selectControllerProxy(group, name).then((res): void => {
         if (res.ok) {
-          this.showFeedback(`已切换节点：${name}`);
+          const idx = this.controllerGroups.findIndex((g: ControllerProxyInfo): boolean => g.name === group);
+          if (idx >= 0) {
+            this.controllerGroups[idx].now = name;
+          }
+          this.showFeedback(`已切换 [${group}] → ${name}`);
         } else {
           this.selectedNode = prevNode;
           this.nodes = this.nodes.map((n: NodeItemVm): NodeItemVm => ({ name: n.name, selected: n.name === prevNode, delayMs: n.delayMs }));
-          this.showFeedback(`切换节点失败：${formatControlError(res.error)}`);
+          this.showFeedback(`切换失败已回滚：${formatControlError(res.error)}`);
         }
       });
     } else {
@@ -547,14 +579,16 @@ struct Index {
   private handleRestoreAuto(): void {
     this.ensureControlReady();
     ClashicControlClient.cancelDelayTests();
-    const group = this.activeProxyGroup || 'PROXY';
-    ClashicControlClient.optimisticSelectProxy(group, '');
+    const group = this.activeProxyGroup;
+    if (group) {
+      ClashicControlClient.optimisticSelectProxy(group, '');
+    }
     this.selectedNode = '';
     this.syncSnapshot();
     if (this.vpnState === 'Running') {
       void this.syncControllerProxies();
     }
-    this.showFeedback('已恢复自动选择。');
+    this.showFeedback('已刷新策略组状态。');
   }
 
   private handleTestAll(): void {
@@ -587,6 +621,7 @@ struct Index {
       const updated = [...this.nodes];
       for (let j = 0; j < results.length; j++) {
         const r = results[j];
+        this.nodeDelayCache.set(r.node, r.delayMs);
         if (r.delayMs > 0) okCount++;
         const idx = updated.findIndex((n: NodeItemVm): boolean => n.name === r.node);
         if (idx >= 0) {
@@ -840,14 +875,18 @@ struct Index {
           this.PageTitle('节点')
           ClashicNodes({
             profileReady: this.profiles.length > 0,
+            selectorGroups: this.selectorGroups,
+            activeGroup: this.activeProxyGroup,
             nodes: this.nodes,
             selectedNode: this.selectedNode,
             probeUrl: DEFAULT_PROBE_URL,
             statusMessage: this.statusMessage,
             onImport: (): void => { this.switchTab(CONFIG_TAB); this.openImportSheet(); },
+            onSelectGroup: (name: string): void => this.handleSelectGroup(name),
             onSelectNode: (name: string): void => this.handleSelectNode(name),
             onTestAll: (): void => this.handleTestAll(),
-            onRestoreAuto: (): void => this.handleRestoreAuto()
+            onRestoreAuto: (): void => this.handleRestoreAuto(),
+            onRefreshGroups: (): void => { void this.syncControllerProxies(); }
           })
         } else {
           this.PageTitle('设置')
