@@ -17,6 +17,12 @@ add_library(clashic_config_inspection SHARED config_inspection.c node_names_napi
 target_link_libraries(clashic_config_inspection PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
 set_target_properties(clashic_config_inspection PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
 
+# Standard HarmonyOS NAPI bridge wrapping libohos_app_cangjie_entry.so @C exports.
+# Eliminates runtime dependency on missing libark_interop_loader.so in SDK 26.0.1.130.
+add_library(clashic_control SHARED clashic_control_napi.c)
+target_link_libraries(clashic_control PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
+set_target_properties(clashic_control PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN:$ORIGIN/runtime")
+
 
 
 

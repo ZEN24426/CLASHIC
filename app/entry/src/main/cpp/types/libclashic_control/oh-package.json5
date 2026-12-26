@@ -1,0 +1,6 @@
+{
+  "name": "libclashic_control.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "HarmonyOS NAPI bridge to pure Cangjie clashicControl facade"
+}

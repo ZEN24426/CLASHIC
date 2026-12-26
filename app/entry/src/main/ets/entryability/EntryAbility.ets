@@ -20,7 +20,13 @@ import { reconcileVpnControlForeground } from '../vpn/VpnControlClientNative';
 import { rebuildVpnUiPolling } from '../vpn/VpnUiPolling';
 import { stopVpnKeepAliveNow } from '../vpn/VpnKeepAlive';
 import { installOhosPlatformRuntime } from '../platform/ohos/OhosRuntime';
-import { ClashicControlClient, formatControlError } from '../ClashicControlClient';
+import clashicControlNative from 'libclashic_control.so';
+import {
+  ClashicControlClient,
+  NativeClashicControlModule,
+  formatControlError,
+  registerNativeControlModule
+} from '../ClashicControlClient';
 import {
   CLASHIC_BOTTOM_INSET_KEY,
   CLASHIC_BP_KEY,
@@ -69,6 +75,7 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     installOhosPlatformRuntime(this.context);
+    registerNativeControlModule(clashicControlNative as Object as NativeClashicControlModule);
     const controlInit = ClashicControlClient.init(this.context.filesDir);
     if (!controlInit.ok) {
       hilog.error(DOMAIN, 'ClashicControl', 'Failed to init clashicControl: %{public}s', formatControlError(controlInit.error));

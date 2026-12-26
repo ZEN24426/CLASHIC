@@ -82,7 +82,7 @@ private class FacadeVpnAdapter <: VpnRuntimeAdapter {
     }
 }
 
-private class ControlRuntime {
+class ControlRuntime {
     public let fileVault: OhosFileVault
     public let http: OhosHttpTransport
     public let subEngine: SubscriptionEngine
@@ -220,6 +220,14 @@ public class ClashicControlFacade {
         runtime = Some(rt)
         mutex.unlock()
         return "{\"ok\":true,\"snapshot\":${snapshotJson(rt)}}"
+    }
+
+    public static func initFromC(filesDir: String): String {
+        return initFacade(filesDir)
+    }
+
+    static func runtimeFromC(): Option<ControlRuntime> {
+        return getRuntime()
     }
 
     public static let _registered: Bool = { =>
@@ -554,4 +562,276 @@ public class ClashicControlFacade {
         }
         true
     }()
+}
+
+// ---------------------------------------------------------------------------
+// Direct @C FFI dispatcher for HarmonyOS NAPI bridge (libclashic_control.so).
+// Avoids runtime dependency on missing libark_interop_loader.so in SDK 26.0.1.130.
+// ---------------------------------------------------------------------------
+
+private func cstrToString(cs: CString): String {
+    if (cs.isNull()) {
+        return ""
+    }
+    return cs.toString()
+}
+
+private func allocCStr(s: String): CString {
+    return unsafe { LibC.mallocCString(s) }
+}
+
+private func dispatchControlString(method: String, a0: String, a1: String, a2: String, a3: String): String {
+    if (method == "init") {
+        if (a0.isEmpty()) {
+            return "{\"ok\":false,\"error\":{\"code\":\"INVALID_FILES_DIR\",\"message\":\"filesDir must not be empty\",\"detail\":\"\"}}"
+        }
+        return ClashicControlFacade.initFromC(a0)
+    }
+    let rtOpt = ClashicControlFacade.runtimeFromC()
+    if (let None <- rtOpt) {
+        return "{\"ok\":false,\"error\":{\"code\":\"CONTROL_NOT_INITIALIZED\",\"message\":\"Call clashicControl.init(filesDir) first\",\"detail\":\"\"}}"
+    }
+    let rt = rtOpt.getOrThrow()
+
+    if (method == "getSnapshot") {
+        return snapshotJson(rt)
+    } else if (method == "clearError") {
+        rt.lastErrorText = ""
+        return snapshotJson(rt)
+    } else if (method == "beginStart") {
+        let runId = rt.vpnMachine.beginStart(a0)
+        return "{\"ok\":${rt.vpnMachine.isRunCurrent(runId)},\"runId\":${runId},\"state\":\"${rt.vpnMachine.state.toString()}\",\"error\":${errorJson(rt.vpnMachine.lastError)}}"
+    } else if (method == "markTunReady") {
+        let rid = parseInt64Safe(a0, 0)
+        let fd = Int32(parseInt64Safe(a1, -1))
+        return transitionJson(rt.vpnMachine.markTunReady(rid, fd))
+    } else if (method == "markCoreStarting") {
+        let rid = parseInt64Safe(a0, 0)
+        return transitionJson(rt.vpnMachine.markCoreStarting(rid))
+    } else if (method == "completeCoreStart") {
+        let rid = parseInt64Safe(a0, 0)
+        let fd = Int32(parseInt64Safe(a2, -1))
+        return transitionJson(rt.vpnMachine.completeCoreStart(rid, a1, tunFd: fd))
+    } else if (method == "failTransition") {
+        let rid = parseInt64Safe(a0, 0)
+        let err = ControlError(a1, a2, detail: a3)
+        rt.lastErrorText = err.toDisplayString()
+        return transitionJson(rt.vpnMachine.failTransition(rid, err))
+    } else if (method == "stopVpn") {
+        let _ = rt.selectionState.cancelDelayTests()
+        return transitionJson(rt.vpnMachine.stop())
+    } else if (method == "handleWatchdogTimeout") {
+        return transitionJson(rt.vpnMachine.handleWatchdogTimeout(if (a0.isEmpty()) { "watchdog timeout" } else { a0 }))
+    } else if (method == "reconcileVpnState") {
+        let running = (a0 == "true" || a0 == "1")
+        let optId: Option<String> = if (a1.isEmpty()) { None } else { Some(a1) }
+        rt.vpnMachine.reconcile(running, optId)
+        return snapshotJson(rt)
+    } else if (method == "switchProfile") {
+        let autoRb = !(a1 == "false" || a1 == "0")
+        let keepSel = !(a2 == "false" || a2 == "0")
+        let _ = rt.selectionState.cancelDelayTests()
+        let res = rt.vpnMachine.switchProfile(a0, autoRollback: autoRb, keepSelectionOnFailure: keepSel)
+        if (let Some(e) <- res.error) {
+            rt.lastErrorText = e.toDisplayString()
+        }
+        return transitionJson(res)
+    } else if (method == "listProfiles") {
+        return profilesListJson(rt)
+    } else if (method == "deleteProfile") {
+        let delRes = rt.fileVault.vault.deleteProfile(a0)
+        return "{\"ok\":${delRes.ok},\"error\":${errorJson(delRes.error)}}"
+    } else if (method == "parseAndImportPayload") {
+        let name = if (a1.isEmpty()) { "Imported Profile" } else { a1 }
+        let parsed = ImportPayloadParser.parse(a0)
+        if (!parsed.ok) {
+            if (let Some(e) <- parsed.error) {
+                rt.lastErrorText = e.toDisplayString()
+            }
+            return "{\"ok\":false,\"error\":${errorJson(parsed.error)}}"
+        }
+        let kind = parsed.kind.getOrThrow()
+        let profileId = ensureProfileId(name, "imp")
+        if (kind == ImportPayloadKind.RemoteSubscription) {
+            let fetched = rt.subEngine.refreshProfile(
+                rt.fileVault.vault,
+                profileId,
+                name,
+                parsed.subscriptionUrl,
+                updatedAtMs: nowMs(),
+                sourceKind: parsed.sourceLabel
+            )
+            if (!fetched.ok) {
+                if (let Some(e) <- fetched.error) {
+                    rt.lastErrorText = e.toDisplayString()
+                }
+                return "{\"ok\":false,\"kind\":\"RemoteSubscription\",\"redirectCount\":${fetched.redirectCount},\"error\":${errorJson(fetched.error)}}"
+            }
+            let _ = rt.fileVault.vault.setActive(profileId)
+            let _ = rt.fileVault.writeActiveCoreConfig(fetched.body)
+            return "{\"ok\":true,\"kind\":\"RemoteSubscription\",\"profileId\":\"${jsonEscape(profileId)}\",\"redirectCount\":${fetched.redirectCount},\"byteSize\":${fetched.byteSize},\"traffic\":${trafficJson(fetched.traffic)}}"
+        }
+        let bytes = parsed.yamlContent.toArray()
+        let saveRes = rt.fileVault.vault.saveProfile(
+            profileId,
+            name,
+            bytes,
+            sourceKind: parsed.sourceLabel,
+            updatedAtMs: nowMs()
+        )
+        if (!saveRes.ok) {
+            return "{\"ok\":false,\"kind\":\"${kind.toString()}\",\"error\":${errorJson(saveRes.error)}}"
+        }
+        let _ = rt.fileVault.vault.setActive(profileId)
+        let _ = rt.fileVault.writeActiveCoreConfig(bytes)
+        return "{\"ok\":true,\"kind\":\"${kind.toString()}\",\"profileId\":\"${jsonEscape(profileId)}\",\"byteSize\":${bytes.size},\"nodeCount\":${parsed.nodeCount},\"decodedFromBase64\":${parsed.decodedFromBase64}}"
+    } else if (method == "readmeLoginAndImport") {
+        let name = if (a3.isEmpty()) { "README Subscription" } else { a3 }
+        let profileId = ensureProfileId(name, "readme")
+        let res = rt.readmeService.loginAndImportToVault(
+            rt.fileVault.vault,
+            profileId,
+            name,
+            a0,
+            a1,
+            a2,
+            updatedAtMs: nowMs()
+        )
+        if (!res.ok) {
+            if (let Some(e) <- res.error) {
+                rt.lastErrorText = e.toDisplayString()
+            }
+            return "{\"ok\":false,\"panelType\":\"${jsonEscape(res.panelType)}\",\"redirectCount\":${res.redirectCount},\"error\":${errorJson(res.error)}}"
+        }
+        let _ = rt.fileVault.vault.setActive(res.profileId)
+        if (let Some(bytes) <- rt.fileVault.vault.readProfile(res.profileId)) {
+            let _ = rt.fileVault.writeActiveCoreConfig(bytes)
+        }
+        return "{\"ok\":true,\"profileId\":\"${jsonEscape(res.profileId)}\",\"panelType\":\"${jsonEscape(res.panelType)}\",\"redirectCount\":${res.redirectCount},\"byteSize\":${res.byteSize},\"traffic\":${trafficJson(res.traffic)}}"
+    } else if (method == "refreshProfile") {
+        let res = rt.readmeService.refreshExisting(rt.fileVault.vault, a0, updatedAtMs: nowMs())
+        if (!res.ok) {
+            if (let Some(e) <- res.error) {
+                rt.lastErrorText = e.toDisplayString()
+            }
+            return "{\"ok\":false,\"profileId\":\"${jsonEscape(a0)}\",\"redirectCount\":${res.redirectCount},\"error\":${errorJson(res.error)}}"
+        }
+        if (let Some(active) <- rt.vpnMachine.activeProfileId) {
+            if (active == a0) {
+                if (let Some(bytes) <- rt.fileVault.vault.readProfile(a0)) {
+                    let _ = rt.fileVault.writeActiveCoreConfig(bytes)
+                }
+            }
+        }
+        return "{\"ok\":true,\"profileId\":\"${jsonEscape(res.profileId)}\",\"panelType\":\"${jsonEscape(res.panelType)}\",\"redirectCount\":${res.redirectCount},\"byteSize\":${res.byteSize},\"traffic\":${trafficJson(res.traffic)}}"
+    } else if (method == "optimisticSelectProxy") {
+        let prev = rt.selectionState.optimisticSelect(a0, a1)
+        return "{\"ok\":true,\"group\":\"${jsonEscape(a0)}\",\"selected\":\"${jsonEscape(a1)}\",\"previous\":\"${jsonEscape(prev)}\"}"
+    } else if (method == "confirmSelectProxy") {
+        let optProxy: Option<String> = if (a1.isEmpty()) { None } else { Some(a1) }
+        rt.selectionState.confirmSelection(a0, proxyName: optProxy)
+        return "{\"ok\":true,\"group\":\"${jsonEscape(a0)}\"}"
+    } else if (method == "rollbackSelectProxy") {
+        let reverted = rt.selectionState.rollbackSelection(a0)
+        return "{\"ok\":true,\"group\":\"${jsonEscape(a0)}\",\"selected\":${optStrJson(reverted)}}"
+    } else if (method == "nextDelayGeneration") {
+        let gen = rt.selectionState.nextDelayTestGeneration()
+        return "{\"ok\":true,\"generation\":${gen}}"
+    } else if (method == "cancelDelayTests") {
+        let gen = rt.selectionState.cancelDelayTests()
+        return "{\"ok\":true,\"generation\":${gen}}"
+    } else if (method == "getProfileContent") {
+        if (a0.isEmpty()) {
+            return "{\"ok\":false,\"error\":{\"code\":\"VAULT_EMPTY_ID\",\"message\":\"Profile id must not be empty\",\"detail\":\"\"}}"
+        }
+        if (let Some(text) <- rt.fileVault.vault.readProfileString(a0)) {
+            return "{\"ok\":true,\"profileId\":\"${jsonEscape(a0)}\",\"byteSize\":${text.size},\"content\":\"${jsonEscape(text)}\"}"
+        }
+        return "{\"ok\":false,\"profileId\":\"${jsonEscape(a0)}\",\"error\":{\"code\":\"VAULT_NOT_FOUND\",\"message\":\"Profile content not found\",\"detail\":\"${jsonEscape(a0)}\"}}"
+    } else if (method == "getActiveProfilePath") {
+        let activeId = optStrJson(rt.vpnMachine.activeProfileId)
+        return "{\"ok\":true,\"activeProfileId\":${activeId},\"activeConfigPath\":\"${jsonEscape(rt.fileVault.activeConfigPath)}\",\"coreHomeDir\":\"${jsonEscape(rt.fileVault.coreHomeDir)}\",\"vaultDir\":\"${jsonEscape(rt.fileVault.vaultDir)}\"}"
+    }
+    return "{\"ok\":false,\"error\":{\"code\":\"UNKNOWN_METHOD\",\"message\":\"Unknown clashicControl method\",\"detail\":\"${jsonEscape(method)}\"}}"
+}
+
+private func parseInt64Safe(s: String, fallback: Int64): Int64 {
+    let bytes = s.toArray()
+    if (bytes.size == 0) {
+        return fallback
+    }
+    var i: Int64 = 0
+    var neg = false
+    if (bytes[0] == 45u8) {
+        neg = true
+        i = 1
+    }
+    if (i >= bytes.size) {
+        return fallback
+    }
+    var val: Int64 = 0
+    while (i < bytes.size) {
+        let b = bytes[i]
+        if (b < 48u8 || b > 57u8) {
+            return fallback
+        }
+        val = val * 10 + Int64(b - 48u8)
+        i++
+    }
+    return if (neg) { -val } else { val }
+}
+
+@C
+public func cj_clashic_control_invoke(method: CString, a0: CString, a1: CString, a2: CString, a3: CString): CString {
+    try {
+        let m = cstrToString(method)
+        let s0 = cstrToString(a0)
+        let s1 = cstrToString(a1)
+        let s2 = cstrToString(a2)
+        let s3 = cstrToString(a3)
+        return allocCStr(dispatchControlString(m, s0, s1, s2, s3))
+    } catch (ex: Exception) {
+        return allocCStr("{\"ok\":false,\"error\":{\"code\":\"CJ_EXCEPTION\",\"message\":\"Unhandled Cangjie exception\",\"detail\":\"${jsonEscape(ex.message)}\"}}")
+    }
+}
+
+@C
+public func cj_clashic_control_invoke_bytes(data: CPointer<UInt8>, len: Int64, name: CString): CString {
+    try {
+        let rtOpt = ClashicControlFacade.runtimeFromC()
+        if (let None <- rtOpt) {
+            return allocCStr("{\"ok\":false,\"error\":{\"code\":\"CONTROL_NOT_INITIALIZED\",\"message\":\"Call clashicControl.init(filesDir) first\",\"detail\":\"\"}}")
+        }
+        if (data.isNull() || len <= 0) {
+            return allocCStr("{\"ok\":false,\"error\":{\"code\":\"INVALID_BYTES\",\"message\":\"Empty byte buffer\",\"detail\":\"\"}}")
+        }
+        let rt = rtOpt.getOrThrow()
+        let bytes = Array<UInt8>(len, repeat: 0u8)
+        unsafe {
+            for (i in 0..len) {
+                bytes[i] = data.read(i)
+            }
+        }
+        let profileName = { =>
+            let s = cstrToString(name)
+            if (s.isEmpty()) { "Imported File" } else { s }
+        }()
+        let profileId = ensureProfileId(profileName, "file")
+        let saveRes = rt.fileVault.vault.saveProfile(profileId, profileName, bytes, sourceKind: "file", updatedAtMs: nowMs())
+        if (!saveRes.ok) {
+            return allocCStr("{\"ok\":false,\"error\":${errorJson(saveRes.error)}}")
+        }
+        let _ = rt.fileVault.vault.setActive(profileId)
+        let _ = rt.fileVault.writeActiveCoreConfig(bytes)
+        return allocCStr("{\"ok\":true,\"profileId\":\"${jsonEscape(profileId)}\",\"byteSize\":${bytes.size}}")
+    } catch (ex: Exception) {
+        return allocCStr("{\"ok\":false,\"error\":{\"code\":\"CJ_EXCEPTION\",\"message\":\"Unhandled Cangjie exception\",\"detail\":\"${jsonEscape(ex.message)}\"}}")
+    }
+}
+
+@C
+public func cj_clashic_control_free(ptr: CString): Unit {
+    if (!ptr.isNull()) {
+        unsafe { LibC.free(ptr) }
+    }
 }

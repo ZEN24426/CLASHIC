@@ -157,9 +157,13 @@ function isValidModule(candidate: Object | undefined): candidate is NativeClashi
     typeof rec['beginStart'] === 'function';
 }
 
-export function registerNativeControlModuleForTest(mod: NativeClashicControlModule | undefined): void {
+export function registerNativeControlModule(mod: NativeClashicControlModule | undefined): void {
   injectedModule = mod;
   lastLoadError = '';
+}
+
+export function registerNativeControlModuleForTest(mod: NativeClashicControlModule | undefined): void {
+  registerNativeControlModule(mod);
 }
 
 export function getControlLoadError(): string {
@@ -173,14 +177,30 @@ function resolveNativeModule(): NativeClashicControlModule | undefined {
   const root = globalThis as Object as LoaderRecord;
   const attempts: string[] = [];
 
-  // 1) Direct globalThis mount registered by libohos_app_cangjie_entry.so
+  // 1) Direct globalThis mount (if registered via EntryAbility or ark_interop)
   const direct = root['clashicControl'];
   if (isValidModule(direct)) {
     return direct;
   }
   attempts.push('globalThis.clashicControl: unavailable');
 
-  // 2) DevEco 26.0 requireCJLib loader
+  // 2) Standard HarmonyOS NAPI bridge (libclashic_control.so wrapping @C exports)
+  const reqNapi = root['requireNapi'];
+  if (typeof reqNapi === 'function') {
+    try {
+      const mod = (reqNapi as (name: string) => Object | undefined)('clashic_control');
+      if (isValidModule(mod)) {
+        return mod;
+      }
+      attempts.push('requireNapi(clashic_control): invalid exports');
+    } catch (e) {
+      attempts.push(`requireNapi(clashic_control) error: ${String(e)}`);
+    }
+  } else {
+    attempts.push('globalThis.requireNapi: missing');
+  }
+
+  // 3) Optional requireCJLib probe (only when SDK ships libark_interop_loader.so)
   const reqCj = root['requireCJLib'];
   if (typeof reqCj === 'function') {
     try {
@@ -191,22 +211,6 @@ function resolveNativeModule(): NativeClashicControlModule | undefined {
       attempts.push('requireCJLib(libohos_app_cangjie_entry.so): invalid exports');
     } catch (e) {
       attempts.push(`requireCJLib error: ${String(e)}`);
-    }
-  } else {
-    attempts.push('globalThis.requireCJLib: missing');
-  }
-
-  // 3) Fallback requireNapi probe
-  const reqNapi = root['requireNapi'];
-  if (typeof reqNapi === 'function') {
-    try {
-      const mod = (reqNapi as (name: string) => Object | undefined)('ohos_app_cangjie_entry');
-      if (isValidModule(mod)) {
-        return mod;
-      }
-      attempts.push('requireNapi(ohos_app_cangjie_entry): invalid exports');
-    } catch (e) {
-      attempts.push(`requireNapi error: ${String(e)}`);
     }
   }
 
