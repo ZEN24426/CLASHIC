@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "core_napi_epoch.h"
+#include "core_worker.h"
 
 /* The core owns and frees its returned string through ClashicFree. */
 extern char *ClashicLaunchAtEpoch(char *home, char *secret, unsigned long long epoch);
@@ -54,15 +55,21 @@ static char *read_launch_string(napi_env env, napi_value input, size_t limit, si
     return text;
 }
 
-static void ExecuteLaunch(napi_env env, void *data)
+static void run_launch_on_worker(void *ctx)
 {
-    (void)env;
-    ClashicLaunchWork *request = (ClashicLaunchWork *)data;
+    ClashicLaunchWork *request = (ClashicLaunchWork *)ctx;
     char *error = ClashicLaunchAtEpoch(request->home, request->secret, (unsigned long long)request->epoch);
     request->result = error != NULL && error[0] == '\0' ? 1 : 0;
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0F0F, "ClashicLaunch", "result=%{public}d error=%{public}s",
         request->result, error == NULL ? "(null)" : error);
     if (error != NULL) ClashicFree(error);
+}
+
+static void ExecuteLaunch(napi_env env, void *data)
+{
+    (void)env;
+    ClashicLaunchWork *request = (ClashicLaunchWork *)data;
+    clashic_core_run_sync(run_launch_on_worker, request);
     /* Core may retain its own Go copies; these native inputs are no longer needed. */
     wipe_and_free(request->home, request->home_size); request->home = NULL;
     wipe_and_free(request->secret, request->secret_size); request->secret = NULL;

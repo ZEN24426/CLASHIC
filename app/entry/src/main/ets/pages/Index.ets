@@ -9,7 +9,7 @@ import { OhosHttpTransport } from '../control/OhosHttpTransport';
 import { scanConfigQr } from '../control/QrScanner';
 import { OhosFilePickerAdapter } from '../platform/ohos/OhosFilePickerAdapter';
 import { MAX_PROFILE_BYTES } from '../control/types';
-import { readVpnStatus, writeVpnCommand } from '../vpn/VpnControlJournal';
+import { probeVpnActiveSession, readVpnStatus, writeVpnCommand } from '../vpn/VpnControlJournal';
 import type { VpnControlCommand } from '../vpn/VpnControlProtocol';
 import { ClashicConfig } from './ClashicConfig';
 import { ClashicNodes, NodeItemVm } from './ClashicNodes';
@@ -46,12 +46,18 @@ const NODES_TAB: number = 2;
 const SETTINGS_TAB: number = 3;
 const TAG: string = 'ClashicUI';
 const DOMAIN: number = 0x0000;
+const START_WATCHDOG_TIMEOUT_MS: number = 15000;
+const LIVENESS_POLL_INTERVAL_MS: number = 5000;
+const LIVENESS_MAX_MISSES: number = 2;
 
 @Entry
 @Component
 struct Index {
   private tabsController: TabsController = new TabsController();
   private statusPollTimer: number = -1;
+  private livenessPollTimer: number = -1;
+  private livenessMisses: number = 0;
+  private livenessChecking: boolean = false;
   private activeRequestId: string = '';
   private startWatchdogDeadlineMs: number = 0;
 
@@ -66,7 +72,7 @@ struct Index {
 
   private startStatusPolling(): void {
     this.stopStatusPolling();
-    this.startWatchdogDeadlineMs = Date.now() + 8000;
+    this.startWatchdogDeadlineMs = Date.now() + START_WATCHDOG_TIMEOUT_MS;
     this.statusPollTimer = setInterval((): void => {
       void this.pollVpnStatus();
     }, 500);
@@ -77,30 +83,85 @@ struct Index {
       clearInterval(this.statusPollTimer);
       this.statusPollTimer = -1;
     }
+    this.stopLivenessPolling();
     this.startWatchdogDeadlineMs = 0;
+  }
+
+  private startLivenessPolling(): void {
+    this.stopLivenessPolling();
+    this.livenessMisses = 0;
+    this.livenessPollTimer = setInterval((): void => {
+      void this.checkVpnLiveness();
+    }, LIVENESS_POLL_INTERVAL_MS);
+  }
+
+  private stopLivenessPolling(): void {
+    if (this.livenessPollTimer >= 0) {
+      clearInterval(this.livenessPollTimer);
+      this.livenessPollTimer = -1;
+    }
+    this.livenessMisses = 0;
+    this.livenessChecking = false;
+  }
+
+  private async checkVpnLiveness(): Promise<void> {
+    if (!this.activeRequestId || this.vpnState !== 'Running' || this.livenessChecking) return;
+    this.livenessChecking = true;
+    const expectedId = this.activeRequestId;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const alive = await probeVpnActiveSession(context, expectedId, this.makeRequestId());
+      if (expectedId !== this.activeRequestId || this.vpnState !== 'Running') return;
+      if (alive) {
+        this.livenessMisses = 0;
+        return;
+      }
+      this.livenessMisses += 1;
+      if (this.livenessMisses >= LIVENESS_MAX_MISSES) {
+        hilog.warn(0x0000, TAG, 'VPN liveness probe failed %{public}d times; leaving Running state', this.livenessMisses);
+        ClashicControlClient.failTransition(ClashicControlClient.getSnapshot().runId, 'VPN_PROCESS_LOST', 'VPN 扩展进程已退出，连接已断开');
+        this.activeRequestId = '';
+        this.stopStatusPolling();
+        this.syncSnapshot();
+        this.showFeedback('VPN 扩展进程已退出，连接已断开。');
+      }
+    } catch (_) {
+      /* ignore transient probe errors */
+    } finally {
+      this.livenessChecking = false;
+    }
   }
 
   private async pollVpnStatus(): Promise<void> {
     if (!this.activeRequestId) return;
     if (this.vpnState !== 'Running' && this.startWatchdogDeadlineMs > 0 && Date.now() > this.startWatchdogDeadlineMs) {
-      ClashicControlClient.handleWatchdogTimeout('VPN 启动超时（8s），扩展进程未返回运行态或已退出');
+      ClashicControlClient.handleWatchdogTimeout('VPN 启动超时（15s），扩展进程未返回运行态或已退出');
       this.activeRequestId = '';
       this.stopStatusPolling();
       this.syncSnapshot();
-      this.showFeedback('VPN 启动超时（8s），请重试。');
+      this.showFeedback('VPN 启动超时（15s），请重试。');
       return;
     }
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const st = await readVpnStatus(context);
       if (!st || st.id !== this.activeRequestId) return;
+      if (st.phase === 'starting' && this.vpnState !== 'Running') {
+        this.startWatchdogDeadlineMs = Date.now() + START_WATCHDOG_TIMEOUT_MS;
+        return;
+      }
       if (st.phase === 'active') {
         this.startWatchdogDeadlineMs = 0;
+        if (this.statusPollTimer >= 0) {
+          clearInterval(this.statusPollTimer);
+          this.statusPollTimer = -1;
+        }
         if (this.vpnState !== 'Running') {
           ClashicControlClient.reconcileVpnState(true, this.activeProfileId);
           this.syncSnapshot();
           this.showFeedback('VPN 已连接。');
         }
+        this.startLivenessPolling();
       } else if (st.phase === 'unavailable') {
         ClashicControlClient.failTransition(ClashicControlClient.getSnapshot().runId, 'VPN_CORE_UNAVAILABLE', '内核启动或 TUN 创建失败，已自动清理');
         this.activeRequestId = '';

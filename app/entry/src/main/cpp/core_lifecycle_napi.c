@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "core_stop_epoch.h"
+#include "core_worker.h"
 
 extern unsigned long long ClashicLifecycleEpoch(void);
 extern unsigned long long ClashicCancelLifecycle(void);
@@ -13,12 +14,17 @@ typedef struct {
     uint64_t epoch;
 } ClashicLifecycleWork;
 
+static void run_lifecycle_on_worker(void *ctx)
+{
+    ClashicLifecycleWork *request = (ClashicLifecycleWork *)ctx;
+    /* Even cancel may wait for stopMu; never call it on the UI thread. */
+    request->epoch = request->cancel ? ClashicCancelLifecycle() : ClashicLifecycleEpoch();
+}
+
 static void ExecuteLifecycle(napi_env env, void *data)
 {
     (void)env;
-    ClashicLifecycleWork *request = (ClashicLifecycleWork *)data;
-    /* Even cancel may wait for stopMu; never call it on the UI thread. */
-    request->epoch = request->cancel ? ClashicCancelLifecycle() : ClashicLifecycleEpoch();
+    clashic_core_run_sync(run_lifecycle_on_worker, data);
 }
 
 static void RejectLifecycle(napi_env env, napi_deferred deferred)

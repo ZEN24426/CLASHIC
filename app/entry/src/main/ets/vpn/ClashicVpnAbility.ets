@@ -29,6 +29,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
   private destroyed: boolean = false;
   private activeEpoch: string = '';
   private activeSessionId: string = '';
+  private activeReady: boolean = false;
   private activeRunId: number = 0;
   private activeProfileId: string = '';
   private lastHandledSessionId: string = '';
@@ -51,7 +52,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       const unsub = await subscribeVpnCommands(
         context,
         (_id: string | undefined): void => { void this.handleCommand(); },
-        (): string | undefined => this.activeSessionId.length > 0 ? this.activeSessionId : undefined
+        (): string | undefined => this.activeReady && this.activeSessionId.length > 0 ? this.activeSessionId : undefined
       );
       if (this.destroyed) { unsub(); return; }
       this.unsubscribeControl = unsub;
@@ -126,6 +127,16 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       this.tunAdapter = tun;
       await tun.prepareProtection();
       const tunFd = await tun.create();
+      hilog.info(DOMAIN, TAG,
+        '[mortis-vpn] tun created fd=%{public}d cfg=172.19.0.1/30 route=0.0.0.0/0 dns=172.19.0.2 mtu=1400 ipv4=true ipv6=false blocking=false',
+        tunFd);
+      if (!Number.isSafeInteger(tunFd) || tunFd < 0) {
+        const msg = `TUN 创建返回无效 fd=${tunFd}`;
+        ClashicControlClient.failTransition(this.activeRunId, 'VPN_TUN_FD_INVALID', msg);
+        await this.publishStatus('unavailable');
+        await this.cleanupTunAndCore();
+        return;
+      }
 
       const tunMark = ClashicControlClient.markTunReady(this.activeRunId, tunFd);
       if (!tunMark.ok) {
@@ -140,6 +151,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
 
       const coreHome = `${filesDir}/clashic-core`;
       const launched = await coreInfo.launchAtEpochAsync(coreHome, 'clashic-mortis', epoch);
+      hilog.info(DOMAIN, TAG, '[mortis-vpn] launchAtEpochAsync result=%{public}d epoch=%{public}s', launched, epoch);
       if (launched !== 1) {
         const msg = `mutsumi 内核启动返回失败 (code=${launched})，请检查配置 YAML`;
         ClashicControlClient.failTransition(this.activeRunId, 'CORE_LAUNCH_FAILED', msg);
@@ -149,6 +161,8 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       }
 
       const tunStarted = await coreInfo.startTunAtEpochAsync(tunFd, epoch);
+      hilog.info(DOMAIN, TAG, '[mortis-vpn] startTunAtEpochAsync result=%{public}d tunFd=%{public}d epoch=%{public}s',
+        tunStarted, tunFd, epoch);
       if (tunStarted !== 1) {
         const msg = `TUN 接管内核失败 (code=${tunStarted})`;
         ClashicControlClient.failTransition(this.activeRunId, 'CORE_TUN_START_FAILED', msg);
@@ -157,9 +171,11 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
         return;
       }
 
+      this.activeReady = true;
       ClashicControlClient.completeCoreStart(this.activeRunId, profileId, tunFd);
       await this.publishStatus('active');
-      hilog.info(DOMAIN, TAG, '[mortis-vpn] active runId=%{public}d epoch=%{public}s', this.activeRunId, epoch);
+      hilog.info(DOMAIN, TAG, '[mortis-vpn] active runId=%{public}d tunFd=%{public}d epoch=%{public}s',
+        this.activeRunId, tunFd, epoch);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       hilog.error(DOMAIN, TAG, '[mortis-vpn] start failed: %{public}s', msg);
@@ -197,6 +213,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       try { await tun.destroy(); } catch (_) { /* best-effort */ }
     }
     try { this.protection.close(); } catch (_) { /* best-effort */ }
+    this.activeReady = false;
     this.activeSessionId = '';
     this.activeRunId = 0;
   }

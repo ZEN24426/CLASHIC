@@ -352,3 +352,44 @@ test('normalizeCoreYamlForMutsumi drops unsupported vless xhttp/splithttp nodes 
   assert.doesNotMatch(utf8Decode(backend.readActiveCoreConfig()), /Bad-XHTTP/);
   assert.doesNotMatch(utf8Decode(backend.readActiveCoreConfig()), /Bad-Flow/);
 });
+
+test('VPN hard gates: startTun failure never enters active, VpnConfig has default route, 15s watchdog & persistent core worker', async () => {
+  const fs = await import('node:fs');
+  const backend = new MemoryStorageBackend();
+  const http = makeMockHttp({});
+  ClashicControlClient.configureAdapters(backend, http);
+
+  const started = ClashicControlClient.beginStart('p-tun');
+  assert.equal(started.state, 'PreparingVpn');
+  assert.equal(ClashicControlClient.markTunReady(started.runId, 42).state, 'TunReady');
+  assert.equal(ClashicControlClient.markCoreStarting(started.runId).state, 'CoreStarting');
+  const failed = ClashicControlClient.failTransition(started.runId, 'CORE_TUN_START_FAILED', 'TUN 接管内核失败 (code=0)');
+  assert.equal(failed.state, 'Error');
+  assert.notEqual(ClashicControlClient.getSnapshot().state, 'Running');
+  assert.equal(ClashicControlClient.getSnapshot().canEditOrImport, true);
+
+  const vpnSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/vpn/ClashicVpnAbility.ets', 'utf8');
+  assert.match(vpnSrc, /tunFd < 0/);
+  assert.match(vpnSrc, /tunStarted !== 1/);
+  assert.match(vpnSrc, /this\.activeReady = true;/);
+  assert.match(vpnSrc, /startTunAtEpochAsync result=/);
+  assert.match(vpnSrc, /launchAtEpochAsync result=/);
+
+  const cfgSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/vpn/HarmonyVpnConfig.ets', 'utf8');
+  assert.match(cfgSrc, /address: '172\.19\.0\.1', family: 1/);
+  assert.match(cfgSrc, /destination: \{ address: \{ address: '0\.0\.0\.0', family: 1 \}, prefixLength: 0 \}/);
+  assert.match(cfgSrc, /isDefaultRoute: true/);
+  assert.match(cfgSrc, /dnsAddresses: \['172\.19\.0\.2'\]/);
+
+  const indexSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/Index.ets', 'utf8');
+  assert.match(indexSrc, /START_WATCHDOG_TIMEOUT_MS: number = 15000/);
+  assert.match(indexSrc, /probeVpnActiveSession/);
+  assert.match(indexSrc, /VPN_PROCESS_LOST/);
+
+  const cmakeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/CMakeLists.txt', 'utf8');
+  assert.match(cmakeSrc, /core_worker\.c/);
+  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_launch_napi.c', 'utf8'), /clashic_core_run_sync/);
+  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_tun_napi.c', 'utf8'), /clashic_core_run_sync/);
+  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_lifecycle_napi.c', 'utf8'), /clashic_core_run_sync/);
+  assert.match(fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/core_stop_napi.c', 'utf8'), /clashic_core_run_sync/);
+});
