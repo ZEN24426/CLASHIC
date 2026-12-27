@@ -28,6 +28,9 @@ import com.clashic.android.ProxyGroupItem
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+private val NavLabels = listOf("连接", "节点", "配置", "设置")
+
+/** Breakpoints mirror ArkUI resolveBreakpoint(): sm < 600dp, md < 840dp, lg >= 840dp. */
 @Composable
 fun ClashicApp(
     repo: ClashicCoreRepository,
@@ -37,54 +40,127 @@ fun ClashicApp(
     val p = LocalClashicPalette.current
     var tab by remember { mutableIntStateOf(0) }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(p.canvas)
-            .systemBarsPadding()
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(bottom = 80.dp)) {
-            when (tab) {
-                0 -> HomeTab(repo, onToggleVpn)
-                1 -> NodesTab(repo)
-                2 -> ConfigTab(repo, onReloadCore)
-                3 -> SettingsTab(repo, onReloadCore)
+        val wide = maxWidth >= 600.dp
+        val large = maxWidth >= 840.dp
+        val maxContent = if (large) 1080.dp else 780.dp
+        val sideInsets = WindowInsets.displayCutout.union(WindowInsets.systemBars)
+            .only(WindowInsetsSides.Horizontal)
+
+        @Composable
+        fun Content(modifier: Modifier) {
+            Box(modifier = modifier, contentAlignment = Alignment.TopCenter) {
+                Column(modifier = Modifier.fillMaxHeight().widthIn(max = maxContent).fillMaxWidth()) {
+                    when (tab) {
+                        0 -> HomeTab(repo, onToggleVpn)
+                        1 -> NodesTab(repo)
+                        2 -> ConfigTab(repo, onReloadCore)
+                        3 -> SettingsTab(repo, onReloadCore)
+                    }
+                }
             }
         }
 
-        // Bottom floating capsule navigation (4 tabs)
-        val labels = listOf("连接", "节点", "配置", "设置")
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .fillMaxWidth()
-                .height(56.dp)
-                .clip(RoundedCornerShape(ClashicRadii.Bar))
-                .background(p.cardStrong)
-                .border(1.dp, p.stroke, RoundedCornerShape(ClashicRadii.Bar))
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            labels.forEachIndexed { i, label ->
-                val active = tab == i
-                Box(
+        if (!wide) {
+            // sm: floating capsule bottom navigation
+            Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))) {
+                Content(Modifier.fillMaxSize().padding(bottom = 80.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()))
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(if (active) p.brandSoft else Color.Transparent)
-                        .clickable { tab = i },
-                    contentAlignment = Alignment.Center
+                        .align(Alignment.BottomCenter)
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .fillMaxWidth()
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(ClashicRadii.Bar))
+                        .background(p.cardStrong)
+                        .border(1.dp, p.stroke, RoundedCornerShape(ClashicRadii.Bar))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) p.brand else p.inkSub
-                    )
+                    NavLabels.forEachIndexed { i, label ->
+                        val active = tab == i
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(if (active) p.brandSoft else Color.Transparent)
+                                .clickable { tab = i },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) p.brand else p.inkSub
+                            )
+                        }
+                    }
                 }
+            }
+        } else {
+            // md: compact 84dp rail; lg: 220dp expanded sidebar
+            Row(Modifier.fillMaxSize().windowInsetsPadding(sideInsets)) {
+                Column(
+                    modifier = Modifier
+                        .width(if (large) 220.dp else 84.dp)
+                        .fillMaxHeight()
+                        .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars).only(WindowInsetsSides.Vertical))
+                        .padding(12.dp)
+                        .clip(RoundedCornerShape(ClashicRadii.Card))
+                        .background(p.cardStrong)
+                        .border(1.dp, p.stroke, RoundedCornerShape(ClashicRadii.Card))
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (large) {
+                        Text("CLASHIC", color = p.brand, fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp).fillMaxWidth())
+                    }
+                    NavLabels.forEachIndexed { i, label ->
+                        val active = tab == i
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) p.brandSoft else Color.Transparent)
+                                .clickable { tab = i }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalArrangement = if (large) Arrangement.spacedBy(10.dp, Alignment.Start) else Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier.size(28.dp).clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) p.brand else p.card),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label.take(1), color = if (active) p.brandText else p.inkSub,
+                                    fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                            if (large) {
+                                Text(label, fontSize = 14.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (active) p.brand else p.inkSub)
+                            }
+                        }
+                        if (!large) {
+                            Text(label, fontSize = 11.sp, color = if (active) p.brand else p.inkMuted)
+                        }
+                    }
+                }
+                Content(
+                    Modifier.weight(1f).fillMaxHeight()
+                        .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars).only(WindowInsetsSides.Vertical))
+                )
             }
         }
     }
@@ -294,7 +370,7 @@ private fun ConfigTab(repo: ClashicCoreRepository, onReloadCore: () -> Unit) {
             OutlinedTextField(
                 value = yamlInput,
                 onValueChange = { yamlInput = it },
-                modifier = Modifier.fillMaxWidth().height(260.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 320.dp),
                 textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             )
             Spacer(Modifier.height(8.dp))
