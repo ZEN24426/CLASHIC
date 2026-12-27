@@ -1150,6 +1150,7 @@ private fun KernelDiagnosticsScreen(
     val memSource by repo.memorySource.collectAsStateWithLifecycle()
     val lastCrash by repo.lastCrashText.collectAsStateWithLifecycle()
     val lastDiskTrace by repo.lastDiskTraceText.collectAsStateWithLifecycle()
+    val lastNativeStage by repo.lastNativeStageText.collectAsStateWithLifecycle()
     val exitReasons by repo.exitReasonsText.collectAsStateWithLifecycle()
 
     var statusJson by remember { mutableStateOf("") }
@@ -1180,7 +1181,9 @@ private fun KernelDiagnosticsScreen(
             appendLine(exitReasons.ifEmpty { "无" })
             appendLine("\n--- 上次未捕获异常 (last_crash.log) ---")
             appendLine(lastCrash.ifEmpty { "无" })
-            appendLine("\n--- 上次落盘启动轨迹 (闪退前检查点) ---")
+            appendLine("\n--- 原生启动阶段检查点 (last_native_stage.log) ---")
+            appendLine(lastNativeStage.ifEmpty { "无" })
+            appendLine("\n--- 最新落盘启动轨迹 (last_startup_trace.log) ---")
             appendLine(lastDiskTrace.ifEmpty { "无" })
             appendLine("\n--- 当前内存启动轨迹 ---")
             appendLine(if (trace.isEmpty()) "无" else trace.joinToString("\n"))
@@ -1230,8 +1233,12 @@ private fun KernelDiagnosticsScreen(
                             appendLine("\n[last_crash.log]")
                             appendLine(lastCrash.take(2400))
                         }
+                        if (lastNativeStage.isNotEmpty()) {
+                            appendLine("\n[last_native_stage.log]")
+                            appendLine(lastNativeStage.takeLast(2000))
+                        }
                         if (lastDiskTrace.isNotEmpty()) {
-                            appendLine("\n[上次落盘启动轨迹]")
+                            appendLine("\n[last_startup_trace.log]")
                             appendLine(lastDiskTrace.takeLast(2000))
                         }
                     }.trim(),

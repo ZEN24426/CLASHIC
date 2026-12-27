@@ -115,6 +115,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     private val traceFile = File(appCtx.filesDir, "last_startup_trace.log")
     private val prevTraceFile = File(appCtx.filesDir, "prev_startup_trace.log")
     private val crashFile = File(appCtx.filesDir, "last_crash.log")
+    private val nativeStageFile = File(appCtx.filesDir, "last_native_stage.log")
 
     val currentIp = MutableStateFlow("未连接")
     val upBps = MutableStateFlow(0L)
@@ -128,6 +129,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val hasAbnormalExit = MutableStateFlow(false)
     val lastCrashText = MutableStateFlow("")
     val lastDiskTraceText = MutableStateFlow("")
+    val lastNativeStageText = MutableStateFlow("")
     val exitReasonsText = MutableStateFlow("")
 
     init {
@@ -205,14 +207,19 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         }.getOrDefault("")
         lastCrashText.value = crash
 
-        val prev = runCatching {
+        val latestTrace = runCatching {
             when {
-                prevTraceFile.exists() && prevTraceFile.length() > 0L -> prevTraceFile.readText(Charsets.UTF_8).trim()
                 traceFile.exists() && traceFile.length() > 0L -> traceFile.readText(Charsets.UTF_8).trim()
+                prevTraceFile.exists() && prevTraceFile.length() > 0L -> prevTraceFile.readText(Charsets.UTF_8).trim()
                 else -> ""
             }
         }.getOrDefault("")
-        lastDiskTraceText.value = prev
+        lastDiskTraceText.value = latestTrace
+
+        val nativeStage = runCatching {
+            if (nativeStageFile.exists() && nativeStageFile.length() > 0L) nativeStageFile.readText(Charsets.UTF_8).trim() else ""
+        }.getOrDefault("")
+        lastNativeStageText.value = nativeStage
 
         var abnormal = crash.isNotEmpty()
         val exitSb = StringBuilder()

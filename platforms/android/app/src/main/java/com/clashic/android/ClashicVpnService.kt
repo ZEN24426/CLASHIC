@@ -37,7 +37,9 @@ class ClashicVpnService : VpnService() {
             private set
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(null, r, "clashic-vpn-worker", 4L * 1024 * 1024)
+    }
     private var tunPfd: ParcelFileDescriptor? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
