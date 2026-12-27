@@ -9,7 +9,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -90,17 +89,19 @@ class ClashicVpnService : VpnService() {
                 .setSession("CLASHIC")
                 .addAddress("172.19.0.1", 30)
                 .addRoute("0.0.0.0", 0)
+                .addDnsServer("172.19.0.2")
                 .setMtu(1500)
                 .addDisallowedApplication(packageName)
-
-            // Fallback: attach local mixed-port HTTP proxy directly via VpnService Builder
-            // because mutsumi attach_tun_fd currently records fd/mtu without a TUN packet loop.
-            builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", mixedPort))
 
             tunPfd = builder.establish()
             val pfd = tunPfd
             if (pfd != null) {
-                ClashicNative.nativeAttachTunFd(sessionId, pfd.fd, 1500, epoch)
+                val tunRc = ClashicNative.nativeAttachTunFd(sessionId, pfd.fd, 1500, epoch)
+                if (tunRc != 0) {
+                    repo.setError("挂载 TUN fd 失败 (rc=$tunRc)")
+                    stopVpn()
+                    return
+                }
             }
         } catch (e: Throwable) {
             Log.e("CLASHIC", "TUN establish error", e)
@@ -132,15 +133,17 @@ class ClashicVpnService : VpnService() {
 
     private fun stopVpn() {
         unregisterNetworkCallback()
+        // Stop mutsumi first so StopTunAndWait exits the TUN reader loop
+        // BEFORE we close the host-owned ParcelFileDescriptor (owns=false).
+        val id = sessionId
+        if (id > 0L) {
+            ClashicNative.nativeStop(id, epochSeq.incrementAndGet(), 2000)
+        }
         try {
             tunPfd?.close()
         } catch (_: Throwable) {}
         tunPfd = null
 
-        val id = sessionId
-        if (id > 0L) {
-            ClashicNative.nativeStop(id, epochSeq.incrementAndGet(), 2000)
-        }
         ClashicNative.protectCallback = null
         isRunning = false
         ClashicCoreRepository.get(applicationContext).setRunningState(false)

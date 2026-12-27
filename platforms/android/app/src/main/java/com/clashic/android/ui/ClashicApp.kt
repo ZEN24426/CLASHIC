@@ -120,7 +120,7 @@ private fun HomeTab(repo: ClashicCoreRepository, onToggleVpn: (Boolean) -> Unit)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column {
                     Text("CLASHIC", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Text(if (running) "VPN 已连接 · HTTP 代理兜底" else "未连接", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                    Text(if (running) "VPN 已连接 · TUN 直连" else "未连接", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
                 }
                 Switch(checked = running, onCheckedChange = { onToggleVpn(it) })
             }

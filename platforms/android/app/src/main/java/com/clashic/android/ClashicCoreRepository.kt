@@ -222,9 +222,9 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
                 statusNotice.value = "已应用设置"
                 "OK"
             }
-            code == 405 -> {
-                statusNotice.value = "当前内核处于 embedMode（405 只读），请修改 YAML 后重载"
-                "405"
+            code == 403 -> {
+                statusNotice.value = "该字段在嵌入模式下受保护，请修改 YAML 后重载"
+                "403"
             }
             else -> {
                 statusNotice.value = "更新设置失败 (HTTP $code)"
