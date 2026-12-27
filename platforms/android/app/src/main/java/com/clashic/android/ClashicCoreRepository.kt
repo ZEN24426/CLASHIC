@@ -4,11 +4,13 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.UUID
 import java.util.concurrent.Executors
 
 data class ProxyNodeItem(val name: String, val type: String, val delayMs: Int?)
@@ -18,6 +20,14 @@ data class ProxyGroupItem(
     val type: String,
     val now: String,
     val all: List<String>
+)
+
+data class ProfileItem(
+    val id: String,
+    val name: String,
+    val type: String, // "url" or "local"
+    val url: String = "",
+    val updatedAt: Long = 0L
 )
 
 class ClashicCoreRepository private constructor(private val appCtx: Context) {
@@ -47,6 +57,8 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
 
     private val cfgFile = File(appCtx.filesDir, "config.yaml")
     private val subFile = File(appCtx.filesDir, "sub_url.txt")
+    private val profilesMetaFile = File(appCtx.filesDir, "profiles.json")
+    private val profilesDir = File(appCtx.filesDir, "profiles").apply { mkdirs() }
     private val refreshExecutor = Executors.newSingleThreadExecutor()
 
     val running = MutableStateFlow(false)
@@ -62,12 +74,18 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val lastError = MutableStateFlow("")
     val configText = MutableStateFlow(loadConfig())
     val subUrl = MutableStateFlow(loadSubUrl())
+    val profiles = MutableStateFlow<List<ProfileItem>>(emptyList())
+    val activeProfileId = MutableStateFlow("")
     val groups = MutableStateFlow<List<ProxyGroupItem>>(emptyList())
     val nodeDelays = MutableStateFlow<Map<String, Int>>(emptyMap())
     val nodeTypes = MutableStateFlow<Map<String, String>>(emptyMap())
     val statusNotice = MutableStateFlow("")
     val diagSummary = MutableStateFlow("")
     val testGeneration = MutableStateFlow(0)
+
+    init {
+        loadOrMigrateProfiles()
+    }
 
     fun setRunningState(on: Boolean) {
         running.value = on
@@ -110,6 +128,93 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
             else -> addr
         }.trim().lowercase()
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    private fun profileFile(id: String): File = File(profilesDir, "$id.yaml")
+
+    private fun writeFileAtomically(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content, Charsets.UTF_8)
+            runCatching { tmp.delete() }
+        }
+    }
+
+    private fun loadOrMigrateProfiles() {
+        profilesDir.mkdirs()
+        if (profilesMetaFile.exists()) {
+            val loaded = runCatching {
+                val root = JSONObject(profilesMetaFile.readText(Charsets.UTF_8))
+                val actId = root.optString("activeId", "")
+                val arr = root.optJSONArray("items") ?: JSONArray()
+                val list = mutableListOf<ProfileItem>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    list.add(
+                        ProfileItem(
+                            id = id,
+                            name = o.optString("name", "未命名配置"),
+                            type = o.optString("type", "local"),
+                            url = o.optString("url", ""),
+                            updatedAt = o.optLong("updatedAt", 0L)
+                        )
+                    )
+                }
+                Pair(actId, list)
+            }.getOrNull()
+
+            if (loaded != null && loaded.second.isNotEmpty()) {
+                val list = loaded.second
+                val validActive = list.firstOrNull { it.id == loaded.first }?.id ?: list.first().id
+                profiles.value = list
+                activeProfileId.value = validActive
+                val pf = profileFile(validActive)
+                if (pf.exists()) {
+                    val yaml = String(stripBom(pf.readBytes()), Charsets.UTF_8)
+                    configText.value = yaml
+                    parseControllerMeta(yaml)
+                }
+                return
+            }
+        }
+
+        // Smooth migration from legacy config.yaml (+ optional sub_url.txt)
+        val initialYaml = loadConfig()
+        val legacyUrl = loadSubUrl()
+        val defaultId = "default"
+        val item = ProfileItem(
+            id = defaultId,
+            name = "默认配置",
+            type = if (legacyUrl.isNotEmpty()) "url" else "local",
+            url = legacyUrl,
+            updatedAt = if (cfgFile.exists()) cfgFile.lastModified() else System.currentTimeMillis()
+        )
+        runCatching { writeFileAtomically(profileFile(defaultId), ensureController(initialYaml)) }
+        profiles.value = listOf(item)
+        activeProfileId.value = defaultId
+        persistProfilesMeta()
+    }
+
+    private fun persistProfilesMeta() {
+        val arr = JSONArray()
+        profiles.value.forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("type", p.type)
+                    .put("url", p.url)
+                    .put("updatedAt", p.updatedAt)
+            )
+        }
+        val root = JSONObject()
+            .put("activeId", activeProfileId.value)
+            .put("items", arr)
+        writeFileAtomically(profilesMetaFile, root.toString())
     }
 
     private fun loadConfig(): String {
@@ -161,16 +266,20 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
 
     fun prepareYamlBytes(): ByteArray = ensureController(loadConfig()).toByteArray(Charsets.UTF_8)
 
+    fun getDefaultYamlTemplate(): String = DEFAULT_YAML
+
+    fun readProfileYaml(id: String): String {
+        val f = profileFile(id)
+        if (f.exists()) {
+            return runCatching { String(stripBom(f.readBytes()), Charsets.UTF_8) }.getOrDefault(DEFAULT_YAML)
+        }
+        return if (id == activeProfileId.value) configText.value else DEFAULT_YAML
+    }
+
     fun saveConfig(yaml: String): Boolean {
         return try {
             val clean = ensureController(yaml)
-            val tmp = File(appCtx.filesDir, "config.yaml.tmp")
-            tmp.writeText(clean, Charsets.UTF_8)
-            val renamed = tmp.renameTo(cfgFile)
-            if (!renamed) {
-                cfgFile.writeText(clean, Charsets.UTF_8)
-                runCatching { tmp.delete() }
-            }
+            writeFileAtomically(cfgFile, clean)
             configText.value = clean
             lastError.value = ""
             diagSummary.value = "配置已写入 ${cfgFile.name} (${clean.toByteArray(Charsets.UTF_8).size} bytes)"
@@ -183,7 +292,118 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         }
     }
 
-    suspend fun fetchSubscription(url: String): Result<Int> = withContext(Dispatchers.IO) {
+    fun saveProfile(
+        id: String?,
+        name: String,
+        type: String,
+        url: String,
+        yaml: String,
+        activate: Boolean
+    ): Result<ProfileItem> {
+        return try {
+            val trimmedName = name.trim().ifEmpty {
+                if (type == "url") "订阅配置" else "本地配置"
+            }
+            val cleanYaml = ensureController(yaml.ifBlank { DEFAULT_YAML })
+            val now = System.currentTimeMillis()
+            val targetId = id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().replace("-", "").take(12)
+            val item = ProfileItem(
+                id = targetId,
+                name = trimmedName,
+                type = if (type == "url") "url" else "local",
+                url = if (type == "url") url.trim() else "",
+                updatedAt = now
+            )
+
+            writeFileAtomically(profileFile(targetId), cleanYaml)
+
+            val currentList = profiles.value.toMutableList()
+            val idx = currentList.indexOfFirst { it.id == targetId }
+            if (idx >= 0) {
+                currentList[idx] = item
+            } else {
+                currentList.add(item)
+            }
+            profiles.value = currentList
+
+            val shouldActivate = activate || activeProfileId.value.isEmpty() || activeProfileId.value == targetId
+            if (shouldActivate) {
+                activeProfileId.value = targetId
+                writeFileAtomically(cfgFile, cleanYaml)
+                configText.value = cleanYaml
+                if (item.url.isNotEmpty()) {
+                    runCatching { subFile.writeText(item.url, Charsets.UTF_8) }
+                    subUrl.value = item.url
+                }
+            }
+            persistProfilesMeta()
+            lastError.value = ""
+            diagSummary.value = "配置「${item.name}」已保存 (${cleanYaml.toByteArray(Charsets.UTF_8).size} bytes)"
+            Result.success(item)
+        } catch (e: Throwable) {
+            val msg = "保存配置失败: ${e.javaClass.simpleName}: ${e.message}"
+            lastError.value = msg
+            Result.failure(e)
+        }
+    }
+
+    fun activateProfile(id: String): Result<ProfileItem> {
+        val target = profiles.value.firstOrNull { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("配置不存在"))
+        return try {
+            val yaml = readProfileYaml(id)
+            val clean = ensureController(yaml)
+            writeFileAtomically(cfgFile, clean)
+            activeProfileId.value = id
+            configText.value = clean
+            if (target.url.isNotEmpty()) {
+                runCatching { subFile.writeText(target.url, Charsets.UTF_8) }
+                subUrl.value = target.url
+            }
+            persistProfilesMeta()
+            lastError.value = ""
+            diagSummary.value = "当前激活配置：${target.name}"
+            Result.success(target)
+        } catch (e: Throwable) {
+            val msg = "切换配置失败: ${e.javaClass.simpleName}: ${e.message}"
+            lastError.value = msg
+            Result.failure(e)
+        }
+    }
+
+    fun deleteProfile(id: String): Result<Boolean> {
+        val current = profiles.value
+        if (current.size <= 1) {
+            val msg = "至少保留一个配置文件，无法删除"
+            lastError.value = msg
+            return Result.failure(IllegalStateException(msg))
+        }
+        val target = current.firstOrNull { it.id == id }
+            ?: return Result.failure(IllegalArgumentException("配置不存在"))
+        return try {
+            val remaining = current.filterNot { it.id == id }
+            profiles.value = remaining
+            runCatching { profileFile(id).delete() }
+            val switchedActive = activeProfileId.value == id
+            if (switchedActive) {
+                val next = remaining.first()
+                val nextYaml = ensureController(readProfileYaml(next.id))
+                activeProfileId.value = next.id
+                writeFileAtomically(cfgFile, nextYaml)
+                configText.value = nextYaml
+            }
+            persistProfilesMeta()
+            lastError.value = ""
+            statusNotice.value = "已删除配置「${target.name}」"
+            Result.success(switchedActive)
+        } catch (e: Throwable) {
+            val msg = "删除配置失败: ${e.javaClass.simpleName}: ${e.message}"
+            lastError.value = msg
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchSubscriptionText(url: String): Result<String> = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
         if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
             val err = IllegalArgumentException("仅支持 http/https 订阅链接")
@@ -216,16 +436,35 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
                 lastError.value = err.message ?: "HTML 报错页"
                 return@withContext Result.failure(err)
             }
-            if (!saveConfig(text)) {
-                return@withContext Result.failure(IllegalStateException(lastError.value.ifEmpty { "保存订阅配置失败" }))
-            }
-            subFile.writeText(trimmed, Charsets.UTF_8)
-            subUrl.value = trimmed
-            Result.success(body.size)
+            lastError.value = ""
+            Result.success(text)
         } catch (e: Throwable) {
             lastError.value = "拉取订阅失败: ${e.javaClass.simpleName}: ${e.message}"
             Result.failure(e)
         }
+    }
+
+    suspend fun updateProfileSubscription(id: String): Result<Pair<Int, Boolean>> = withContext(Dispatchers.IO) {
+        val target = profiles.value.firstOrNull { it.id == id }
+            ?: return@withContext Result.failure(IllegalArgumentException("配置不存在"))
+        if (target.url.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("该配置未绑定订阅链接"))
+        }
+        val fetched = fetchSubscriptionText(target.url)
+        val text = fetched.getOrElse { return@withContext Result.failure(it) }
+        val isActive = activeProfileId.value == id
+        val saved = saveProfile(
+            id = target.id,
+            name = target.name,
+            type = "url",
+            url = target.url,
+            yaml = text,
+            activate = isActive
+        )
+        saved.fold(
+            onSuccess = { Result.success(Pair(text.toByteArray(Charsets.UTF_8).size, isActive)) },
+            onFailure = { Result.failure(it) }
+        )
     }
 
     private fun apiUrl(path: String): String = "http://${controllerAddr.value}$path"

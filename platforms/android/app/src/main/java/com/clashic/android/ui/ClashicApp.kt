@@ -1,5 +1,6 @@
 package com.clashic.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -22,23 +23,25 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalTextStyle
@@ -49,6 +52,7 @@ import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.PermanentNavigationDrawer
@@ -60,7 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,18 +89,26 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clashic.android.ClashicCoreRepository
 import com.clashic.android.ClashicNative
+import com.clashic.android.ClashicVpnService
+import com.clashic.android.ProfileItem
 import com.clashic.android.ProxyGroupItem
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private sealed interface SecondaryRoute {
+    data object None : SecondaryRoute
+    data class ProfileEditor(val profileId: String?) : SecondaryRoute
+    data object KernelDiagnostics : SecondaryRoute
+}
 
 private data class NavDestination(val label: String, val icon: ImageVector)
 
 private val IconConnect: ImageVector by lazy {
     ImageVector.Builder("Connect", 24.dp, 24.dp, 24f, 24f).apply {
-        path(
-            fill = SolidColor(Color.Black),
-            pathFillType = PathFillType.NonZero
-        ) {
+        path(fill = SolidColor(Color.Black), pathFillType = PathFillType.NonZero) {
             moveTo(13f, 3f); lineTo(11f, 3f); lineTo(11f, 13f); lineTo(13f, 13f); close()
             moveTo(17.83f, 5.17f); lineTo(16.41f, 6.59f)
             curveTo(17.99f, 7.86f, 19f, 9.81f, 19f, 12f)
@@ -124,11 +136,7 @@ private val IconNodes: ImageVector by lazy {
 
 private val IconConfig: ImageVector by lazy {
     ImageVector.Builder("Config", 24.dp, 24.dp, 24f, 24f).apply {
-        path(
-            fill = SolidColor(Color.Black),
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round
-        ) {
+        path(fill = SolidColor(Color.Black), strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
             moveTo(14f, 2f); lineTo(6f, 2f)
             curveTo(4.9f, 2f, 4f, 2.9f, 4f, 4f)
             lineTo(4f, 20f)
@@ -159,6 +167,35 @@ private val IconSettings: ImageVector by lazy {
     }.build()
 }
 
+private val IconArrowBack: ImageVector by lazy {
+    ImageVector.Builder("ArrowBack", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(20f, 11f); lineTo(7.83f, 11f); lineTo(13.42f, 5.41f)
+            lineTo(12f, 4f); lineTo(4f, 12f); lineTo(12f, 20f)
+            lineTo(13.41f, 18.59f); lineTo(7.83f, 13f); lineTo(20f, 13f); close()
+        }
+    }.build()
+}
+
+private val IconAdd: ImageVector by lazy {
+    ImageVector.Builder("Add", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(19f, 13f); lineTo(13f, 13f); lineTo(13f, 19f); lineTo(11f, 19f)
+            lineTo(11f, 13f); lineTo(5f, 13f); lineTo(5f, 11f); lineTo(11f, 11f)
+            lineTo(11f, 5f); lineTo(13f, 5f); lineTo(13f, 11f); lineTo(19f, 11f); close()
+        }
+    }.build()
+}
+
+private val IconCheck: ImageVector by lazy {
+    ImageVector.Builder("Check", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(9f, 16.17f); lineTo(4.83f, 12f); lineTo(3.41f, 13.41f)
+            lineTo(9f, 19f); lineTo(21f, 7f); lineTo(19.59f, 5.59f); close()
+        }
+    }.build()
+}
+
 private val NavDestinations = listOf(
     NavDestination("连接", IconConnect),
     NavDestination("节点", IconNodes),
@@ -169,10 +206,19 @@ private val NavDestinations = listOf(
 @Composable
 fun ClashicApp(
     repo: ClashicCoreRepository,
+    notifPermissionGranted: Boolean,
+    onRequestNotifPermission: () -> Unit,
     onToggleVpn: (Boolean) -> Unit,
     onReloadCore: () -> String
 ) {
     var tab by remember { mutableIntStateOf(0) }
+    var secondaryRoute by remember { mutableStateOf<SecondaryRoute>(SecondaryRoute.None) }
+
+    BackHandler(enabled = secondaryRoute != SecondaryRoute.None) {
+        secondaryRoute = SecondaryRoute.None
+    }
+
+    val isSecondary = secondaryRoute != SecondaryRoute.None
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isMedium = maxWidth >= 600.dp && maxWidth < 840.dp
@@ -180,7 +226,7 @@ fun ClashicApp(
         val maxContentWidth = if (isExpanded) 1080.dp else 780.dp
 
         @Composable
-        fun PageContent(contentPadding: PaddingValues = PaddingValues(0.dp), modifier: Modifier = Modifier) {
+        fun MainPane(contentPadding: PaddingValues = PaddingValues(0.dp), modifier: Modifier = Modifier) {
             Box(
                 modifier = modifier
                     .fillMaxSize()
@@ -193,11 +239,44 @@ fun ClashicApp(
                         .widthIn(max = maxContentWidth)
                         .fillMaxWidth()
                 ) {
-                    when (tab) {
-                        0 -> HomeTab(repo, onToggleVpn)
-                        1 -> NodesTab(repo)
-                        2 -> ConfigTab(repo, onReloadCore)
-                        3 -> SettingsTab(repo, onReloadCore)
+                    when (val route = secondaryRoute) {
+                        is SecondaryRoute.ProfileEditor -> {
+                            ProfileEditorScreen(
+                                repo = repo,
+                                profileId = route.profileId,
+                                onBack = { secondaryRoute = SecondaryRoute.None },
+                                onReloadCore = onReloadCore
+                            )
+                        }
+                        SecondaryRoute.KernelDiagnostics -> {
+                            KernelDiagnosticsScreen(
+                                repo = repo,
+                                onBack = { secondaryRoute = SecondaryRoute.None }
+                            )
+                        }
+                        SecondaryRoute.None -> {
+                            when (tab) {
+                                0 -> HomeTab(
+                                    repo = repo,
+                                    onToggleVpn = onToggleVpn,
+                                    onOpenDiagnostics = { secondaryRoute = SecondaryRoute.KernelDiagnostics }
+                                )
+                                1 -> NodesTab(repo)
+                                2 -> ProfilesTab(
+                                    repo = repo,
+                                    onReloadCore = onReloadCore,
+                                    onEditProfile = { id -> secondaryRoute = SecondaryRoute.ProfileEditor(id) },
+                                    onAddProfile = { secondaryRoute = SecondaryRoute.ProfileEditor(null) }
+                                )
+                                3 -> SettingsTab(
+                                    repo = repo,
+                                    notifPermissionGranted = notifPermissionGranted,
+                                    onRequestNotifPermission = onRequestNotifPermission,
+                                    onReloadCore = onReloadCore,
+                                    onOpenDiagnostics = { secondaryRoute = SecondaryRoute.KernelDiagnostics }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -226,7 +305,10 @@ fun ClashicApp(
                                 NavigationDrawerItem(
                                     label = { Text(dest.label) },
                                     selected = tab == index,
-                                    onClick = { tab = index },
+                                    onClick = {
+                                        tab = index
+                                        secondaryRoute = SecondaryRoute.None
+                                    },
                                     icon = { Icon(dest.icon, contentDescription = dest.label) },
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                                 )
@@ -239,57 +321,60 @@ fun ClashicApp(
                             WindowInsetsSides.Vertical + WindowInsetsSides.End
                         )
                     ) { innerPadding ->
-                        PageContent(contentPadding = innerPadding)
+                        MainPane(contentPadding = innerPadding)
                     }
                 }
             }
             isMedium -> {
-                Scaffold(
-                    contentWindowInsets = WindowInsets.safeDrawing
-                ) { innerPadding ->
+                Scaffold(contentWindowInsets = WindowInsets.safeDrawing) { innerPadding ->
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
                     ) {
-                        NavigationRail(
-                            windowInsets = WindowInsets(0, 0, 0, 0)
-                        ) {
+                        NavigationRail(windowInsets = WindowInsets(0, 0, 0, 0)) {
                             Spacer(Modifier.height(12.dp))
                             NavDestinations.forEachIndexed { index, dest ->
                                 NavigationRailItem(
                                     selected = tab == index,
-                                    onClick = { tab = index },
+                                    onClick = {
+                                        tab = index
+                                        secondaryRoute = SecondaryRoute.None
+                                    },
                                     icon = { Icon(dest.icon, contentDescription = dest.label) },
                                     label = { Text(dest.label) }
                                 )
                             }
                         }
-                        PageContent(modifier = Modifier.weight(1f))
+                        MainPane(modifier = Modifier.weight(1f))
                     }
                 }
             }
             else -> {
                 Scaffold(
-                    contentWindowInsets = WindowInsets.statusBars
-                        .union(WindowInsets.displayCutout)
-                        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                    contentWindowInsets = if (isSecondary) {
+                        WindowInsets.safeDrawing
+                    } else {
+                        WindowInsets.statusBars
+                            .union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                    },
                     bottomBar = {
-                        NavigationBar(
-                            windowInsets = WindowInsets.navigationBars
-                        ) {
-                            NavDestinations.forEachIndexed { index, dest ->
-                                NavigationBarItem(
-                                    selected = tab == index,
-                                    onClick = { tab = index },
-                                    icon = { Icon(dest.icon, contentDescription = dest.label) },
-                                    label = { Text(dest.label) }
-                                )
+                        if (!isSecondary) {
+                            NavigationBar(windowInsets = WindowInsets.navigationBars) {
+                                NavDestinations.forEachIndexed { index, dest ->
+                                    NavigationBarItem(
+                                        selected = tab == index,
+                                        onClick = { tab = index },
+                                        icon = { Icon(dest.icon, contentDescription = dest.label) },
+                                        label = { Text(dest.label) }
+                                    )
+                                }
                             }
                         }
                     }
                 ) { innerPadding ->
-                    PageContent(contentPadding = innerPadding)
+                    MainPane(contentPadding = innerPadding)
                 }
             }
         }
@@ -332,52 +417,11 @@ private fun NoticeBannerCard(notice: String) {
 }
 
 @Composable
-private fun NativeLogsCard() {
-    var expanded by remember { mutableStateOf(false) }
-    var logs by remember { mutableStateOf(ClashicNative.getRecentLogs().takeLast(12)) }
-
-    SectionCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("原生内核日志", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Row {
-                if (expanded) {
-                    TextButton(onClick = { logs = ClashicNative.getRecentLogs().takeLast(12) }) {
-                        Text("刷新")
-                    }
-                }
-                TextButton(onClick = {
-                    if (!expanded) logs = ClashicNative.getRecentLogs().takeLast(12)
-                    expanded = !expanded
-                }) {
-                    Text(if (expanded) "收起" else "展开")
-                }
-            }
-        }
-        if (expanded) {
-            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-            if (logs.isEmpty()) {
-                Text(
-                    "暂无原生日志输出（启动连接后会采集最近 12 条）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                Text(
-                    text = logs.joinToString("\n"),
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeTab(repo: ClashicCoreRepository, onToggleVpn: (Boolean) -> Unit) {
+private fun HomeTab(
+    repo: ClashicCoreRepository,
+    onToggleVpn: (Boolean) -> Unit,
+    onOpenDiagnostics: () -> Unit
+) {
     val running by repo.running.collectAsStateWithLifecycle()
     val starting by repo.starting.collectAsStateWithLifecycle()
     val ver by repo.coreVersion.collectAsStateWithLifecycle()
@@ -387,7 +431,9 @@ private fun HomeTab(repo: ClashicCoreRepository, onToggleVpn: (Boolean) -> Unit)
     val gen by repo.testGeneration.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
-    val diag by repo.diagSummary.collectAsStateWithLifecycle()
+    val profiles by repo.profiles.collectAsStateWithLifecycle()
+    val activeId by repo.activeProfileId.collectAsStateWithLifecycle()
+    val activeProfileName = profiles.firstOrNull { it.id == activeId }?.name ?: "默认配置"
 
     Column(
         modifier = Modifier
@@ -417,7 +463,7 @@ private fun HomeTab(repo: ClashicCoreRepository, onToggleVpn: (Boolean) -> Unit)
                         Text(
                             text = when {
                                 running -> "VPN 已连接 · TUN 直连"
-                                starting -> "正在启动内核与 VPN…"
+                                starting -> "正在授权/启动 VPN…"
                                 else -> "未连接"
                             },
                             style = MaterialTheme.typography.bodyMedium
@@ -430,8 +476,10 @@ private fun HomeTab(repo: ClashicCoreRepository, onToggleVpn: (Boolean) -> Unit)
                     )
                 }
                 Text(
-                    text = "端口 $port · 模式 ${mode.uppercase()} · 控制面 $ctrl",
-                    style = MaterialTheme.typography.bodySmall
+                    text = "配置：$activeProfileName · 端口 $port · 模式 ${mode.uppercase()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -461,13 +509,14 @@ private fun HomeTab(repo: ClashicCoreRepository, onToggleVpn: (Boolean) -> Unit)
                 )
                 StatusTile(Modifier.weight(1f), "模式 / 测速代际", "${mode.uppercase()} · #$gen")
             }
-            if (diag.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Text(diag, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenDiagnostics,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("查看内核诊断与原生日志")
             }
         }
-
-        NativeLogsCard()
     }
 }
 
@@ -588,7 +637,7 @@ private fun NodesTab(repo: ClashicCoreRepository) {
                 Text("暂无策略组", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = diag.ifEmpty { "请先在「配置」页拉取/保存订阅，再在「连接」页打开连接后点击刷新。" },
+                    text = diag.ifEmpty { "请先在「配置」页切换或添加订阅，再在「连接」页打开连接后点击刷新。" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -599,91 +648,442 @@ private fun NodesTab(repo: ClashicCoreRepository) {
     }
 }
 
+private fun formatProfileTime(ts: Long): String {
+    if (ts <= 0L) return "未知时间"
+    return runCatching {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ts))
+    }.getOrDefault("未知时间")
+}
+
 @Composable
-private fun ConfigTab(repo: ClashicCoreRepository, onReloadCore: () -> String) {
+private fun ProfilesTab(
+    repo: ClashicCoreRepository,
+    onReloadCore: () -> String,
+    onEditProfile: (String) -> Unit,
+    onAddProfile: () -> Unit
+) {
     val scope = rememberCoroutineScope()
-    val savedSub by repo.subUrl.collectAsStateWithLifecycle()
-    val savedCfg by repo.configText.collectAsStateWithLifecycle()
+    val profiles by repo.profiles.collectAsStateWithLifecycle()
+    val activeId by repo.activeProfileId.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
-    var urlInput by remember(savedSub) { mutableStateOf(savedSub) }
-    var yamlInput by remember(savedCfg) { mutableStateOf(savedCfg) }
-    var tip by remember { mutableStateOf("") }
+    var updatingId by remember { mutableStateOf<String?>(null) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        ErrorBannerCard(err)
-        if (err.isEmpty() && tip.isEmpty()) {
-            NoticeBannerCard(notice)
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("配置", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text(
+                    "${profiles.size} 个配置",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            ErrorBannerCard(err)
+            if (err.isEmpty()) {
+                NoticeBannerCard(notice)
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 84.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(profiles, key = { it.id }) { item ->
+                    val isActive = item.id == activeId
+                    ProfileSwitchCard(
+                        item = item,
+                        isActive = isActive,
+                        isUpdating = updatingId == item.id,
+                        canDelete = profiles.size > 1,
+                        onSelect = {
+                            val r = repo.activateProfile(item.id)
+                            if (r.isSuccess) {
+                                val msg = onReloadCore()
+                                repo.setNotice("已切换至「${item.name}」：$msg")
+                            }
+                        },
+                        onUpdateSub = {
+                            scope.launch {
+                                updatingId = item.id
+                                val res = repo.updateProfileSubscription(item.id)
+                                updatingId = null
+                                res.onSuccess { (bytes, wasActive) ->
+                                    val tail = if (wasActive) onReloadCore() else "切换至此配置后生效"
+                                    repo.setNotice("已更新「${item.name}」($bytes bytes)：$tail")
+                                }
+                            }
+                        },
+                        onEdit = { onEditProfile(item.id) },
+                        onDelete = {
+                            val res = repo.deleteProfile(item.id)
+                            res.onSuccess { switched ->
+                                if (switched) onReloadCore()
+                            }
+                        }
+                    )
+                }
+            }
         }
 
-        SectionCard {
-            Text("订阅链接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
+        FloatingActionButton(
+            onClick = onAddProfile,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp)
+        ) {
+            Icon(IconAdd, contentDescription = "新增配置")
+        }
+    }
+}
+
+@Composable
+private fun ProfileSwitchCard(
+    item: ProfileItem,
+    isActive: Boolean,
+    isUpdating: Boolean,
+    canDelete: Boolean,
+    onSelect: () -> Unit,
+    onUpdateSub: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val content: @Composable ColumnScope.() -> Unit = {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onSelect() }
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = item.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (isActive) {
+                            AssistChip(
+                                onClick = {},
+                                label = { Text("当前") },
+                                leadingIcon = {
+                                    Icon(IconCheck, contentDescription = "当前激活")
+                                }
+                            )
+                        }
+                    }
+                    Text(
+                        text = "${if (item.type == "url") "远程订阅" else "本地配置"} · 更新于 ${formatProfileTime(item.updatedAt)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (item.type == "url" && item.url.isNotEmpty()) {
+                        Text(
+                            text = item.url,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (item.type == "url" && item.url.isNotEmpty()) {
+                    TextButton(enabled = !isUpdating, onClick = onUpdateSub) {
+                        Text(if (isUpdating) "更新中…" else "更新订阅")
+                    }
+                }
+                TextButton(onClick = onEdit) { Text("编辑") }
+                TextButton(enabled = canDelete, onClick = onDelete) { Text("删除") }
+            }
+        }
+    }
+
+    if (isActive) {
+        ElevatedCard(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.elevatedCardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+            ),
+            content = content
+        )
+    } else {
+        OutlinedCard(
+            modifier = Modifier.fillMaxWidth(),
+            content = content
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProfileEditorScreen(
+    repo: ClashicCoreRepository,
+    profileId: String?,
+    onBack: () -> Unit,
+    onReloadCore: () -> String
+) {
+    val scope = rememberCoroutineScope()
+    val profiles by repo.profiles.collectAsStateWithLifecycle()
+    val activeId by repo.activeProfileId.collectAsStateWithLifecycle()
+    val existing = remember(profileId, profiles) { profiles.firstOrNull { it.id == profileId } }
+    val isCreate = existing == null
+
+    var nameInput by remember(existing?.id) { mutableStateOf(existing?.name ?: "") }
+    var typeInput by remember(existing?.id) { mutableStateOf(existing?.type ?: "url") }
+    var urlInput by remember(existing?.id) { mutableStateOf(existing?.url ?: "") }
+    var yamlInput by remember(existing?.id) {
+        mutableStateOf(
+            if (existing != null) repo.readProfileYaml(existing.id) else repo.getDefaultYamlTemplate()
+        )
+    }
+    var tip by remember { mutableStateOf("") }
+    var fetching by remember { mutableStateOf(false) }
+
+    fun doSaveAndReturn() {
+        val activateNow = isCreate || existing?.id == activeId
+        val res = repo.saveProfile(
+            id = existing?.id,
+            name = nameInput,
+            type = typeInput,
+            url = urlInput,
+            yaml = yamlInput,
+            activate = activateNow
+        )
+        res.onSuccess { saved ->
+            if (activateNow || saved.id == activeId) {
+                val reloadMsg = onReloadCore()
+                repo.setNotice("已保存「${saved.name}」：$reloadMsg")
+            } else {
+                repo.setNotice("已保存「${saved.name}」")
+            }
+            onBack()
+        }.onFailure {
+            tip = repo.lastError.value.ifEmpty { "保存失败: ${it.message}" }
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text(if (isCreate) "新增 / 导入配置" else "编辑配置") },
+            navigationIcon = {
+                IconButton(onClick = onBack) {
+                    Icon(IconArrowBack, contentDescription = "返回")
+                }
+            },
+            actions = {
+                TextButton(onClick = { doSaveAndReturn() }) {
+                    Text("保存")
+                }
+            }
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (tip.isNotEmpty()) {
+                NoticeBannerCard(tip)
+            }
+
             OutlinedTextField(
-                value = urlInput,
-                onValueChange = { urlInput = it },
-                placeholder = { Text("https://.../sub") },
+                value = nameInput,
+                onValueChange = { nameInput = it },
+                label = { Text("配置名称") },
+                placeholder = { Text(if (typeInput == "url") "例如：主力订阅" else "例如：本地配置") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(onClick = {
-                    scope.launch {
-                        tip = "正在拉取订阅…"
-                        val r = repo.fetchSubscription(urlInput)
-                        tip = if (r.isSuccess) {
-                            yamlInput = repo.configText.value
-                            val reloadMsg = onReloadCore()
-                            "已拉取 (${r.getOrNull()} bytes)：$reloadMsg"
-                        } else {
-                            "拉取失败: ${r.exceptionOrNull()?.message}"
-                        }
-                    }
-                }) { Text("拉取订阅") }
-            }
-            if (tip.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
-                Text(tip, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
 
-        SectionCard {
-            Text("YAML 配置（自动剥离 UTF-8 BOM）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = yamlInput,
-                onValueChange = { yamlInput = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 160.dp, max = 320.dp),
-                textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
-            )
-            Spacer(Modifier.height(8.dp))
-            Button(onClick = {
-                if (repo.saveConfig(yamlInput)) {
-                    yamlInput = repo.configText.value
-                    tip = onReloadCore()
-                } else {
-                    tip = repo.lastError.value
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                val types = listOf("url" to "远程订阅", "local" to "本地 YAML")
+                types.forEachIndexed { index, (k, label) ->
+                    SegmentedButton(
+                        selected = typeInput == k,
+                        onClick = { typeInput = k },
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = types.size)
+                    ) {
+                        Text(label)
+                    }
                 }
-            }) { Text("保存并重载") }
+            }
+
+            if (typeInput == "url") {
+                SectionCard {
+                    Text("订阅链接", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        placeholder = { Text("https://.../sub") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        enabled = !fetching,
+                        onClick = {
+                            scope.launch {
+                                fetching = true
+                                tip = "正在拉取订阅…"
+                                val r = repo.fetchSubscriptionText(urlInput)
+                                fetching = false
+                                r.onSuccess { text ->
+                                    yamlInput = text
+                                    if (nameInput.isBlank()) nameInput = "远程订阅"
+                                    tip = "拉取成功 (${text.toByteArray(Charsets.UTF_8).size} bytes)，检查后点击保存"
+                                }.onFailure {
+                                    tip = "拉取失败: ${it.message}"
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (fetching) "拉取中…" else "拉取订阅内容")
+                    }
+                }
+            }
+
+            SectionCard {
+                Text("YAML 内容（保存时自动规范化控制器与 BOM）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = yamlInput,
+                    onValueChange = { yamlInput = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 380.dp),
+                    textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace)
+                )
+            }
+
+            Button(
+                onClick = { doSaveAndReturn() },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (isCreate) "保存并设为当前配置" else "保存并应用")
+            }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsTab(repo: ClashicCoreRepository, onReloadCore: () -> String) {
+private fun KernelDiagnosticsScreen(
+    repo: ClashicCoreRepository,
+    onBack: () -> Unit
+) {
+    val running by repo.running.collectAsStateWithLifecycle()
+    val ver by repo.coreVersion.collectAsStateWithLifecycle()
+    val ctrl by repo.controllerAddr.collectAsStateWithLifecycle()
+    val port by repo.mixedPort.collectAsStateWithLifecycle()
+    val err by repo.lastError.collectAsStateWithLifecycle()
+    val diag by repo.diagSummary.collectAsStateWithLifecycle()
+
+    var statusJson by remember { mutableStateOf("") }
+    var initErr by remember { mutableStateOf("") }
+    var logs by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    fun reloadDiag() {
+        val sid = ClashicVpnService.sessionId
+        statusJson = runCatching { ClashicNative.nativeStatusJson(sid) }.getOrElse { "读取失败: ${it.message}" }
+        initErr = runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
+        logs = ClashicNative.getRecentLogs().takeLast(40)
+    }
+
+    LaunchedEffect(Unit) { reloadDiag() }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text("内核诊断与日志") },
+            navigationIcon = {
+                IconButton(onClick = onBack) {
+                    Icon(IconArrowBack, contentDescription = "返回")
+                }
+            },
+            actions = {
+                TextButton(onClick = { reloadDiag() }) { Text("刷新") }
+            }
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ErrorBannerCard(err)
+            if (initErr.isNotEmpty()) {
+                ErrorBannerCard("JNI 初始化错误: $initErr")
+            }
+
+            SectionCard {
+                Text("运行时摘要", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "内核: $ver\nVPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})\n端口: $port · 控制面: $ctrl\n状态: ${diag.ifEmpty { "无" }}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                )
+            }
+
+            SectionCard {
+                Text("mutsumi_cj_status_json", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = statusJson.ifEmpty { "{}" },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            SectionCard {
+                Text("最近原生日志（最多 40 条）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (logs.isEmpty()) "暂无日志输出" else logs.joinToString("\n"),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsTab(
+    repo: ClashicCoreRepository,
+    notifPermissionGranted: Boolean,
+    onRequestNotifPermission: () -> Unit,
+    onReloadCore: () -> String,
+    onOpenDiagnostics: () -> Unit
+) {
     val scope = rememberCoroutineScope()
     val mode by repo.mode.collectAsStateWithLifecycle()
     val logLevel by repo.logLevel.collectAsStateWithLifecycle()
@@ -765,19 +1165,46 @@ private fun SettingsTab(repo: ClashicCoreRepository, onReloadCore: () -> String)
         }
 
         SectionCard {
-            Text("控制面操作", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text("通知权限", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (notifPermissionGranted) "已授予（可显示 VPN 状态栏通知）" else "未授予（独立于 VPN 权限，可按需开启）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!notifPermissionGranted) {
+                    TextButton(onClick = onRequestNotifPermission) {
+                        Text("授权通知")
+                    }
+                }
+            }
+        }
+
+        SectionCard {
+            Text("控制面操作与诊断", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { repo.refreshAll() }) { Text("刷新状态") }
                 OutlinedButton(onClick = { onReloadCore() }) { Text("重载配置") }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onOpenDiagnostics,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("内核诊断与原生日志")
             }
             if (notice.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text(notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-
-        NativeLogsCard()
     }
 }
 
