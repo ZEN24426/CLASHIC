@@ -79,6 +79,34 @@ func runStandalone(configPath: String): Unit {
         println("clashic-core: start failed: ${receipt.Error}")
         return
     }
+    // Standalone desktop mode uses local external-controller as its control plane.
+    // EmbedController forces route.SetEmbedMode(true) (which returns 405 on
+    // PATCH/PUT /configs), so reopen the controller router with embedMode=false.
+    try {
+        let (parsedCfg, perr) = config.Parse(cleanRaw)
+        if (perr.isNone()) {
+            if (let Some(cfg) <- parsedCfg) {
+                let rc = route.Config()
+                rc.Addr = cfg.Controller.ExternalController
+                rc.TLSAddr = cfg.Controller.ExternalControllerTLS
+                rc.UnixAddr = cfg.Controller.ExternalControllerUnix
+                rc.PipeAddr = cfg.Controller.ExternalControllerPipe
+                rc.RoutingMark = cfg.Controller.ExternalControllerRoutingMark
+                rc.Secret = cfg.Controller.Secret
+                rc.Certificate = cfg.TLS.Certificate
+                rc.PrivateKey = cfg.TLS.PrivateKey
+                rc.ClientAuthType = cfg.TLS.ClientAuthType
+                rc.ClientAuthCert = cfg.TLS.ClientAuthCert
+                rc.EchKey = cfg.TLS.EchKey
+                rc.DohServer = cfg.Controller.ExternalDohServer
+                rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
+                rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
+                rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
+                route.SetEmbedMode(false)
+                route.ReCreateServer(rc)
+            }
+        }
+    } catch (_: Exception) {}
     println("clashic-core: standalone started config=${configPath}")
     while (true) {
         sleep(Duration.second * 60)
