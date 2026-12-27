@@ -15,8 +15,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import com.clashic.android.ui.ClashicApp
 import com.clashic.android.ui.ClashicTheme
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        private val crashHandlerInstalled = AtomicBoolean(false)
+    }
 
     private val notifGrantedState = mutableStateOf(true)
     @Volatile
@@ -54,8 +59,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        refreshNotificationPermissionState()
         val repo = ClashicCoreRepository.get(applicationContext)
+        if (crashHandlerInstalled.compareAndSet(false, true)) {
+            val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                repo.trace("UNCAUGHT EXCEPTION on ${thread.name}: ${throwable.javaClass.simpleName}: ${throwable.message}", isError = true)
+                repo.writeCrashLogSync(thread.name, throwable)
+                prevHandler?.uncaughtException(thread, throwable)
+            }
+        }
+        refreshNotificationPermissionState()
         val libDir = applicationInfo.nativeLibraryDir ?: ""
         runCatching { ClashicNative.nativeSetNativeLibDir(libDir) }
             .onSuccess { repo.trace("MainActivity.onCreate: nativeLibraryDir=$libDir") }

@@ -464,6 +464,7 @@ private fun HomeTab(
     val memSource by repo.memorySource.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
+    val hasAbnormalExit by repo.hasAbnormalExit.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { repo.refreshLocalMetrics() }
 
@@ -534,8 +535,14 @@ private fun HomeTab(
         }
 
         // Conditional compact diagnostic banner (click -> KernelDiagnostics)
-        ErrorBannerCard(error = err, onClick = onOpenDiagnostics)
-        if (err.isEmpty() && notice.isNotEmpty()) {
+        if (err.isNotEmpty()) {
+            ErrorBannerCard(error = err, onClick = onOpenDiagnostics)
+        } else if (hasAbnormalExit) {
+            ErrorBannerCard(
+                error = "检测到上次异常退出，点击查看崩溃黑匣子",
+                onClick = onOpenDiagnostics
+            )
+        } else if (notice.isNotEmpty()) {
             NoticeBannerCard(notice)
         }
 
@@ -1141,6 +1148,9 @@ private fun KernelDiagnosticsScreen(
     val rssBytes by repo.memoryRssBytes.collectAsStateWithLifecycle()
     val kernelMemBytes by repo.kernelMemoryBytes.collectAsStateWithLifecycle()
     val memSource by repo.memorySource.collectAsStateWithLifecycle()
+    val lastCrash by repo.lastCrashText.collectAsStateWithLifecycle()
+    val lastDiskTrace by repo.lastDiskTraceText.collectAsStateWithLifecycle()
+    val exitReasons by repo.exitReasonsText.collectAsStateWithLifecycle()
 
     var statusJson by remember { mutableStateOf("") }
     var initErr by remember { mutableStateOf("") }
@@ -1150,6 +1160,7 @@ private fun KernelDiagnosticsScreen(
     fun reloadDiag() {
         val sid = ClashicVpnService.sessionId
         repo.refreshLocalMetrics()
+        repo.loadCrashArtifacts()
         statusJson = runCatching { ClashicNative.nativeStatusJson(sid) }.getOrElse { "读取失败: ${it.message}" }
         initErr = runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
         logs = ClashicNative.getRecentLogs().takeLast(40)
@@ -1165,7 +1176,13 @@ private fun KernelDiagnosticsScreen(
             if (err.isNotEmpty()) appendLine("lastError: $err")
             if (initErr.isNotEmpty()) appendLine("nativeLastInitError: $initErr")
             appendLine("mutsumi_cj_status_json: ${statusJson.ifEmpty { "{}" }}")
-            appendLine("\n--- 启动轨迹 ---")
+            appendLine("\n--- 系统退出记录 (ApplicationExitInfo) ---")
+            appendLine(exitReasons.ifEmpty { "无" })
+            appendLine("\n--- 上次未捕获异常 (last_crash.log) ---")
+            appendLine(lastCrash.ifEmpty { "无" })
+            appendLine("\n--- 上次落盘启动轨迹 (闪退前检查点) ---")
+            appendLine(lastDiskTrace.ifEmpty { "无" })
+            appendLine("\n--- 当前内存启动轨迹 ---")
             appendLine(if (trace.isEmpty()) "无" else trace.joinToString("\n"))
             appendLine("\n--- 原生日志 ---")
             appendLine(if (logs.isEmpty()) "无" else logs.joinToString("\n"))
@@ -1203,7 +1220,28 @@ private fun KernelDiagnosticsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             SectionCard {
-                Text("启动轨迹（Kotlin 生命周期，最近 40 条）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("上次崩溃与退出记录（黑匣子）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = buildString {
+                        appendLine("[ApplicationExitInfo]")
+                        appendLine(exitReasons.ifEmpty { "无记录" })
+                        if (lastCrash.isNotEmpty()) {
+                            appendLine("\n[last_crash.log]")
+                            appendLine(lastCrash.take(2400))
+                        }
+                        if (lastDiskTrace.isNotEmpty()) {
+                            appendLine("\n[上次落盘启动轨迹]")
+                            appendLine(lastDiskTrace.takeLast(2000))
+                        }
+                    }.trim(),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            SectionCard {
+                Text("启动轨迹（当前会话，最近 40 条）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = if (trace.isEmpty()) "暂无轨迹记录" else trace.joinToString("\n"),

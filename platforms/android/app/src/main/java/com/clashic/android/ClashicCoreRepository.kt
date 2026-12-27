@@ -1,7 +1,10 @@
 package com.clashic.android
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.Build
 import android.os.Debug
 import android.system.Os
 import android.system.OsConstants
@@ -12,6 +15,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.URL
@@ -108,6 +112,10 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     private val traceBuffer = ArrayDeque<String>(40)
     private val traceFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
+    private val traceFile = File(appCtx.filesDir, "last_startup_trace.log")
+    private val prevTraceFile = File(appCtx.filesDir, "prev_startup_trace.log")
+    private val crashFile = File(appCtx.filesDir, "last_crash.log")
+
     val currentIp = MutableStateFlow("未连接")
     val upBps = MutableStateFlow(0L)
     val downBps = MutableStateFlow(0L)
@@ -117,11 +125,32 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val kernelMemoryBytes = MutableStateFlow(0L)
     val memorySource = MutableStateFlow("smaps_rollup")
     val startupTrace = MutableStateFlow<List<String>>(emptyList())
+    val hasAbnormalExit = MutableStateFlow(false)
+    val lastCrashText = MutableStateFlow("")
+    val lastDiskTraceText = MutableStateFlow("")
+    val exitReasonsText = MutableStateFlow("")
 
     init {
         loadOrMigrateProfiles()
         refreshLocalMetrics()
+        loadCrashArtifacts()
         trace("Repo 初始化完成: config=${cfgFile.absolutePath} exists=${cfgFile.exists()} bytes=${if (cfgFile.exists()) cfgFile.length() else 0}")
+    }
+
+    fun beginNewStartupTrace() {
+        synchronized(traceLock) {
+            runCatching {
+                if (traceFile.exists() && traceFile.length() > 0L) {
+                    if (prevTraceFile.exists()) prevTraceFile.delete()
+                    traceFile.copyTo(prevTraceFile, overwrite = true)
+                    lastDiskTraceText.value = prevTraceFile.readText(Charsets.UTF_8)
+                }
+                FileOutputStream(traceFile, false).use { fos ->
+                    fos.fd.sync()
+                }
+            }
+        }
+        trace("=== 新一轮 VPN 启动检查点 ===")
     }
 
     fun trace(msg: String, isError: Boolean = false) {
@@ -133,6 +162,18 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
             }
             traceBuffer.addLast(entry)
             startupTrace.value = traceBuffer.toList()
+            runCatching {
+                if (traceFile.exists() && traceFile.length() > 64 * 1024L) {
+                    if (prevTraceFile.exists()) prevTraceFile.delete()
+                    traceFile.copyTo(prevTraceFile, overwrite = true)
+                    FileOutputStream(traceFile, false).use { fos -> fos.fd.sync() }
+                }
+                FileOutputStream(traceFile, true).use { fos ->
+                    fos.write((entry + "\n").toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    fos.fd.sync()
+                }
+            }
             entry
         }
         if (isError) {
@@ -140,6 +181,106 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         } else {
             Log.i("CLASHIC", line)
         }
+    }
+
+    fun writeCrashLogSync(threadName: String, throwable: Throwable) {
+        val content = buildString {
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+            appendLine("Time: $ts")
+            appendLine("Thread: $threadName")
+            appendLine(Log.getStackTraceString(throwable))
+        }
+        runCatching {
+            FileOutputStream(crashFile, false).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+        }
+    }
+
+    fun loadCrashArtifacts() {
+        val crash = runCatching {
+            if (crashFile.exists() && crashFile.length() > 0L) crashFile.readText(Charsets.UTF_8).trim() else ""
+        }.getOrDefault("")
+        lastCrashText.value = crash
+
+        val prev = runCatching {
+            when {
+                prevTraceFile.exists() && prevTraceFile.length() > 0L -> prevTraceFile.readText(Charsets.UTF_8).trim()
+                traceFile.exists() && traceFile.length() > 0L -> traceFile.readText(Charsets.UTF_8).trim()
+                else -> ""
+            }
+        }.getOrDefault("")
+        lastDiskTraceText.value = prev
+
+        var abnormal = crash.isNotEmpty()
+        val exitSb = StringBuilder()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val am = appCtx.getSystemService(ActivityManager::class.java)
+                val reasons = am?.getHistoricalProcessExitReasons(appCtx.packageName, 0, 5).orEmpty()
+                val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+                reasons.forEachIndexed { idx, info ->
+                    val rName = exitReasonName(info.reason)
+                    val sigStr = if (info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) {
+                        " (${posixSignalName(info.status)})"
+                    } else ""
+                    if (idx == 0 && (info.reason == ApplicationExitInfo.REASON_CRASH ||
+                            info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                            info.reason == ApplicationExitInfo.REASON_ANR ||
+                            info.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+                            info.reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE)
+                    ) {
+                        abnormal = true
+                    }
+                    exitSb.appendLine("#${idx + 1} ${fmt.format(Date(info.timestamp))} | $rName | status=${info.status}$sigStr | desc=${info.description.orEmpty()}")
+                    runCatching {
+                        info.traceInputStream?.use { ins ->
+                            val buf = ByteArray(8192)
+                            val n = ins.read(buf)
+                            if (n > 0) {
+                                exitSb.appendLine("  trace(前${n}B): ${String(buf, 0, n, Charsets.UTF_8).take(1200)}")
+                            }
+                        }
+                    }
+                }
+            }.onFailure {
+                exitSb.appendLine("读取 ApplicationExitInfo 失败: ${it.javaClass.simpleName}: ${it.message}")
+            }
+        } else {
+            exitSb.appendLine("系统版本低于 Android 11，无 ApplicationExitInfo")
+        }
+        exitReasonsText.value = exitSb.toString().trim()
+        hasAbnormalExit.value = abnormal
+    }
+
+    private fun exitReasonName(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_ANR -> "ANR"
+        ApplicationExitInfo.REASON_CRASH -> "CRASH"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+        ApplicationExitInfo.REASON_OTHER -> "OTHER"
+        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+        ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+        else -> "UNKNOWN($reason)"
+    }
+
+    private fun posixSignalName(status: Int): String = when (status) {
+        4 -> "SIGILL"
+        6 -> "SIGABRT"
+        7 -> "SIGBUS"
+        8 -> "SIGFPE"
+        9 -> "SIGKILL"
+        11 -> "SIGSEGV"
+        15 -> "SIGTERM"
+        else -> "signal=$status"
     }
 
     fun getConfigFileInfo(): String {
