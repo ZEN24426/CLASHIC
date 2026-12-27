@@ -1,91 +1,73 @@
 package com.clashic.android.ui
 
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 
-data class ClashicPalette(
-    val canvas: Color,
-    val card: Color,
-    val cardStrong: Color,
-    val stroke: Color,
-    val brand: Color,
-    val brandSoft: Color,
-    val brandText: Color,
-    val ink: Color,
-    val inkSub: Color,
-    val inkMuted: Color,
-    val heroStart: Color,
-    val heroEnd: Color,
-    val ok: Color,
-    val okBg: Color,
-    val warn: Color,
-    val warnBg: Color,
-    val err: Color,
-    val errBg: Color,
-    val idle: Color
+private val FallbackLightColorScheme = lightColorScheme(
+    primary = Color(0xFF006874),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFF9EEFFD),
+    onPrimaryContainer = Color(0xFF001F24),
+    secondary = Color(0xFF4A6267),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFCDE7EC),
+    onSecondaryContainer = Color(0xFF051F23),
+    error = Color(0xFFBA1A1A),
+    errorContainer = Color(0xFFFFDAD6),
+    onErrorContainer = Color(0xFF410002),
+    background = Color(0xFFF5FAFB),
+    onBackground = Color(0xFF171D1E),
+    surface = Color(0xFFF5FAFB),
+    onSurface = Color(0xFF171D1E),
+    surfaceVariant = Color(0xFFDBE4E6),
+    onSurfaceVariant = Color(0xFF3F484A)
 )
 
-object ClashicRadii {
-    val Hero = 28.dp
-    val Card = 24.dp
-    val Inner = 14.dp
-    val Chip = 12.dp
-    val Bar = 26.dp
-}
-
-private val LightPalette = ClashicPalette(
-    canvas = Color(0xFFEEF3F6),
-    card = Color(0xCCF7FAFC),
-    cardStrong = Color(0xEBF7FAFC),
-    stroke = Color(0x200F172A),
-    brand = Color(0xFF006A78),
-    brandSoft = Color(0x1F006A78),
-    brandText = Color(0xFFFFFFFF),
-    ink = Color(0xFF0E1B24),
-    inkSub = Color(0xFF475B69),
-    inkMuted = Color(0xFF6B7E8C),
-    heroStart = Color(0xFF006A78),
-    heroEnd = Color(0xFF0C8A8E),
-    ok = Color(0xFF15803D),
-    okBg = Color(0x1F15803D),
-    warn = Color(0xFFB45309),
-    warnBg = Color(0x1FB45309),
-    err = Color(0xFFB91C1C),
-    errBg = Color(0x1FB91C1C),
-    idle = Color(0xFF64748B)
+private val FallbackDarkColorScheme = darkColorScheme(
+    primary = Color(0xFF82D3E0),
+    onPrimary = Color(0xFF00363D),
+    primaryContainer = Color(0xFF004F58),
+    onPrimaryContainer = Color(0xFF9EEFFD),
+    secondary = Color(0xFFB1CBD0),
+    onSecondary = Color(0xFF1C3438),
+    secondaryContainer = Color(0xFF334B4F),
+    onSecondaryContainer = Color(0xFFCDE7EC),
+    error = Color(0xFFFFB4AB),
+    errorContainer = Color(0xFF93000A),
+    onErrorContainer = Color(0xFFFFDAD6),
+    background = Color(0xFF0E1415),
+    onBackground = Color(0xFFDEE3E5),
+    surface = Color(0xFF0E1415),
+    onSurface = Color(0xFFDEE3E5),
+    surfaceVariant = Color(0xFF3F484A),
+    onSurfaceVariant = Color(0xFFBFC8CA)
 )
-
-private val DarkPalette = ClashicPalette(
-    canvas = Color(0xFF091116),
-    card = Color(0xA6131F27),
-    cardStrong = Color(0xCC16232C),
-    stroke = Color(0x24FFFFFF),
-    brand = Color(0xFF7FDCE7),
-    brandSoft = Color(0x297FDCE7),
-    brandText = Color(0xFF062026),
-    ink = Color(0xFFEBF4F7),
-    inkSub = Color(0xFFA9BDC8),
-    inkMuted = Color(0xFF7F96A3),
-    heroStart = Color(0xFF0D4E59),
-    heroEnd = Color(0xFF0E6B71),
-    ok = Color(0xFF4ADE80),
-    okBg = Color(0x264ADE80),
-    warn = Color(0xFFFBBF24),
-    warnBg = Color(0x26FBBF24),
-    err = Color(0xFFF87171),
-    errBg = Color(0x26F87171),
-    idle = Color(0xFF94A3B8)
-)
-
-val LocalClashicPalette = staticCompositionLocalOf { LightPalette }
 
 @Composable
-fun ClashicTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalClashicPalette provides if (dark) DarkPalette else LightPalette) {
-        content()
+fun ClashicTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    dynamicColor: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            val context = LocalContext.current
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        darkTheme -> FallbackDarkColorScheme
+        else -> FallbackLightColorScheme
     }
+
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content
+    )
 }

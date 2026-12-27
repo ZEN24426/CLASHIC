@@ -2,7 +2,9 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,6 +52,15 @@ static jmethodID g_log_mid = NULL;
 static void *g_core_dl = NULL;
 static int g_rt_ready = 0;
 static MutsumiApi g_api;
+static char g_last_init_error[512] = "";
+
+static void set_last_init_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_init_error, sizeof(g_last_init_error), fmt, ap);
+    va_end(ap);
+    LOGE("%s", g_last_init_error);
+}
 
 /* Thread-local detach helper so native Cangjie dialer threads never leak JNI attachment */
 static pthread_key_t g_detach_key;
@@ -111,11 +122,14 @@ static void bridge_log_cb(int32_t level, const char *msg, void *user_ctx) {
 
 static int ensure_mutsumi_loaded_locked(void) {
     if (g_core_dl != NULL) return 1;
+    g_last_init_error[0] = '\0';
 
     if (!g_rt_ready) {
+        dlerror();
         void *rt = dlopen("libcangjie-runtime.so", RTLD_NOW | RTLD_GLOBAL);
         if (rt == NULL) {
-            LOGE("dlopen libcangjie-runtime.so failed: %s", dlerror());
+            const char *err = dlerror();
+            set_last_init_error("dlopen libcangjie-runtime.so failed: %s", err ? err : "unknown");
             return 0;
         }
         typedef int (*InitFn)(const void *);
@@ -123,18 +137,32 @@ static int ensure_mutsumi_loaded_locked(void) {
         if (getenv("cjHeapSize") == NULL) setenv("cjHeapSize", "512mb", 1);
         InitFn init = (InitFn)dlsym(rt, "InitCJRuntime");
         LoadInitFn loadInit = (LoadInitFn)dlsym(rt, "LoadCJLibraryWithInit");
+        if (init == NULL || loadInit == NULL) {
+            set_last_init_error("dlsym runtime entry failed: InitCJRuntime=%p LoadCJLibraryWithInit=%p",
+                                (void *)init, (void *)loadInit);
+            return 0;
+        }
         static unsigned char param[4096];
-        int ret = (init == NULL) ? -1 : init(param);
-        if (ret != 0 || loadInit == NULL || loadInit("libmutsumi.so") != 0) {
-            LOGE("InitCJRuntime/LoadCJLibraryWithInit failed ret=%d", ret);
+        int ret = init(param);
+        if (ret != 0) {
+            set_last_init_error("InitCJRuntime failed: ret=%d", ret);
+            return 0;
+        }
+        int loadRet = loadInit("libmutsumi.so");
+        if (loadRet != 0) {
+            const char *err = dlerror();
+            set_last_init_error("LoadCJLibraryWithInit(libmutsumi.so) failed: ret=%d dlerror=%s",
+                                loadRet, err ? err : "none");
             return 0;
         }
         g_rt_ready = 1;
     }
 
+    dlerror();
     g_core_dl = dlopen("libmutsumi.so", RTLD_NOW | RTLD_GLOBAL);
     if (g_core_dl == NULL) {
-        LOGE("dlopen libmutsumi.so failed: %s", dlerror());
+        const char *err = dlerror();
+        set_last_init_error("dlopen libmutsumi.so failed: %s", err ? err : "unknown");
         return 0;
     }
 
@@ -154,12 +182,29 @@ static int ensure_mutsumi_loaded_locked(void) {
     if (!g_api.create || !g_api.start || !g_api.reload || !g_api.stop || !g_api.destroy ||
         !g_api.attach_tun_fd || !g_api.push_packet || !g_api.on_network_changed ||
         !g_api.status_json || !g_api.free_str || !g_api.set_dns_servers) {
-        LOGE("missing one or more mutsumi_cj_* symbols in libmutsumi.so");
+        set_last_init_error("missing one or more mutsumi_cj_* symbols in libmutsumi.so");
         return 0;
     }
 
     LOGI("libmutsumi.so loaded (all 11 mutsumi_cj_* symbols resolved)");
     return 1;
+}
+
+static void json_escape_copy(const char *src, char *dst, size_t dst_cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 2 < dst_cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= dst_cap) break;
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            dst[j++] = ' ';
+        } else if (c >= 32) {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -175,6 +220,15 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_log_mid = (*env)->GetStaticMethodID(env, g_bridge_cls, "onCoreLog", "(ILjava/lang/String;)V");
     }
     return JNI_VERSION_1_6;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_clashic_android_ClashicNative_nativeLastInitError(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    pthread_mutex_lock(&g_lock);
+    jstring out = (*env)->NewStringUTF(env, g_last_init_error);
+    pthread_mutex_unlock(&g_lock);
+    return out;
 }
 
 JNIEXPORT jlong JNICALL
@@ -195,6 +249,9 @@ Java_com_clashic_android_ClashicNative_nativeCreate(JNIEnv *env, jclass clazz, j
     opts.log_cb = bridge_log_cb;
     jlong id = (jlong)g_api.create(&opts);
     if (homeDir) (*env)->ReleaseStringUTFChars(env, homeDir, home);
+    if (id <= 0) {
+        set_last_init_error("mutsumi_cj_create returned invalid id=%lld", (long long)id);
+    }
     pthread_mutex_unlock(&g_lock);
     return id;
 }
@@ -261,7 +318,16 @@ Java_com_clashic_android_ClashicNative_nativeSetDnsServers(JNIEnv *env, jclass c
 JNIEXPORT jstring JNICALL
 Java_com_clashic_android_ClashicNative_nativeStatusJson(JNIEnv *env, jclass clazz, jlong id) {
     (void)clazz;
-    if (!g_api.status_json || !g_api.free_str) return (*env)->NewStringUTF(env, "{\"state\":\"unloaded\"}");
+    if (!g_api.status_json || !g_api.free_str || id <= 0) {
+        char esc[512];
+        char buf[640];
+        pthread_mutex_lock(&g_lock);
+        json_escape_copy(g_last_init_error, esc, sizeof(esc));
+        pthread_mutex_unlock(&g_lock);
+        snprintf(buf, sizeof(buf), "{\"state\":\"%s\",\"last_error\":\"%s\"}",
+                 (!g_api.status_json || !g_api.free_str) ? "unloaded" : "invalid_session", esc);
+        return (*env)->NewStringUTF(env, buf);
+    }
     char *s = g_api.status_json((int64_t)id);
     if (s == NULL) return (*env)->NewStringUTF(env, "{}");
     jstring out = (*env)->NewStringUTF(env, s);
