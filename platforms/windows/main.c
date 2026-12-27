@@ -501,6 +501,8 @@ static void proxy_to_core(SOCKET client, const char *method, const char *subpath
         return;
     }
     DWORD tv = 4000;
+    int nd = 1;
+    setsockopt(up, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof(nd));
     setsockopt(up, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
     setsockopt(up, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
     struct sockaddr_in addr;
@@ -526,7 +528,7 @@ static void proxy_to_core(SOCKET client, const char *method, const char *subpath
     send_all(up, hdr, hlen);
     if (req_body && body_len > 0) send_all(up, req_body, (int)body_len);
 
-    char buf[8192];
+    char buf[65536];
     int n;
     while ((n = recv(up, buf, sizeof(buf), 0)) > 0) {
         send_all(client, buf, n);
@@ -536,6 +538,8 @@ static void proxy_to_core(SOCKET client, const char *method, const char *subpath
 
 static void handle_client(SOCKET client) {
     DWORD tv = 4000;
+    int nd = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof(nd));
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
     size_t cap = 65536, len = 0;
     char *req = (char *)malloc(cap);
@@ -590,7 +594,9 @@ static void handle_client(SOCKET client) {
         send_http(client, 200, "OK", "text/html; charset=utf-8", CLASHIC_UI_HTML, CLASHIC_UI_HTML_LEN);
     } else if (strcmp(path, "/api/config") == 0 && strcmp(method, "GET") == 0) {
         size_t flen = 0;
+        EnterCriticalSection(&g_lock);
         char *cfg = read_file_all(g_cfg_path, &flen);
+        LeaveCriticalSection(&g_lock);
         if (cfg) {
             send_http(client, 200, "OK", "text/plain; charset=utf-8", cfg, flen);
             free(cfg);
@@ -615,7 +621,9 @@ static void handle_client(SOCKET client) {
         }
     } else if (strcmp(path, "/api/subscribe") == 0 && strcmp(method, "GET") == 0) {
         size_t slen = 0;
+        EnterCriticalSection(&g_lock);
         char *sub = read_file_all(g_sub_path, &slen);
+        LeaveCriticalSection(&g_lock);
         char esc[2048] = {0}, json[2176];
         if (sub) { trim_ws(sub); json_escape(sub, esc, sizeof(esc)); free(sub); }
         int jn = snprintf(json, sizeof(json), "{\"url\":\"%s\"}", esc);
@@ -686,6 +694,12 @@ static void handle_client(SOCKET client) {
     closesocket(client);
 }
 
+static DWORD WINAPI client_worker_thread(LPVOID arg) {
+    SOCKET c = (SOCKET)(uintptr_t)arg;
+    handle_client(c);
+    return 0;
+}
+
 static DWORD WINAPI http_server_thread(LPVOID arg) {
     (void)arg;
     while (g_running) {
@@ -695,7 +709,12 @@ static DWORD WINAPI http_server_thread(LPVOID arg) {
             Sleep(20);
             continue;
         }
-        handle_client(c);
+        HANDLE ht = CreateThread(NULL, 0, client_worker_thread, (LPVOID)(uintptr_t)c, 0, NULL);
+        if (ht) {
+            CloseHandle(ht);
+        } else {
+            handle_client(c);
+        }
     }
     return 0;
 }
