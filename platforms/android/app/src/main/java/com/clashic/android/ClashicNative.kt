@@ -34,6 +34,7 @@ object ClashicNative {
 
     fun getRecentLogs(): List<String> = recentLogs.toList()
 
+    external fun nativeSetNativeLibDir(dir: String)
     external fun nativeLastInitError(): String
     external fun nativeCreate(homeDir: String, lenient: Boolean): Long
     external fun nativeStart(id: Long, yaml: ByteArray, epoch: Long): Int

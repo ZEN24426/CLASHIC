@@ -82,6 +82,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -1108,22 +1110,43 @@ private fun KernelDiagnosticsScreen(
     repo: ClashicCoreRepository,
     onBack: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     val running by repo.running.collectAsStateWithLifecycle()
     val ver by repo.coreVersion.collectAsStateWithLifecycle()
     val ctrl by repo.controllerAddr.collectAsStateWithLifecycle()
     val port by repo.mixedPort.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val diag by repo.diagSummary.collectAsStateWithLifecycle()
+    val trace by repo.startupTrace.collectAsStateWithLifecycle()
 
     var statusJson by remember { mutableStateOf("") }
     var initErr by remember { mutableStateOf("") }
     var logs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var copiedTip by remember { mutableStateOf(false) }
 
     fun reloadDiag() {
         val sid = ClashicVpnService.sessionId
         statusJson = runCatching { ClashicNative.nativeStatusJson(sid) }.getOrElse { "读取失败: ${it.message}" }
         initErr = runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
         logs = ClashicNative.getRecentLogs().takeLast(40)
+    }
+
+    fun copyAllDiagnostics() {
+        val text = buildString {
+            appendLine("=== CLASHIC Diagnostics ===")
+            appendLine("VPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})")
+            appendLine("内核: $ver | 端口: $port | 控制面: $ctrl")
+            appendLine("状态: ${diag.ifEmpty { "无" }}")
+            if (err.isNotEmpty()) appendLine("lastError: $err")
+            if (initErr.isNotEmpty()) appendLine("nativeLastInitError: $initErr")
+            appendLine("mutsumi_cj_status_json: ${statusJson.ifEmpty { "{}" }}")
+            appendLine("\n--- 启动轨迹 ---")
+            appendLine(if (trace.isEmpty()) "无" else trace.joinToString("\n"))
+            appendLine("\n--- 原生日志 ---")
+            appendLine(if (logs.isEmpty()) "无" else logs.joinToString("\n"))
+        }
+        clipboard.setText(AnnotatedString(text))
+        copiedTip = true
     }
 
     LaunchedEffect(Unit) { reloadDiag() }
@@ -1137,7 +1160,13 @@ private fun KernelDiagnosticsScreen(
                 }
             },
             actions = {
-                TextButton(onClick = { reloadDiag() }) { Text("刷新") }
+                TextButton(onClick = { copyAllDiagnostics() }) {
+                    Text(if (copiedTip) "已复制" else "复制诊断")
+                }
+                TextButton(onClick = {
+                    copiedTip = false
+                    reloadDiag()
+                }) { Text("刷新") }
             }
         )
 
@@ -1148,6 +1177,16 @@ private fun KernelDiagnosticsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            SectionCard {
+                Text("启动轨迹（Kotlin 生命周期，最近 40 条）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (trace.isEmpty()) "暂无轨迹记录" else trace.joinToString("\n"),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             ErrorBannerCard(err)
             if (initErr.isNotEmpty()) {
                 ErrorBannerCard("JNI 初始化错误: $initErr")

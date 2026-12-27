@@ -27,6 +27,7 @@ class MainActivity : ComponentActivity() {
     ) { res ->
         pendingStart = false
         val repo = ClashicCoreRepository.get(applicationContext)
+        repo.trace("vpnPermissionLauncher 回调: resultCode=${res.resultCode} (OK=${Activity.RESULT_OK})")
         if (res.resultCode == Activity.RESULT_OK) {
             repo.setError("")
             startVpnService()
@@ -42,6 +43,7 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         notifGrantedState.value = granted
         val repo = ClashicCoreRepository.get(applicationContext)
+        repo.trace("POST_NOTIFICATIONS 回调: granted=$granted")
         if (granted) {
             repo.setNotice("通知权限已授予")
         } else {
@@ -54,6 +56,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         refreshNotificationPermissionState()
         val repo = ClashicCoreRepository.get(applicationContext)
+        val libDir = applicationInfo.nativeLibraryDir ?: ""
+        runCatching { ClashicNative.nativeSetNativeLibDir(libDir) }
+            .onSuccess { repo.trace("MainActivity.onCreate: nativeLibraryDir=$libDir") }
+            .onFailure { repo.trace("nativeSetNativeLibDir 异常: ${it.javaClass.simpleName}: ${it.message}", isError = true) }
         setContent {
             ClashicTheme {
                 ClashicApp(
@@ -61,6 +67,7 @@ class MainActivity : ComponentActivity() {
                     notifPermissionGranted = notifGrantedState.value,
                     onRequestNotifPermission = { requestNotificationPermission() },
                     onToggleVpn = { enable ->
+                        repo.trace("点击连接总开关: enable=$enable running=${ClashicVpnService.isRunning} pendingStart=$pendingStart sessionId=${ClashicVpnService.sessionId}")
                         if (enable) {
                             requestStartVpn()
                         } else {
@@ -109,21 +116,36 @@ class MainActivity : ComponentActivity() {
      * Strictly requests VpnService.prepare() alone so system/HyperOS never swallows the dialog.
      */
     private fun requestStartVpn() {
-        if (pendingStart || ClashicVpnService.isRunning) return
         val repo = ClashicCoreRepository.get(applicationContext)
-        val prepareIntent = VpnService.prepare(this)
+        if (pendingStart || ClashicVpnService.isRunning) {
+            repo.trace("requestStartVpn 跳过: pendingStart=$pendingStart isRunning=${ClashicVpnService.isRunning}")
+            return
+        }
+        val prepareIntent = try {
+            VpnService.prepare(this)
+        } catch (e: Throwable) {
+            repo.setStartingState(false)
+            val msg = "VpnService.prepare 异常: ${e.javaClass.simpleName}: ${e.message}"
+            repo.trace(msg, isError = true)
+            repo.setError(msg)
+            return
+        }
         if (prepareIntent != null) {
             pendingStart = true
             repo.setStartingState(true)
             repo.setError("")
+            repo.trace("VpnService.prepare 返回 Intent [拉起系统授权框]")
             try {
                 vpnPermissionLauncher.launch(prepareIntent)
             } catch (e: Throwable) {
                 pendingStart = false
                 repo.setStartingState(false)
-                repo.setError("拉起系统 VPN 授权失败: ${e.javaClass.simpleName}: ${e.message}")
+                val msg = "拉起系统 VPN 授权失败: ${e.javaClass.simpleName}: ${e.message}"
+                repo.trace(msg, isError = true)
+                repo.setError(msg)
             }
         } else {
+            repo.trace("VpnService.prepare 返回 null [已授权]")
             startVpnService()
         }
     }
@@ -148,14 +170,18 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(this, ClashicVpnService::class.java).apply { this.action = action }
         try {
             if (action == ClashicVpnService.ACTION_START) {
-                startForegroundService(intent)
+                ContextCompat.startForegroundService(this, intent)
+                repo.trace("startForegroundService($action) 调用成功")
             } else {
                 startService(intent)
+                repo.trace("startService($action) 调用成功")
             }
         } catch (e: Throwable) {
             pendingStart = false
             repo.setStartingState(false)
-            repo.setError("发送服务指令失败 ($action): ${e.javaClass.simpleName}: ${e.message}")
+            val msg = "发送服务指令失败 ($action): ${e.javaClass.simpleName}: ${e.message}"
+            repo.trace(msg, isError = true)
+            repo.setError(msg)
         }
     }
 }

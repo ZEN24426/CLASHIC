@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.system.Os
 import android.system.OsConstants
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
@@ -14,6 +15,10 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -96,14 +101,42 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val statusNotice = MutableStateFlow("")
     val diagSummary = MutableStateFlow("")
     val testGeneration = MutableStateFlow(0)
+    private val traceLock = Any()
+    private val traceBuffer = ArrayDeque<String>(40)
+    private val traceFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
     val currentIp = MutableStateFlow("未连接")
     val upBps = MutableStateFlow(0L)
     val downBps = MutableStateFlow(0L)
     val memoryRssBytes = MutableStateFlow(0L)
+    val startupTrace = MutableStateFlow<List<String>>(emptyList())
 
     init {
         loadOrMigrateProfiles()
         refreshLocalMetrics()
+        trace("Repo 初始化完成: config=${cfgFile.absolutePath} exists=${cfgFile.exists()} bytes=${if (cfgFile.exists()) cfgFile.length() else 0}")
+    }
+
+    fun trace(msg: String, isError: Boolean = false) {
+        val line = synchronized(traceLock) {
+            val ts = traceFmt.format(Date())
+            val entry = "$ts | $msg"
+            if (traceBuffer.size >= 40) {
+                traceBuffer.removeFirst()
+            }
+            traceBuffer.addLast(entry)
+            startupTrace.value = traceBuffer.toList()
+            entry
+        }
+        if (isError) {
+            Log.e("CLASHIC", line)
+        } else {
+            Log.i("CLASHIC", line)
+        }
+    }
+
+    fun getConfigFileInfo(): String {
+        return "${cfgFile.absolutePath} (exists=${cfgFile.exists()}, bytes=${if (cfgFile.exists()) cfgFile.length() else 0})"
     }
 
     fun setRunningState(on: Boolean) {
@@ -591,10 +624,15 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
                 } catch (_: InterruptedException) {
                     return@execute
                 }
-                val ok = refreshAllBlocking(reportErrors = (i == delaysMs.lastIndex))
+                val isLast = (i == delaysMs.lastIndex)
+                val ok = refreshAllBlocking(reportErrors = isLast)
                 if (ok && groups.value.isNotEmpty()) {
                     lastError.value = ""
+                    trace("控制面首次就绪 (${controllerAddr.value}): ${groups.value.size} 策略组")
                     return@execute
+                }
+                if (isLast) {
+                    trace("控制面重试结束仍未就绪 (${controllerAddr.value}): ${diagSummary.value}", isError = !ok)
                 }
             }
         }
@@ -603,11 +641,17 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     fun refreshAll() {
         refreshExecutor.execute {
             refreshLocalMetrics()
+            if (!ClashicVpnService.isRunning && ClashicVpnService.sessionId <= 0L) {
+                return@execute
+            }
             refreshAllBlocking(reportErrors = running.value)
         }
     }
 
     private fun refreshAllBlocking(reportErrors: Boolean): Boolean {
+        if (!ClashicVpnService.isRunning && ClashicVpnService.sessionId <= 0L) {
+            return false
+        }
         val verRes = httpGetDetailed("/version")
         if (verRes.body != null) {
             runCatching {
@@ -620,6 +664,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
             val msg = "控制面连接失败 (${apiUrl("/version")}): ${verRes.error}"
             lastError.value = msg
             diagSummary.value = msg
+            trace(msg, isError = true)
             return false
         } else {
             diagSummary.value = "等待控制面就绪 (${controllerAddr.value}): ${verRes.error}"

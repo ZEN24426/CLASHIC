@@ -53,6 +53,7 @@ static void *g_core_dl = NULL;
 static int g_rt_ready = 0;
 static MutsumiApi g_api;
 static char g_last_init_error[512] = "";
+static char g_native_lib_dir[512] = "";
 
 static void set_last_init_error(const char *fmt, ...) {
     va_list ap;
@@ -60,6 +61,26 @@ static void set_last_init_error(const char *fmt, ...) {
     vsnprintf(g_last_init_error, sizeof(g_last_init_error), fmt, ap);
     va_end(ap);
     LOGE("%s", g_last_init_error);
+}
+
+static void *dlopen_with_fallback(const char *so_name, char *err_buf, size_t err_cap) {
+    dlerror();
+    void *h = dlopen(so_name, RTLD_NOW | RTLD_GLOBAL);
+    if (h != NULL) return h;
+    const char *e1 = dlerror();
+    if (g_native_lib_dir[0] != '\0') {
+        char full[768];
+        snprintf(full, sizeof(full), "%s/%s", g_native_lib_dir, so_name);
+        dlerror();
+        h = dlopen(full, RTLD_NOW | RTLD_GLOBAL);
+        if (h != NULL) return h;
+        const char *e2 = dlerror();
+        snprintf(err_buf, err_cap, "dlopen(%s)=%s | dlopen(%s)=%s",
+                 so_name, e1 ? e1 : "null", full, e2 ? e2 : "null");
+        return NULL;
+    }
+    snprintf(err_buf, err_cap, "dlopen(%s)=%s", so_name, e1 ? e1 : "null");
+    return NULL;
 }
 
 /* Thread-local detach helper so native Cangjie dialer threads never leak JNI attachment */
@@ -123,13 +144,13 @@ static void bridge_log_cb(int32_t level, const char *msg, void *user_ctx) {
 static int ensure_mutsumi_loaded_locked(void) {
     if (g_core_dl != NULL) return 1;
     g_last_init_error[0] = '\0';
+    char err_buf[448];
+    err_buf[0] = '\0';
 
     if (!g_rt_ready) {
-        dlerror();
-        void *rt = dlopen("libcangjie-runtime.so", RTLD_NOW | RTLD_GLOBAL);
+        void *rt = dlopen_with_fallback("libcangjie-runtime.so", err_buf, sizeof(err_buf));
         if (rt == NULL) {
-            const char *err = dlerror();
-            set_last_init_error("dlopen libcangjie-runtime.so failed: %s", err ? err : "unknown");
+            set_last_init_error("load libcangjie-runtime.so failed: %s", err_buf);
             return 0;
         }
         typedef int (*InitFn)(const void *);
@@ -158,11 +179,9 @@ static int ensure_mutsumi_loaded_locked(void) {
         g_rt_ready = 1;
     }
 
-    dlerror();
-    g_core_dl = dlopen("libmutsumi.so", RTLD_NOW | RTLD_GLOBAL);
+    g_core_dl = dlopen_with_fallback("libmutsumi.so", err_buf, sizeof(err_buf));
     if (g_core_dl == NULL) {
-        const char *err = dlerror();
-        set_last_init_error("dlopen libmutsumi.so failed: %s", err ? err : "unknown");
+        set_last_init_error("load libmutsumi.so failed: %s", err_buf);
         return 0;
     }
 
@@ -220,6 +239,20 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_log_mid = (*env)->GetStaticMethodID(env, g_bridge_cls, "onCoreLog", "(ILjava/lang/String;)V");
     }
     return JNI_VERSION_1_6;
+}
+
+JNIEXPORT void JNICALL
+Java_com_clashic_android_ClashicNative_nativeSetNativeLibDir(JNIEnv *env, jclass clazz, jstring dir) {
+    (void)clazz;
+    pthread_mutex_lock(&g_lock);
+    if (dir != NULL) {
+        const char *s = (*env)->GetStringUTFChars(env, dir, NULL);
+        if (s != NULL) {
+            snprintf(g_native_lib_dir, sizeof(g_native_lib_dir), "%s", s);
+            (*env)->ReleaseStringUTFChars(env, dir, s);
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 JNIEXPORT jstring JNICALL

@@ -43,6 +43,8 @@ class ClashicVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val repo = ClashicCoreRepository.get(applicationContext)
+        val action = intent?.action ?: "null(system)"
+        repo.trace("VpnService.onStartCommand: action=$action startId=$startId")
         when (intent?.action) {
             ACTION_STOP -> {
                 epochSeq.incrementAndGet()
@@ -78,6 +80,7 @@ class ClashicVpnService : VpnService() {
     override fun onRevoke() {
         epochSeq.incrementAndGet()
         val repo = ClashicCoreRepository.get(applicationContext)
+        repo.trace("VpnService.onRevoke: VPN 权限被收回", isError = true)
         worker.execute {
             stopVpn()
             repo.setNotice("VPN 权限已被系统或其他应用收回")
@@ -87,6 +90,7 @@ class ClashicVpnService : VpnService() {
     }
 
     private fun enterForeground(text: String): Boolean {
+        val repo = ClashicCoreRepository.get(applicationContext)
         return try {
             val notification = buildNotification(text)
             if (Build.VERSION.SDK_INT >= 34) {
@@ -94,12 +98,14 @@ class ClashicVpnService : VpnService() {
             } else {
                 startForeground(NOTIF_ID, notification)
             }
+            repo.trace("startForeground 成功 (api=${Build.VERSION.SDK_INT})")
             true
         } catch (e: Throwable) {
             Log.e("CLASHIC", "startForeground failed", e)
-            val repo = ClashicCoreRepository.get(applicationContext)
             repo.setStartingState(false)
-            repo.setError("前台服务启动失败: ${e.javaClass.simpleName}: ${e.message}")
+            val msg = "前台服务启动失败: ${e.javaClass.simpleName}: ${e.message}"
+            repo.trace(msg, isError = true)
+            repo.setError(msg)
             stopSelf()
             false
         }
@@ -110,25 +116,48 @@ class ClashicVpnService : VpnService() {
     private fun startVpn(epoch: Long) {
         val repo = ClashicCoreRepository.get(applicationContext)
         if (!isEpochCurrent(epoch)) {
+            repo.trace("startVpn 中止: epoch 已过期 ($epoch != ${epochSeq.get()})")
             repo.setStartingState(false)
             return
         }
         ClashicNative.protectCallback = { fd -> protect(fd) }
 
+        val libDir = applicationInfo.nativeLibraryDir ?: ""
+        runCatching { ClashicNative.nativeSetNativeLibDir(libDir) }
+
+        val cfgInfo = repo.getConfigFileInfo()
         val yamlBytes = repo.prepareYamlBytes()
+        repo.trace("校验 config.yaml: $cfgInfo yamlBytes=${yamlBytes.size}")
+        if (yamlBytes.isEmpty()) {
+            val msg = "config.yaml 内容为空，无法启动内核"
+            repo.trace(msg, isError = true)
+            repo.setStartingState(false)
+            repo.setError(msg)
+            stopVpn()
+            stopSelf()
+            return
+        }
         val mixedPort = repo.mixedPort.value
 
         if (sessionId <= 0L) {
+            repo.trace("调用 nativeCreate(homeDir=${filesDir.absolutePath}, libDir=$libDir)")
             sessionId = try {
                 ClashicNative.nativeCreate(filesDir.absolutePath, true)
             } catch (e: Throwable) {
                 Log.e("CLASHIC", "nativeCreate threw", e)
+                val msg = "加载原生内核异常: ${e.javaClass.simpleName}: ${e.message}"
+                repo.trace(msg, isError = true)
                 repo.setStartingState(false)
-                repo.setError("加载原生内核失败: ${e.javaClass.simpleName}: ${e.message}")
+                repo.setError(msg)
                 stopVpn()
                 stopSelf()
                 return
             }
+            val initErr = if (sessionId <= 0L) runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("") else ""
+            repo.trace(
+                "nativeCreate 返回 sessionId=$sessionId" + if (initErr.isNotEmpty()) " err=$initErr" else "",
+                isError = sessionId <= 0L
+            )
         }
         if (sessionId <= 0L) {
             val initErr = runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
@@ -150,6 +179,7 @@ class ClashicVpnService : VpnService() {
         syncSystemDns()
 
         val startRc = ClashicNative.nativeStart(sessionId, yamlBytes, epoch)
+        repo.trace("nativeStart 返回 rc=$startRc (epoch=$epoch)", isError = startRc != 0)
         if (startRc != 0) {
             val status = runCatching { ClashicNative.nativeStatusJson(sessionId) }.getOrDefault("")
             repo.setStartingState(false)
@@ -185,21 +215,24 @@ class ClashicVpnService : VpnService() {
                     builder.addAddress("fdfe:dcba:9876::1", 126)
                     builder.addRoute("::", 0)
                 } catch (e: Throwable) {
-                    Log.w("CLASHIC", "IPv6 TUN config rejected, falling back to IPv4 only: ${e.message}")
+                    repo.trace("IPv6 TUN 配置被拒，降级纯 IPv4: ${e.message}")
                 }
             }
 
             val established = builder.establish()
             if (established == null) {
+                repo.trace("builder.establish() 返回 null", isError = true)
                 repo.setStartingState(false)
                 repo.setError("VPN 接口建立失败 (establish 返回 null)：请检查是否已授予 VPN 权限或被其他 VPN 占用")
                 stopVpn()
                 stopSelf()
                 return
             }
+            repo.trace("builder.establish() 返回 fd=${established.fd}")
 
             // Re-validate epoch before handing fd to native core so stale fds are discarded immediately.
             if (!isEpochCurrent(epoch)) {
+                repo.trace("establish 后 epoch 已过期，关闭作废 fd=${established.fd}")
                 runCatching { established.close() }
                 repo.setStartingState(false)
                 return
@@ -207,6 +240,7 @@ class ClashicVpnService : VpnService() {
 
             tunPfd = established
             val tunRc = ClashicNative.nativeAttachTunFd(sessionId, established.fd, 1500, epoch)
+            repo.trace("nativeAttachTunFd(fd=${established.fd}) 返回 rc=$tunRc", isError = tunRc != 0)
             if (tunRc != 0) {
                 val status = runCatching { ClashicNative.nativeStatusJson(sessionId) }.getOrDefault("")
                 repo.setStartingState(false)
@@ -217,8 +251,10 @@ class ClashicVpnService : VpnService() {
             }
         } catch (e: Throwable) {
             Log.e("CLASHIC", "TUN establish error", e)
+            val msg = "建立 VPN 接口失败: ${e.javaClass.simpleName}: ${e.message}"
+            repo.trace(msg, isError = true)
             repo.setStartingState(false)
-            repo.setError("建立 VPN 接口失败: ${e.javaClass.simpleName}: ${e.message}")
+            repo.setError(msg)
             stopVpn()
             stopSelf()
             return
@@ -236,6 +272,7 @@ class ClashicVpnService : VpnService() {
         repo.setRunningState(true)
         repo.setNotice("连接已建立，正在同步控制面 (${repo.controllerAddr.value})…")
         updateNotification("运行中 · 端口 $mixedPort")
+        repo.trace("VPN 启动完成: sessionId=$sessionId controller=${repo.controllerAddr.value}")
         repo.refreshWithBackoff()
         repo.startTelemetry()
     }
@@ -249,6 +286,7 @@ class ClashicVpnService : VpnService() {
         }
         val epoch = epochSeq.incrementAndGet()
         val rc = ClashicNative.nativeReload(id, repo.prepareYamlBytes(), epoch)
+        repo.trace("nativeReload 返回 rc=$rc", isError = rc != 0)
         if (rc != 0) {
             val status = runCatching { ClashicNative.nativeStatusJson(id) }.getOrDefault("")
             repo.setError("热重载失败 (rc=$rc): $status")
