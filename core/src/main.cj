@@ -7,7 +7,6 @@ package clashiccore
 
 import std.collection.{ArrayList, HashMap}
 import std.fs
-import std.net.{UnixSocket, UnixSocketAddress}
 import std.sync.Mutex
 
 import mutsumi_base.common.context
@@ -23,7 +22,7 @@ import mutsumi_log.log
 import mutsumi_core.tunnel
 import mutsumi_core.tunnel.statistic
 import mutsumi_outbound.adapter.outboundgroup
-import clashic_adapter.kernel.{GatePolicy, KernelInstance}
+import clashic_adapter.kernel.{GatePolicy, KernelInstance, StartOptions}
 
 let maxFrame: Int64 = 64 * 1024 * 1024
 let hostPolicy = GatePolicy(onDevice: false)
@@ -38,21 +37,52 @@ let writeMux = Mutex()
 var logSub: Option<observable.Subscription<log.Event>> = None
 
 main(args: Array<String>): Unit {
+    if (args.size >= 2 && args[0] == "--standalone") {
+        runStandalone(args[1])
+        return
+    }
     if (args.size < 1) {
-        println("usage: clashic-core <unix-socket-path | tcp-port>")
+        println("usage: clashic-core <unix-socket-path | tcp-port> | --standalone <config.yaml>")
         return
     }
     let target = args[0]
-    let sock = UnixSocket(UnixSocketAddress(target))
-    try {
-        sock.connect()
+    let connOpt = connectIpc(target)
+    match (connOpt) {
+        case Some(conn) =>
+            loop(conn)
+            conn.Close()
+        case None =>
+            return
+    }
+}
+
+func runStandalone(configPath: String): Unit {
+    let raw = try {
+        fs.File.readFrom(configPath)
     } catch (e: Exception) {
-        println("clashic-core: connect ${target} failed: ${e.message}")
+        println("clashic-core: read config ${configPath} failed: ${e.message}")
         return
     }
-    let conn = mnet.UnixConn(sock, target)
-    loop(conn)
-    conn.Close()
+    let cleanRaw = if (raw.size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        raw[3..raw.size]
+    } else {
+        raw
+    }
+    let text = String.fromUtf8(cleanRaw)
+    let dir = fs.Path(configPath).parent.toString()
+    let home = if (dir.size > 0) { dir } else { "." }
+    let k = KernelInstance(home, hardenSandbox: true)
+    let policy = GatePolicy(onDevice: false, forceTunDisable: true)
+    let opts = StartOptions(forceTunDisable: true)
+    let receipt = k.start(text, policy, options: opts)
+    if (!receipt.Ok) {
+        println("clashic-core: start failed: ${receipt.Error}")
+        return
+    }
+    println("clashic-core: standalone started config=${configPath}")
+    while (true) {
+        sleep(Duration.second * 60)
+    }
 }
 
 func loop(conn: mnet.Conn): Unit {

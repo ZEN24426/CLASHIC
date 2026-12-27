@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLASHIC</title>
+<style>
+:root{
+  --canvas:#EEF3F6;--card:rgba(255,255,255,0.91);--card-solid:#FFFFFF;
+  --border:rgba(13,43,54,0.10);--text:#12242E;--secondary:#3E5663;--muted:#58707D;
+  --line:#D9E4E8;--brand:#006A78;--brand-on:#FFFFFF;--tint:#E2F2F5;
+  --hero-a:#0D3440;--hero-b:#0B5C68;--hero-border:rgba(182,240,247,0.22);
+  --shadow:0 10px 28px rgba(12,42,53,0.09);
+  --r-hero:28px;--r-card:24px;--r-inner:14px;--r-icon:12px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --canvas:#091116;--card:rgba(22,36,43,0.82);--card-solid:#15232A;
+    --border:rgba(255,255,255,0.15);--text:#EFF7FA;--secondary:#BDCDD4;--muted:#9BB0B9;
+    --line:#2E4049;--brand:#7FDCE7;--brand-on:#082930;--tint:#1E3640;
+    --hero-a:#0B2933;--hero-b:#0C4A54;--hero-border:rgba(135,221,231,0.24);
+    --shadow:0 12px 32px rgba(0,0,0,0.34);
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  background:radial-gradient(circle at 82% -6%,rgba(43,179,197,.18),transparent 42%),
+             radial-gradient(circle at 12% 18%,rgba(122,224,236,.14),transparent 36%),
+             var(--canvas);
+  color:var(--text);min-height:100vh;padding:16px 16px 88px;
+  -webkit-font-smoothing:antialiased;
+}
+.view{display:none;flex-direction:column;gap:14px}
+.view.active{display:flex}
+.hero{
+  position:relative;overflow:hidden;border-radius:var(--r-hero);
+  background:linear-gradient(122deg,var(--hero-a),var(--hero-b));
+  border:1px solid var(--hero-border);padding:20px;color:#F3FCFF;
+  box-shadow:var(--shadow);
+}
+.hero::before{
+  content:"";position:absolute;width:220px;height:220px;border-radius:50%;
+  background:rgba(41,177,193,.15);right:-60px;top:-70px;filter:blur(10px);
+}
+.hero-top{display:flex;justify-content:space-between;align-items:center;position:relative}
+.status-pill{display:flex;align-items:center;gap:8px;font-size:13px;color:#C9EFF4;font-weight:500}
+.dot{width:9px;height:9px;border-radius:50%;background:#A9E3EF;box-shadow:0 0 10px currentColor}
+.dot.on{background:#65E6B6;color:#65E6B6}
+.dot.err{background:#FFCD85;color:#FFCD85}
+.hero-title{font-size:26px;font-weight:700;margin-top:8px;position:relative}
+.hero-sub{font-size:13px;line-height:20px;color:#D9EFF4;margin-top:8px;position:relative}
+.hero-btn{
+  margin-top:16px;width:100%;height:46px;border:0;border-radius:var(--r-inner);
+  background:#F2FCFE;color:#0F3742;font-size:15px;font-weight:700;cursor:pointer;
+  position:relative;transition:transform .12s,opacity .12s;
+}
+.hero-btn:active{transform:scale(.985);opacity:.92}
+.card{
+  background:var(--card);border:1px solid var(--border);border-radius:var(--r-card);
+  padding:16px;box-shadow:var(--shadow);backdrop-filter:blur(14px);
+}
+.card-title{font-size:15px;font-weight:700;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}
+.muted{color:var(--muted);font-size:12px}
+.kv-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.kv{background:var(--tint);border-radius:var(--r-inner);padding:12px}
+.kv-label{font-size:11px;color:var(--muted);margin-bottom:4px}
+.kv-val{font-size:15px;font-weight:700;color:var(--text)}
+.group-hdr{font-size:13px;font-weight:700;color:var(--secondary);margin-bottom:8px;display:flex;justify-content:space-between}
+.node-list{display:flex;flex-direction:column;gap:8px}
+.node{
+  display:flex;justify-content:space-between;align-items:center;
+  padding:11px 13px;border-radius:var(--r-inner);background:var(--card-solid);
+  border:1px solid var(--border);cursor:pointer;font-size:13px;
+}
+.node.sel{border-color:var(--brand);background:var(--tint);font-weight:600}
+.badge{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--tint);color:var(--brand);font-weight:600}
+textarea{
+  width:100%;height:340px;border-radius:var(--r-inner);border:1px solid var(--border);
+  background:var(--card-solid);color:var(--text);padding:12px;font-family:Consolas,monospace;
+  font-size:12px;line-height:1.5;resize:vertical;outline:none;
+}
+textarea:focus{border-color:var(--brand)}
+.btn-row{display:flex;gap:10px;margin-top:12px}
+.btn{
+  flex:1;height:42px;border-radius:var(--r-inner);border:1px solid var(--border);
+  background:var(--card-solid);color:var(--text);font-size:13px;font-weight:600;cursor:pointer;
+}
+.btn.primary{background:var(--brand);color:var(--brand-on);border-color:transparent}
+.toast{
+  position:fixed;top:14px;left:50%;transform:translateX(-50%);
+  background:#0D3440;color:#F3FCFF;padding:8px 16px;border-radius:99px;
+  font-size:12px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:99;
+}
+.toast.show{opacity:1}
+.nav{
+  position:fixed;bottom:12px;left:50%;transform:translateX(-50%);
+  width:calc(100% - 28px);max-width:410px;height:52px;border-radius:26px;
+  background:var(--card);border:1px solid var(--border);box-shadow:var(--shadow);
+  backdrop-filter:blur(16px);display:flex;align-items:center;padding:4px;gap:4px;
+}
+.nav button{
+  flex:1;height:100%;border:0;border-radius:22px;background:transparent;
+  color:var(--secondary);font-size:13px;font-weight:600;cursor:pointer;
+}
+.nav button.active{background:var(--tint);color:var(--brand)}
+.row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--line);font-size:13px}
+.row:last-child{border-bottom:0}
+</style>
+</head>
+<body>
+<div class="toast" id="toast"></div>
+
+<section class="view active" id="v-home">
+  <div class="hero">
+    <div class="hero-top">
+      <div class="status-pill"><span class="dot" id="dot"></span><span id="statePill">mutsumi · Ready</span></div>
+      <span class="status-pill" id="verText">v-</span>
+    </div>
+    <div class="hero-title" id="heroTitle">系统代理已关闭</div>
+    <div class="hero-sub" id="heroSub">本地混合端口待命，点击下方按钮一键接管系统流量。</div>
+    <button class="hero-btn" id="toggleBtn" onclick="toggleProxy()">开启系统代理</button>
+  </div>
+  <div class="card">
+    <div class="card-title"><span>运行状态</span><span class="muted" id="modeBadge">DIRECT/RULE</span></div>
+    <div class="kv-grid">
+      <div class="kv"><div class="kv-label">Mixed 端口</div><div class="kv-val" id="mixedPort">-</div></div>
+      <div class="kv"><div class="kv-label">控制接口</div><div class="kv-val" id="ctrlAddr">-</div></div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-title"><span>快捷操作</span></div>
+    <div class="btn-row" style="margin-top:0">
+      <button class="btn" onclick="switchTab('nodes')">切换节点</button>
+      <button class="btn" onclick="switchTab('config')">编辑 YAML</button>
+      <button class="btn primary" onclick="reloadCfg()">重载配置</button>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="v-nodes">
+  <div class="card">
+    <div class="card-title"><span>策略组与节点</span><button class="btn" style="flex:0;padding:0 12px;height:30px" onclick="loadProxies()">刷新</button></div>
+    <div id="nodeGroups" class="node-list"><span class="muted">加载中…</span></div>
+  </div>
+</section>
+
+<section class="view" id="v-config">
+  <div class="card">
+    <div class="card-title"><span>订阅链接</span><span class="muted" id="subStatus">支持 http/https</span></div>
+    <input id="subUrl" type="url" placeholder="https://example.com/api/v1/client/subscribe?token=..."
+      style="width:100%;height:42px;border-radius:var(--r-inner);border:1px solid var(--border);background:var(--card-solid);color:var(--text);padding:0 12px;font-size:12px;outline:none;">
+    <div class="btn-row">
+      <button class="btn primary" id="subBtn" onclick="pullSubscribe()">拉取订阅</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-title"><span>配置 YAML</span><span class="muted">自动去 UTF-8 BOM</span></div>
+    <textarea id="yamlBox" spellcheck="false" placeholder="粘贴或编辑 Clash YAML 配置…"></textarea>
+    <div class="btn-row">
+      <button class="btn" onclick="loadConfig()">恢复当前</button>
+      <button class="btn primary" onclick="saveConfig()">保存并重载</button>
+    </div>
+  </div>
+</section>
+
+<section class="view" id="v-settings">
+  <div class="card">
+    <div class="card-title"><span>环境与关于</span></div>
+    <div class="row"><span>内核版本</span><span id="setVer" class="muted">-</span></div>
+    <div class="row"><span>系统代理状态</span><span id="setProxy" class="muted">-</span></div>
+    <div class="row"><span>托管方式</span><span class="muted">Job Object (零僵尸)</span></div>
+    <div class="row"><span>配置存储</span><span class="muted">data\config.yaml</span></div>
+  </div>
+</section>
+
+<nav class="nav">
+  <button class="active" data-tab="home" onclick="switchTab('home')">首页</button>
+  <button data-tab="nodes" onclick="switchTab('nodes')">节点</button>
+  <button data-tab="config" onclick="switchTab('config')">配置</button>
+  <button data-tab="settings" onclick="switchTab('settings')">设置</button>
+</nav>
+
+<script>
+let sysOn=false;
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2000)}
+function switchTab(id){
+  document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
+  document.getElementById('v-'+id).classList.add('active');
+  document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===id));
+  if(id==='nodes')loadProxies();
+  if(id==='config'){loadSubUrl();loadConfig();}
+}
+async function refreshStatus(){
+  try{
+    const s=await (await fetch('/api/sysproxy')).json();
+    sysOn=!!s.enabled;
+    document.getElementById('dot').className='dot '+(sysOn?'on':'');
+    document.getElementById('statePill').textContent='mutsumi · '+(sysOn?'Running':'Ready');
+    document.getElementById('heroTitle').textContent=sysOn?'系统代理运行中':'系统代理已关闭';
+    document.getElementById('heroSub').textContent=sysOn
+      ?('已接管 WinINET 代理至 127.0.0.1:'+(s.port||'-')+'（退出自动还原）。')
+      :'本地混合端口待命，点击下方按钮一键接管系统流量。';
+    document.getElementById('toggleBtn').textContent=sysOn?'关闭系统代理':'开启系统代理';
+    document.getElementById('mixedPort').textContent=s.port||'-';
+    document.getElementById('ctrlAddr').textContent=s.controller||'-';
+    document.getElementById('setProxy').textContent=sysOn?('已开启 (:'+s.port+')'):'已关闭';
+  }catch(e){
+    document.getElementById('dot').className='dot err';
+  }
+  try{
+    const v=await (await fetch('/api/core/version')).json();
+    const vs=v.version?('v'+v.version):'-';
+    document.getElementById('verText').textContent=vs;
+    document.getElementById('setVer').textContent=vs;
+  }catch(e){
+    document.getElementById('verText').textContent='offline';
+  }
+}
+async function toggleProxy(){
+  const res=await fetch('/api/sysproxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!sysOn})});
+  if(res.ok){toast(!sysOn?'已开启系统代理':'已关闭系统代理');await refreshStatus();}
+  else toast('代理切换失败');
+}
+async function loadSubUrl(){
+  try{
+    const s=await (await fetch('/api/subscribe')).json();
+    if(s.url)document.getElementById('subUrl').value=s.url;
+  }catch(e){}
+}
+async function pullSubscribe(){
+  const url=document.getElementById('subUrl').value.trim();
+  const st=document.getElementById('subStatus');
+  if(!url){toast('请输入订阅链接');return;}
+  st.textContent='拉取中…';
+  try{
+    const res=await (await fetch('/api/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})})).json();
+    if(res.ok){
+      st.textContent='已更新 '+res.bytes+' B';
+      toast('订阅拉取并重载成功');
+      await loadConfig();await loadProxies();await refreshStatus();
+    }else{
+      st.textContent='失败: '+(res.error||'unknown');
+      toast('拉取失败，原配置未改动');
+    }
+  }catch(e){
+    st.textContent='请求异常';
+    toast('请求异常');
+  }
+}
+async function loadConfig(){
+  const txt=await (await fetch('/api/config')).text();
+  document.getElementById('yamlBox').value=txt;
+}
+async function saveConfig(){
+  const txt=document.getElementById('yamlBox').value;
+  const res=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'text/plain; charset=utf-8'},body:txt});
+  if(res.ok){toast('配置已保存并重载');await refreshStatus();}
+  else toast('保存失败');
+}
+async function reloadCfg(){await loadConfig();await saveConfig();}
+async function loadProxies(){
+  const box=document.getElementById('nodeGroups');
+  try{
+    const data=await (await fetch('/api/core/proxies')).json();
+    const ps=data.proxies||{};
+    const groups=Object.keys(ps).filter(k=>Array.isArray(ps[k].all)&&ps[k].all.length>0);
+    if(!groups.length){box.innerHTML='<span class="muted">当前配置无策略组（仅内置 DIRECT / REJECT）。</span>';return;}
+    box.innerHTML='';
+    for(const g of groups){
+      const wrap=document.createElement('div');
+      const now=ps[g].now||'';
+      wrap.innerHTML='<div class="group-hdr"><span>'+g+'</span><span class="muted">'+now+'</span></div>';
+      const list=document.createElement('div');list.className='node-list';
+      for(const n of ps[g].all){
+        const el=document.createElement('div');el.className='node'+(n===now?' sel':'');
+        const h=ps[n]&&ps[n].history&&ps[n].history.length?ps[n].history[ps[n].history.length-1].delay:null;
+        el.innerHTML='<span>'+n+'</span><span class="badge">'+(h!==null?(h+' ms'):'测速')+'</span>';
+        el.onclick=async()=>{
+          await fetch('/api/core/proxies/'+encodeURIComponent(g),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:n})});
+          toast('已切换 '+g+' → '+n);loadProxies();
+        };
+        list.appendChild(el);
+      }
+      wrap.appendChild(list);box.appendChild(wrap);
+    }
+  }catch(e){box.innerHTML='<span class="muted">无法连接内核控制接口</span>';}
+}
+refreshStatus();setInterval(refreshStatus,5000);
+</script>
+</body>
+</html>

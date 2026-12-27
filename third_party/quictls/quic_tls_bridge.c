@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define QH_TLS_API __declspec(dllexport)
+#else
+#define QH_TLS_API __attribute__((visibility("default")))
+#endif
+
 typedef struct {
     uint32_t level;
     uint32_t dir;
@@ -107,7 +113,7 @@ static const OSSL_DISPATCH qtdis[] = {
     { 0, NULL }
 };
 
-void *qh_tls_new_client(const char *server_name, const char *alpn, int verify) {
+QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, int verify) {
     qh_tls *t = (qh_tls *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->ctx = SSL_CTX_new(TLS_client_method());
@@ -144,13 +150,44 @@ void *qh_tls_new_client(const char *server_name, const char *alpn, int verify) {
     return t;
 }
 
-int qh_tls_set_transport_params(void *handle, const unsigned char *params, size_t len) {
+QH_TLS_API void *qh_tls_new_server(const char *cert_file, const char *key_file, const char *alpn,
+                              const char *client_ca_file, int require_client_cert) {
+    (void)cert_file;
+    (void)key_file;
+    (void)alpn;
+    (void)client_ca_file;
+    (void)require_client_cert;
+    return NULL;
+}
+
+QH_TLS_API void *qh_tls_new_server_pem(const char *cert_pem, const char *key_pem, const char *alpn,
+                                  const char *client_ca_pem, int require_client_cert) {
+    (void)cert_pem;
+    (void)key_pem;
+    (void)alpn;
+    (void)client_ca_pem;
+    (void)require_client_cert;
+    return NULL;
+}
+
+QH_TLS_API int qh_tls_set_transport_params(void *handle, const unsigned char *params, size_t len) {
     qh_tls *t = (qh_tls *)handle;
     if (!t) return 0;
     return SSL_set_quic_tls_transport_params(t->ssl, params, len) == 1;
 }
 
-int qh_tls_handshake(void *handle) {
+QH_TLS_API int qh_tls_export_keying_material(void *handle, const unsigned char *label,
+                                             size_t label_len, const unsigned char *context,
+                                             size_t context_len, int use_context,
+                                             unsigned char *out, size_t out_len) {
+    qh_tls *t = (qh_tls *)handle;
+    if (!t || !t->ssl || !label || !out || out_len == 0) return 0;
+    return SSL_export_keying_material(
+        t->ssl, out, out_len, (const char *)label, label_len,
+        context, context_len, use_context ? 1 : 0) == 1;
+}
+
+QH_TLS_API int qh_tls_handshake(void *handle) {
     qh_tls *t = (qh_tls *)handle;
     if (!t) return -1;
     ERR_clear_error();
@@ -162,7 +199,7 @@ int qh_tls_handshake(void *handle) {
 }
 
 // Feed CRYPTO stream bytes (already reassembled in order) then drive handshake.
-int qh_tls_feed(void *handle, const unsigned char *data, size_t len) {
+QH_TLS_API int qh_tls_feed(void *handle, const unsigned char *data, size_t len) {
     qh_tls *t = (qh_tls *)handle;
     if (!t) return -1;
     if (t->in_off > 0) {
@@ -177,7 +214,7 @@ int qh_tls_feed(void *handle, const unsigned char *data, size_t len) {
 }
 
 // Copy pending handshake bytes into a caller-freed malloc buffer.
-int qh_tls_take_crypto(void *handle, unsigned char **out, size_t *out_len) {
+QH_TLS_API int qh_tls_take_crypto(void *handle, unsigned char **out, size_t *out_len) {
     qh_tls *t = (qh_tls *)handle;
     if (!t || !out || !out_len) return 0;
     *out = NULL; *out_len = 0;
@@ -190,8 +227,8 @@ int qh_tls_take_crypto(void *handle, unsigned char **out, size_t *out_len) {
     return 1;
 }
 
-int qh_tls_take_secret(void *handle, uint32_t *level, uint32_t *dir, unsigned char *secret,
-                       size_t cap, size_t *secret_len) {
+QH_TLS_API int qh_tls_take_secret(void *handle, uint32_t *level, uint32_t *dir, unsigned char *secret,
+                                 size_t cap, size_t *secret_len) {
     qh_tls *t = (qh_tls *)handle;
     if (!t || t->secret_count == 0) return 0;
     qh_secret *q = &t->secrets[0];
@@ -203,7 +240,7 @@ int qh_tls_take_secret(void *handle, uint32_t *level, uint32_t *dir, unsigned ch
     return 1;
 }
 
-int qh_tls_take_peer_params(void *handle, unsigned char **out, size_t *out_len) {
+QH_TLS_API int qh_tls_take_peer_params(void *handle, unsigned char **out, size_t *out_len) {
     qh_tls *t = (qh_tls *)handle;
     if (!t || !out || !out_len) return 0;
     *out = t->peer_params; *out_len = t->peer_params_len;
@@ -211,11 +248,11 @@ int qh_tls_take_peer_params(void *handle, unsigned char **out, size_t *out_len) 
     return 1;
 }
 
-int qh_tls_is_done(void *handle) { return handle ? ((qh_tls *)handle)->done : 0; }
-int qh_tls_alert_code(void *handle) { return handle ? ((qh_tls *)handle)->alert : 0; }
-void qh_tls_free_crypto(unsigned char *p) { free(p); }
+QH_TLS_API int qh_tls_is_done(void *handle) { return handle ? ((qh_tls *)handle)->done : 0; }
+QH_TLS_API int qh_tls_alert_code(void *handle) { return handle ? ((qh_tls *)handle)->alert : 0; }
+QH_TLS_API void qh_tls_free_crypto(unsigned char *p) { free(p); }
 
-void qh_tls_free(void *handle) {
+QH_TLS_API void qh_tls_free(void *handle) {
     qh_tls *t = (qh_tls *)handle;
     if (!t) return;
     if (t->ssl) SSL_free(t->ssl);
@@ -223,7 +260,7 @@ void qh_tls_free(void *handle) {
     free(t->in); free(t->out); free(t->peer_params); free(t);
 }
 
-const char *qh_tls_last_error(void) {
+QH_TLS_API const char *qh_tls_last_error(void) {
     static __thread char buf[256];
     unsigned long e = ERR_get_error();
     if (e == 0) return "";
