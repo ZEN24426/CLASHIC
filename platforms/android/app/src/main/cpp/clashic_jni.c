@@ -171,10 +171,28 @@ static int ensure_mutsumi_loaded_locked(void) {
         }
         int loadRet = loadInit("libmutsumi.so");
         if (loadRet != 0) {
-            const char *err = dlerror();
-            set_last_init_error("LoadCJLibraryWithInit(libmutsumi.so) failed: ret=%d dlerror=%s",
-                                loadRet, err ? err : "none");
-            return 0;
+            const char *err1 = dlerror();
+            char err1_copy[192];
+            snprintf(err1_copy, sizeof(err1_copy), "%s", err1 ? err1 : "none");
+            int loadRet2 = -9999;
+            if (g_native_lib_dir[0] != '\0') {
+                char full[768];
+                snprintf(full, sizeof(full), "%s/libmutsumi.so", g_native_lib_dir);
+                dlerror();
+                loadRet2 = loadInit(full);
+            }
+            if (loadRet2 != 0) {
+                char probe_err[320];
+                probe_err[0] = '\0';
+                void *probe = dlopen_with_fallback("libmutsumi.so", probe_err, sizeof(probe_err));
+                if (probe != NULL) {
+                    dlclose(probe);
+                    snprintf(probe_err, sizeof(probe_err), "dlopen succeeded (unexpected LoadCJLibraryWithInit failure)");
+                }
+                set_last_init_error("LoadCJLibraryWithInit(libmutsumi.so) failed: ret1=%d dlerr1=%s | ret2(full)=%d | probe=%s",
+                                    loadRet, err1_copy, loadRet2, probe_err);
+                return 0;
+            }
         }
         g_rt_ready = 1;
     }
