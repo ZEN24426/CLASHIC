@@ -45,6 +45,7 @@ class ClashicVpnService : VpnService() {
         val repo = ClashicCoreRepository.get(applicationContext)
         when (intent?.action) {
             ACTION_STOP -> {
+                epochSeq.incrementAndGet()
                 worker.execute {
                     stopVpn()
                     stopSelf()
@@ -67,10 +68,22 @@ class ClashicVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
                 repo.setStartingState(true)
-                worker.execute { startVpn() }
+                val myEpoch = epochSeq.incrementAndGet()
+                worker.execute { startVpn(myEpoch) }
                 return START_STICKY
             }
         }
+    }
+
+    override fun onRevoke() {
+        epochSeq.incrementAndGet()
+        val repo = ClashicCoreRepository.get(applicationContext)
+        worker.execute {
+            stopVpn()
+            repo.setNotice("VPN 权限已被系统或其他应用收回")
+            stopSelf()
+        }
+        super.onRevoke()
     }
 
     private fun enterForeground(text: String): Boolean {
@@ -92,13 +105,18 @@ class ClashicVpnService : VpnService() {
         }
     }
 
-    private fun startVpn() {
+    private fun isEpochCurrent(epoch: Long): Boolean = epochSeq.get() == epoch
+
+    private fun startVpn(epoch: Long) {
         val repo = ClashicCoreRepository.get(applicationContext)
+        if (!isEpochCurrent(epoch)) {
+            repo.setStartingState(false)
+            return
+        }
         ClashicNative.protectCallback = { fd -> protect(fd) }
 
         val yamlBytes = repo.prepareYamlBytes()
         val mixedPort = repo.mixedPort.value
-        val epoch = epochSeq.incrementAndGet()
 
         if (sessionId <= 0L) {
             sessionId = try {
@@ -122,6 +140,12 @@ class ClashicVpnService : VpnService() {
             return
         }
 
+        if (!isEpochCurrent(epoch)) {
+            stopVpn()
+            stopSelf()
+            return
+        }
+
         // Seed host DNS before starting core (Android has no /etc/resolv.conf)
         syncSystemDns()
 
@@ -135,8 +159,15 @@ class ClashicVpnService : VpnService() {
             return
         }
 
+        if (!isEpochCurrent(epoch)) {
+            stopVpn()
+            stopSelf()
+            return
+        }
+
         try {
             tunPfd?.close()
+            // Do NOT call setBlocking(false): mutsumi's FdTun.rawRead does not handle EAGAIN/EWOULDBLOCK.
             val builder = Builder()
                 .setSession("CLASHIC")
                 .addAddress("172.19.0.1", 30)
@@ -144,6 +175,19 @@ class ClashicVpnService : VpnService() {
                 .addDnsServer("172.19.0.2")
                 .setMtu(1500)
                 .addDisallowedApplication(packageName)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            if (repo.ipv6.value) {
+                try {
+                    builder.addAddress("fdfe:dcba:9876::1", 126)
+                    builder.addRoute("::", 0)
+                } catch (e: Throwable) {
+                    Log.w("CLASHIC", "IPv6 TUN config rejected, falling back to IPv4 only: ${e.message}")
+                }
+            }
 
             val established = builder.establish()
             if (established == null) {
@@ -153,6 +197,14 @@ class ClashicVpnService : VpnService() {
                 stopSelf()
                 return
             }
+
+            // Re-validate epoch before handing fd to native core so stale fds are discarded immediately.
+            if (!isEpochCurrent(epoch)) {
+                runCatching { established.close() }
+                repo.setStartingState(false)
+                return
+            }
+
             tunPfd = established
             val tunRc = ClashicNative.nativeAttachTunFd(sessionId, established.fd, 1500, epoch)
             if (tunRc != 0) {
@@ -172,6 +224,12 @@ class ClashicVpnService : VpnService() {
             return
         }
 
+        if (!isEpochCurrent(epoch)) {
+            stopVpn()
+            stopSelf()
+            return
+        }
+
         registerNetworkCallback()
         isRunning = true
         repo.setError("")
@@ -179,6 +237,7 @@ class ClashicVpnService : VpnService() {
         repo.setNotice("连接已建立，正在同步控制面 (${repo.controllerAddr.value})…")
         updateNotification("运行中 · 端口 $mixedPort")
         repo.refreshWithBackoff()
+        repo.startTelemetry()
     }
 
     private fun reloadCore() {
@@ -203,6 +262,8 @@ class ClashicVpnService : VpnService() {
 
     private fun stopVpn() {
         unregisterNetworkCallback()
+        val repo = ClashicCoreRepository.get(applicationContext)
+        repo.stopTelemetry()
         val id = sessionId
         if (id > 0L) {
             runCatching { ClashicNative.nativeStop(id, epochSeq.incrementAndGet(), 2000) }
@@ -214,7 +275,6 @@ class ClashicVpnService : VpnService() {
 
         ClashicNative.protectCallback = null
         isRunning = false
-        val repo = ClashicCoreRepository.get(applicationContext)
         repo.setStartingState(false)
         repo.setRunningState(false)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -268,17 +328,27 @@ class ClashicVpnService : VpnService() {
         val nm = getSystemService(NotificationManager::class.java)
         val ch = NotificationChannel(CHANNEL_ID, "CLASHIC VPN", NotificationManager.IMPORTANCE_LOW)
         nm.createNotificationChannel(ch)
-        val pi = PendingIntent.getActivity(
+        val openPi = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val stopIntent = Intent(this, ClashicVpnService::class.java).apply { action = ACTION_STOP }
+        val stopPi = PendingIntent.getService(
+            this, 1, stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("CLASHIC")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentIntent(pi)
+            .setContentIntent(openPi)
             .setOngoing(true)
-            .build()
+            .setOnlyAlertOnce(true)
+            .addAction(Notification.Action.Builder(null, "停止", stopPi).build())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
     }
 
     private fun updateNotification(text: String) {
@@ -289,6 +359,7 @@ class ClashicVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        epochSeq.incrementAndGet()
         worker.execute {
             stopVpn()
             val id = sessionId

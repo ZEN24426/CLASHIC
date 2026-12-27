@@ -19,10 +19,13 @@ import com.clashic.android.ui.ClashicTheme
 class MainActivity : ComponentActivity() {
 
     private val notifGrantedState = mutableStateOf(true)
+    @Volatile
+    private var pendingStart = false
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
+        pendingStart = false
         val repo = ClashicCoreRepository.get(applicationContext)
         if (res.resultCode == Activity.RESULT_OK) {
             repo.setError("")
@@ -61,6 +64,7 @@ class MainActivity : ComponentActivity() {
                         if (enable) {
                             requestStartVpn()
                         } else {
+                            pendingStart = false
                             sendVpnAction(ClashicVpnService.ACTION_STOP)
                         }
                     },
@@ -84,6 +88,11 @@ class MainActivity : ComponentActivity() {
         refreshNotificationPermissionState()
     }
 
+    override fun onDestroy() {
+        pendingStart = false
+        super.onDestroy()
+    }
+
     private fun refreshNotificationPermissionState() {
         notifGrantedState.value = if (Build.VERSION.SDK_INT >= 33) {
             ContextCompat.checkSelfPermission(
@@ -96,18 +105,21 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Single entry point for starting VPN.
+     * Single entry point for starting VPN with debounce guard.
      * Strictly requests VpnService.prepare() alone so system/HyperOS never swallows the dialog.
      */
     private fun requestStartVpn() {
+        if (pendingStart || ClashicVpnService.isRunning) return
         val repo = ClashicCoreRepository.get(applicationContext)
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
+            pendingStart = true
             repo.setStartingState(true)
             repo.setError("")
             try {
                 vpnPermissionLauncher.launch(prepareIntent)
             } catch (e: Throwable) {
+                pendingStart = false
                 repo.setStartingState(false)
                 repo.setError("拉起系统 VPN 授权失败: ${e.javaClass.simpleName}: ${e.message}")
             }
@@ -141,6 +153,7 @@ class MainActivity : ComponentActivity() {
                 startService(intent)
             }
         } catch (e: Throwable) {
+            pendingStart = false
             repo.setStartingState(false)
             repo.setError("发送服务指令失败 ($action): ${e.javaClass.simpleName}: ${e.message}")
         }

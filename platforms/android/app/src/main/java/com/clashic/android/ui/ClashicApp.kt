@@ -382,17 +382,27 @@ fun ClashicApp(
 }
 
 @Composable
-private fun ErrorBannerCard(error: String) {
+private fun ErrorBannerCard(error: String, onClick: (() -> Unit)? = null) {
     if (error.isEmpty()) return
+    val baseModifier = Modifier.fillMaxWidth()
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = if (onClick != null) baseModifier.clickable { onClick() } else baseModifier,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.errorContainer,
             contentColor = MaterialTheme.colorScheme.onErrorContainer
         )
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("错误 / 诊断", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("错误 / 诊断", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                if (onClick != null) {
+                    Text("查看详情", style = MaterialTheme.typography.labelSmall)
+                }
+            }
             Text(error, style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -416,6 +426,24 @@ private fun NoticeBannerCard(notice: String) {
     }
 }
 
+private fun formatRate(bytesPerSec: Long): String {
+    if (bytesPerSec <= 0L) return "0 B/s"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytesPerSec >= gb -> String.format(Locale.US, "%.2f GB/s", bytesPerSec / gb)
+        bytesPerSec >= mb -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / mb)
+        bytesPerSec >= kb -> String.format(Locale.US, "%.1f KB/s", bytesPerSec / kb)
+        else -> "$bytesPerSec B/s"
+    }
+}
+
+private fun formatMemoryMb(bytes: Long): String {
+    if (bytes <= 0L) return "—"
+    return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
 @Composable
 private fun HomeTab(
     repo: ClashicCoreRepository,
@@ -424,16 +452,15 @@ private fun HomeTab(
 ) {
     val running by repo.running.collectAsStateWithLifecycle()
     val starting by repo.starting.collectAsStateWithLifecycle()
-    val ver by repo.coreVersion.collectAsStateWithLifecycle()
-    val port by repo.mixedPort.collectAsStateWithLifecycle()
-    val ctrl by repo.controllerAddr.collectAsStateWithLifecycle()
-    val mode by repo.mode.collectAsStateWithLifecycle()
-    val gen by repo.testGeneration.collectAsStateWithLifecycle()
+    val coreVer by repo.coreVersion.collectAsStateWithLifecycle()
+    val currentIp by repo.currentIp.collectAsStateWithLifecycle()
+    val upBps by repo.upBps.collectAsStateWithLifecycle()
+    val downBps by repo.downBps.collectAsStateWithLifecycle()
+    val rssBytes by repo.memoryRssBytes.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
-    val profiles by repo.profiles.collectAsStateWithLifecycle()
-    val activeId by repo.activeProfileId.collectAsStateWithLifecycle()
-    val activeProfileName = profiles.firstOrNull { it.id == activeId }?.name ?: "默认配置"
+
+    LaunchedEffect(Unit) { repo.refreshLocalMetrics() }
 
     Column(
         modifier = Modifier
@@ -442,6 +469,7 @@ private fun HomeTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Card 1: Core switch + Current IP + 4 component versions
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.elevatedCardColors(
@@ -451,22 +479,24 @@ private fun HomeTab(
         ) {
             Column(
                 modifier = Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("CLASHIC", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                         Text(
                             text = when {
-                                running -> "VPN 已连接 · TUN 直连"
+                                running -> "已连接 · IP $currentIp"
                                 starting -> "正在授权/启动 VPN…"
-                                else -> "未连接"
+                                else -> "未连接 · $currentIp"
                             },
-                            style = MaterialTheme.typography.bodyMedium
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Switch(
@@ -475,48 +505,86 @@ private fun HomeTab(
                         onCheckedChange = { onToggleVpn(it) }
                     )
                 }
-                Text(
-                    text = "配置：$activeProfileName · 端口 $port · 模式 ${mode.uppercase()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+
+                HorizontalDivider(
+                    color = (if (running) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+                        .copy(alpha = 0.16f)
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VersionChip(Modifier.weight(1f), "CLASHIC", repo.appVersion)
+                    VersionChip(Modifier.weight(1f), "mutsumi", coreVer)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VersionChip(Modifier.weight(1f), "mortis", "$coreVer (内置)")
+                    VersionChip(Modifier.weight(1f), "raana", "$coreVer (内置)")
+                }
             }
         }
 
-        ErrorBannerCard(err)
-        if (err.isEmpty()) {
+        // Conditional compact diagnostic banner (click -> KernelDiagnostics)
+        ErrorBannerCard(error = err, onClick = onOpenDiagnostics)
+        if (err.isEmpty() && notice.isNotEmpty()) {
             NoticeBannerCard(notice)
         }
 
+        // Card 2: Real-time Upload / Download Speed
         SectionCard {
-            Text("运行状态与架构", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text("实时速率", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatusTile(Modifier.weight(1f), "数据面内核", ver)
-                StatusTile(Modifier.weight(1f), "控制面 / 端口", "$port / ${ctrl.substringAfterLast(':')}")
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                StatusTile(
-                    Modifier.weight(1f),
-                    "VPN 状态",
-                    when {
-                        running -> "运行中"
-                        starting -> "启动中"
-                        else -> "待机"
-                    }
-                )
-                StatusTile(Modifier.weight(1f), "模式 / 测速代际", "${mode.uppercase()} · #$gen")
-            }
-            Spacer(Modifier.height(10.dp))
-            OutlinedButton(
-                onClick = onOpenDiagnostics,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("查看内核诊断与原生日志")
+                StatusTile(Modifier.weight(1f), "上传", formatRate(if (running) upBps else 0L))
+                StatusTile(Modifier.weight(1f), "下载", formatRate(if (running) downBps else 0L))
             }
         }
+
+        // Card 3: Real Process RSS Memory Usage
+        SectionCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("内存占用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "进程 RSS（/proc/self/statm）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = formatMemoryMb(rssBytes),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VersionChip(modifier: Modifier, name: String, version: String) {
+    Column(modifier = modifier) {
+        Text(
+            text = name,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = version,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -587,48 +655,32 @@ private fun NodesTab(repo: ClashicCoreRepository) {
                 }
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(activeGroup.all) { nodeName ->
-                    val selected = nodeName == activeGroup.now
-                    val d = delays[nodeName]
-                    val delayColor = when {
-                        d == null -> MaterialTheme.colorScheme.onSurfaceVariant
-                        d < 150 -> Color(0xFF2E7D32)
-                        d < 350 -> Color(0xFFEF6C00)
-                        else -> MaterialTheme.colorScheme.error
-                    }
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { scope.launch { repo.selectProxy(activeGroup.name, nodeName) } },
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (selected) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                            }
-                        )
-                    ) {
-                        ListItem(
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            headlineContent = {
-                                Text(nodeName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            },
-                            supportingContent = {
-                                val t = types[nodeName].orEmpty()
-                                if (t.isNotEmpty()) Text(t)
-                            },
-                            trailingContent = {
-                                Text(
-                                    text = if (d != null) "${d} ms" else "—",
-                                    color = delayColor,
-                                    fontWeight = FontWeight.Medium
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val columns = if (maxWidth >= 560.dp) 2 else 1
+                val rows = activeGroup.all.chunked(columns)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(rows) { rowNodes ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowNodes.forEach { nodeName ->
+                                NodeSlimCard(
+                                    modifier = Modifier.weight(1f),
+                                    nodeName = nodeName,
+                                    nodeType = types[nodeName].orEmpty(),
+                                    delayMs = delays[nodeName],
+                                    selected = nodeName == activeGroup.now,
+                                    onClick = { scope.launch { repo.selectProxy(activeGroup.name, nodeName) } }
                                 )
                             }
-                        )
+                            if (rowNodes.size < columns) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
                     }
                 }
             }
@@ -645,6 +697,64 @@ private fun NodesTab(repo: ClashicCoreRepository) {
                 OutlinedButton(onClick = { repo.refreshAll() }) { Text("重新拉取策略组") }
             }
         }
+    }
+}
+
+@Composable
+private fun NodeSlimCard(
+    modifier: Modifier,
+    nodeName: String,
+    nodeType: String,
+    delayMs: Int?,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val delayColor = when {
+        delayMs == null -> MaterialTheme.colorScheme.onSurfaceVariant
+        delayMs < 150 -> Color(0xFF2E7D32)
+        delayMs < 350 -> Color(0xFFEF6C00)
+        else -> MaterialTheme.colorScheme.error
+    }
+    Card(
+        modifier = modifier.clickable { onClick() },
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            }
+        )
+    ) {
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            headlineContent = {
+                Text(
+                    text = nodeName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            supportingContent = if (nodeType.isNotEmpty()) {
+                {
+                    Text(
+                        text = nodeType,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else null,
+            trailingContent = {
+                Text(
+                    text = if (delayMs != null) "${delayMs} ms" else "—",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = delayColor,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        )
     }
 }
 

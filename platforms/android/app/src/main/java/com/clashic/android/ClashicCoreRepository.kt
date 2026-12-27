@@ -1,6 +1,9 @@
 package com.clashic.android
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.system.Os
+import android.system.OsConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
@@ -8,10 +11,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ProxyNodeItem(val name: String, val type: String, val delayMs: Int?)
 
@@ -60,10 +65,19 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     private val profilesMetaFile = File(appCtx.filesDir, "profiles.json")
     private val profilesDir = File(appCtx.filesDir, "profiles").apply { mkdirs() }
     private val refreshExecutor = Executors.newSingleThreadExecutor()
+    private val telemetryRunning = AtomicBoolean(false)
+    @Volatile
+    private var trafficThread: Thread? = null
+    @Volatile
+    private var metricsThread: Thread? = null
+
+    val appVersion: String = runCatching {
+        appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName ?: "0.1.0-mvp"
+    }.getOrDefault("0.1.0-mvp")
 
     val running = MutableStateFlow(false)
     val starting = MutableStateFlow(false)
-    val coreVersion = MutableStateFlow("mutsumi 1.0.0")
+    val coreVersion = MutableStateFlow("1.0.0")
     val mixedPort = MutableStateFlow(17890)
     val controllerAddr = MutableStateFlow(DEFAULT_CONTROLLER)
     val controllerSecret = MutableStateFlow("")
@@ -82,9 +96,14 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val statusNotice = MutableStateFlow("")
     val diagSummary = MutableStateFlow("")
     val testGeneration = MutableStateFlow(0)
+    val currentIp = MutableStateFlow("未连接")
+    val upBps = MutableStateFlow(0L)
+    val downBps = MutableStateFlow(0L)
+    val memoryRssBytes = MutableStateFlow(0L)
 
     init {
         loadOrMigrateProfiles()
+        refreshLocalMetrics()
     }
 
     fun setRunningState(on: Boolean) {
@@ -469,6 +488,100 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
 
     private fun apiUrl(path: String): String = "http://${controllerAddr.value}$path"
 
+    fun refreshLocalMetrics() {
+        runCatching {
+            val statm = File("/proc/self/statm").readText().trim().split(Regex("\\s+"))
+            if (statm.size >= 2) {
+                val rssPages = statm[1].toLongOrNull() ?: 0L
+                val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
+                if (rssPages > 0L && pageSize > 0L) {
+                    memoryRssBytes.value = rssPages * pageSize
+                }
+            }
+        }
+        runCatching {
+            val cm = appCtx.getSystemService(ConnectivityManager::class.java)
+            val lp = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+            val addr = lp?.linkAddresses
+                ?.map { it.address }
+                ?.firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+                ?: lp?.linkAddresses?.map { it.address }?.firstOrNull { !it.isLoopbackAddress }
+            currentIp.value = addr?.hostAddress ?: if (running.value) "已连接（未获取到接口 IP）" else "未连接"
+        }
+    }
+
+    fun startTelemetry() {
+        if (!telemetryRunning.compareAndSet(false, true)) return
+        trafficThread = Thread {
+            while (telemetryRunning.get()) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(apiUrl("/traffic")).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 2500
+                        readTimeout = 5000
+                        applyAuthHeader(this)
+                    }
+                    if (conn.responseCode in 200..299) {
+                        conn.inputStream.bufferedReader().use { reader ->
+                            var line: String?
+                            while (telemetryRunning.get()) {
+                                line = reader.readLine() ?: break
+                                val trimmed = line!!.trim()
+                                if (trimmed.isEmpty()) continue
+                                runCatching {
+                                    val o = JSONObject(trimmed)
+                                    upBps.value = o.optLong("up", 0L).coerceAtLeast(0L)
+                                    downBps.value = o.optLong("down", 0L).coerceAtLeast(0L)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Retry silently while running; primary control plane errors surface via refreshAll.
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+                if (telemetryRunning.get()) {
+                    try {
+                        Thread.sleep(1000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }.apply {
+            name = "clashic-traffic"
+            isDaemon = true
+            start()
+        }
+
+        metricsThread = Thread {
+            while (telemetryRunning.get()) {
+                refreshLocalMetrics()
+                try {
+                    Thread.sleep(2000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.apply {
+            name = "clashic-metrics"
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stopTelemetry() {
+        telemetryRunning.set(false)
+        trafficThread?.interrupt()
+        metricsThread?.interrupt()
+        trafficThread = null
+        metricsThread = null
+        upBps.value = 0L
+        downBps.value = 0L
+        refreshLocalMetrics()
+    }
+
     fun refreshWithBackoff() {
         refreshExecutor.execute {
             val delaysMs = longArrayOf(200L, 500L, 1000L, 2000L)
@@ -489,6 +602,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
 
     fun refreshAll() {
         refreshExecutor.execute {
+            refreshLocalMetrics()
             refreshAllBlocking(reportErrors = running.value)
         }
     }
@@ -498,7 +612,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         if (verRes.body != null) {
             runCatching {
                 val o = JSONObject(verRes.body)
-                coreVersion.value = "mutsumi ${o.optString("version", "1.0.0")}"
+                coreVersion.value = o.optString("version", "1.0.0").ifBlank { "1.0.0" }
             }.onFailure {
                 diagSummary.value = "解析 /version 失败: ${it.message}"
             }
