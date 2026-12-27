@@ -156,6 +156,7 @@ static int ensure_mutsumi_loaded_locked(void) {
         typedef int (*InitFn)(const void *);
         typedef int (*LoadInitFn)(const char *);
         if (getenv("cjHeapSize") == NULL) setenv("cjHeapSize", "512mb", 1);
+        if (getenv("cjStackSize") == NULL) setenv("cjStackSize", "512kb", 1);
         InitFn init = (InitFn)dlsym(rt, "InitCJRuntime");
         LoadInitFn loadInit = (LoadInitFn)dlsym(rt, "LoadCJLibraryWithInit");
         if (init == NULL || loadInit == NULL) {
@@ -164,6 +165,7 @@ static int ensure_mutsumi_loaded_locked(void) {
             return 0;
         }
         static unsigned char param[4096];
+        memset(param, 0, sizeof(param));
         int ret = init(param);
         if (ret != 0) {
             set_last_init_error("InitCJRuntime failed: ret=%d", ret);

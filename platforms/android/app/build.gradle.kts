@@ -1,3 +1,8 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -15,6 +20,20 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-mvp"
+
+        val buildTag = System.getenv("CLASHIC_BUILD_TAG")?.takeIf { it.isNotBlank() } ?: runCatching {
+            val proc = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+                .directory(rootProject.projectDir)
+                .redirectErrorStream(true)
+                .start()
+            val hash = proc.inputStream.bufferedReader().readText().trim().ifEmpty { "nogit" }
+            proc.waitFor()
+            val ts = SimpleDateFormat("yyyyMMdd-HHmm'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date())
+            "$hash-$ts"
+        }.getOrDefault("unknown")
+        buildConfigField("String", "CLASHIC_BUILD_TAG", "\"$buildTag\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -42,6 +61,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     externalNativeBuild {

@@ -1169,7 +1169,7 @@ private fun KernelDiagnosticsScreen(
 
     fun copyAllDiagnostics() {
         val text = buildString {
-            appendLine("=== CLASHIC Diagnostics ===")
+            appendLine("=== CLASHIC Diagnostics [${com.clashic.android.BuildConfig.CLASHIC_BUILD_TAG}] ===")
             appendLine("VPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})")
             appendLine("内核: $ver | 端口: $port | 控制面: $ctrl")
             appendLine("内存 ($memSource): PrivateDirty=${formatMemoryMb(privateDirtyBytes)} | PSS=${formatMemoryMb(pssBytes)} | VmRSS=${formatMemoryMb(rssBytes)} | Kernel=${formatMemoryMb(kernelMemBytes)}")
@@ -1222,6 +1222,11 @@ private fun KernelDiagnosticsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Text(
+                text = "构建指纹: ${com.clashic.android.BuildConfig.CLASHIC_BUILD_TAG}",
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.primary
+            )
             SectionCard {
                 Text("上次崩溃与退出记录（黑匣子）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
