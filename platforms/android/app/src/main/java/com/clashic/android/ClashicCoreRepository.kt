@@ -2,6 +2,7 @@ package com.clashic.android
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.Debug
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
@@ -75,6 +76,8 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     private var trafficThread: Thread? = null
     @Volatile
     private var metricsThread: Thread? = null
+    @Volatile
+    private var kernelMemoryThread: Thread? = null
 
     val appVersion: String = runCatching {
         appCtx.packageManager.getPackageInfo(appCtx.packageName, 0).versionName ?: "0.1.0-mvp"
@@ -108,7 +111,11 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val currentIp = MutableStateFlow("未连接")
     val upBps = MutableStateFlow(0L)
     val downBps = MutableStateFlow(0L)
+    val privateDirtyBytes = MutableStateFlow(0L)
+    val pssBytes = MutableStateFlow(0L)
     val memoryRssBytes = MutableStateFlow(0L)
+    val kernelMemoryBytes = MutableStateFlow(0L)
+    val memorySource = MutableStateFlow("smaps_rollup")
     val startupTrace = MutableStateFlow<List<String>>(emptyList())
 
     init {
@@ -522,13 +529,50 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     private fun apiUrl(path: String): String = "http://${controllerAddr.value}$path"
 
     fun refreshLocalMetrics() {
+        var gotRollup = false
         runCatching {
-            val statm = File("/proc/self/statm").readText().trim().split(Regex("\\s+"))
-            if (statm.size >= 2) {
-                val rssPages = statm[1].toLongOrNull() ?: 0L
-                val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
-                if (rssPages > 0L && pageSize > 0L) {
-                    memoryRssBytes.value = rssPages * pageSize
+            val f = File("/proc/self/smaps_rollup")
+            if (f.exists() && f.canRead()) {
+                var privateDirtyKb = 0L
+                var pssKb = 0L
+                var rssKb = 0L
+                f.forEachLine { line ->
+                    when {
+                        line.startsWith("Private_Dirty:") ->
+                            privateDirtyKb = line.substringAfter(":").trim().substringBefore(" ").toLongOrNull() ?: privateDirtyKb
+                        line.startsWith("Pss:") ->
+                            pssKb = line.substringAfter(":").trim().substringBefore(" ").toLongOrNull() ?: pssKb
+                        line.startsWith("Rss:") ->
+                            rssKb = line.substringAfter(":").trim().substringBefore(" ").toLongOrNull() ?: rssKb
+                    }
+                }
+                if (privateDirtyKb > 0L || pssKb > 0L || rssKb > 0L) {
+                    privateDirtyBytes.value = privateDirtyKb * 1024L
+                    pssBytes.value = pssKb * 1024L
+                    if (rssKb > 0L) memoryRssBytes.value = rssKb * 1024L
+                    memorySource.value = "smaps_rollup"
+                    gotRollup = true
+                }
+            }
+        }
+        if (!gotRollup) {
+            runCatching {
+                val mi = Debug.MemoryInfo()
+                Debug.getMemoryInfo(mi)
+                privateDirtyBytes.value = mi.totalPrivateDirty.toLong() * 1024L
+                pssBytes.value = mi.totalPss.toLong() * 1024L
+                memorySource.value = "Debug.MemoryInfo"
+            }
+        }
+        if (memoryRssBytes.value <= 0L) {
+            runCatching {
+                val statm = File("/proc/self/statm").readText().trim().split(Regex("\\s+"))
+                if (statm.size >= 2) {
+                    val rssPages = statm[1].toLongOrNull() ?: 0L
+                    val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
+                    if (rssPages > 0L && pageSize > 0L) {
+                        memoryRssBytes.value = rssPages * pageSize
+                    }
                 }
             }
         }
@@ -588,6 +632,51 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
             start()
         }
 
+        kernelMemoryThread = Thread {
+            while (telemetryRunning.get()) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(apiUrl("/memory")).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 2500
+                        readTimeout = 5000
+                        applyAuthHeader(this)
+                    }
+                    if (conn.responseCode in 200..299) {
+                        conn.inputStream.bufferedReader().use { reader ->
+                            var line: String?
+                            while (telemetryRunning.get()) {
+                                line = reader.readLine() ?: break
+                                val trimmed = line!!.trim()
+                                if (trimmed.isEmpty()) continue
+                                runCatching {
+                                    val o = JSONObject(trimmed)
+                                    val inuse = o.optLong("inuse", 0L)
+                                    if (inuse > 0L) {
+                                        kernelMemoryBytes.value = inuse
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Keep last known or fall back to privateDirty on UI.
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+                if (telemetryRunning.get()) {
+                    try {
+                        Thread.sleep(1500L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }.apply {
+            name = "clashic-kmem"
+            isDaemon = true
+            start()
+        }
+
         metricsThread = Thread {
             while (telemetryRunning.get()) {
                 refreshLocalMetrics()
@@ -607,11 +696,14 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     fun stopTelemetry() {
         telemetryRunning.set(false)
         trafficThread?.interrupt()
+        kernelMemoryThread?.interrupt()
         metricsThread?.interrupt()
         trafficThread = null
+        kernelMemoryThread = null
         metricsThread = null
         upBps.value = 0L
         downBps.value = 0L
+        kernelMemoryBytes.value = 0L
         refreshLocalMetrics()
     }
 

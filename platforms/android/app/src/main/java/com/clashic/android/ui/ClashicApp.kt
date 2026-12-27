@@ -458,7 +458,10 @@ private fun HomeTab(
     val currentIp by repo.currentIp.collectAsStateWithLifecycle()
     val upBps by repo.upBps.collectAsStateWithLifecycle()
     val downBps by repo.downBps.collectAsStateWithLifecycle()
-    val rssBytes by repo.memoryRssBytes.collectAsStateWithLifecycle()
+    val privateDirtyBytes by repo.privateDirtyBytes.collectAsStateWithLifecycle()
+    val pssBytes by repo.pssBytes.collectAsStateWithLifecycle()
+    val kernelMemBytes by repo.kernelMemoryBytes.collectAsStateWithLifecycle()
+    val memSource by repo.memorySource.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
 
@@ -546,23 +549,38 @@ private fun HomeTab(
             }
         }
 
-        // Card 3: Real Process RSS Memory Usage
+        // Card 3: Real Kernel Memory / Exclusive Process Private Memory
+        val displayMemBytes = when {
+            running && kernelMemBytes > 0L -> kernelMemBytes
+            privateDirtyBytes > 0L -> privateDirtyBytes
+            else -> pssBytes
+        }
+        val memLabel = when {
+            running && kernelMemBytes > 0L ->
+                "内核内存 (mortis /memory) · 进程私有 ${formatMemoryMb(privateDirtyBytes)}"
+            privateDirtyBytes > 0L ->
+                "应用私有内存 ($memSource)"
+            else ->
+                "应用 PSS 内存 ($memSource)"
+        }
         SectionCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("内存占用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "进程 RSS（/proc/self/statm）",
+                        text = memLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Text(
-                    text = formatMemoryMb(rssBytes),
+                    text = formatMemoryMb(displayMemBytes),
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
@@ -1118,6 +1136,11 @@ private fun KernelDiagnosticsScreen(
     val err by repo.lastError.collectAsStateWithLifecycle()
     val diag by repo.diagSummary.collectAsStateWithLifecycle()
     val trace by repo.startupTrace.collectAsStateWithLifecycle()
+    val privateDirtyBytes by repo.privateDirtyBytes.collectAsStateWithLifecycle()
+    val pssBytes by repo.pssBytes.collectAsStateWithLifecycle()
+    val rssBytes by repo.memoryRssBytes.collectAsStateWithLifecycle()
+    val kernelMemBytes by repo.kernelMemoryBytes.collectAsStateWithLifecycle()
+    val memSource by repo.memorySource.collectAsStateWithLifecycle()
 
     var statusJson by remember { mutableStateOf("") }
     var initErr by remember { mutableStateOf("") }
@@ -1126,6 +1149,7 @@ private fun KernelDiagnosticsScreen(
 
     fun reloadDiag() {
         val sid = ClashicVpnService.sessionId
+        repo.refreshLocalMetrics()
         statusJson = runCatching { ClashicNative.nativeStatusJson(sid) }.getOrElse { "读取失败: ${it.message}" }
         initErr = runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
         logs = ClashicNative.getRecentLogs().takeLast(40)
@@ -1136,6 +1160,7 @@ private fun KernelDiagnosticsScreen(
             appendLine("=== CLASHIC Diagnostics ===")
             appendLine("VPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})")
             appendLine("内核: $ver | 端口: $port | 控制面: $ctrl")
+            appendLine("内存 ($memSource): PrivateDirty=${formatMemoryMb(privateDirtyBytes)} | PSS=${formatMemoryMb(pssBytes)} | VmRSS=${formatMemoryMb(rssBytes)} | Kernel=${formatMemoryMb(kernelMemBytes)}")
             appendLine("状态: ${diag.ifEmpty { "无" }}")
             if (err.isNotEmpty()) appendLine("lastError: $err")
             if (initErr.isNotEmpty()) appendLine("nativeLastInitError: $initErr")
@@ -1196,7 +1221,7 @@ private fun KernelDiagnosticsScreen(
                 Text("运行时摘要", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "内核: $ver\nVPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})\n端口: $port · 控制面: $ctrl\n状态: ${diag.ifEmpty { "无" }}",
+                    text = "内核: $ver\nVPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})\n端口: $port · 控制面: $ctrl\n内存 ($memSource): PrivateDirty=${formatMemoryMb(privateDirtyBytes)} | PSS=${formatMemoryMb(pssBytes)} | VmRSS=${formatMemoryMb(rssBytes)} | Kernel=${formatMemoryMb(kernelMemBytes)}\n状态: ${diag.ifEmpty { "无" }}",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
                 )
             }
