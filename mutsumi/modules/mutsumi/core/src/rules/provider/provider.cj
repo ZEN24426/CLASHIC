@@ -15,7 +15,7 @@ import std.time.DateTime
 import mutsumi_base.common.io
 import mutsumi_base.common.mmap.MMapRegion
 import mutsumi_schema.common.json
-import mutsumi_schema.common.yaml
+import mutsumi_contract.decodeYamlPayload
 import mutsumi_core.component.resource.Fetcher
 import mutsumi_core.rules.mrule.{RegionBacked, TryLoadOrBuildImage}
 import mutsumi_contract.constant
@@ -558,7 +558,7 @@ func throwParse(_: String, _: String, _: String, _: Array<String>,
 // hasYamlPayloadHead：测试文本可解析且含非空 rules/payload 列表。
 func hasYamlPayloadHead(test: String): Bool {
     try {
-        let v = yaml.Unmarshal(test)
+        let v = decodeYamlPayload(test)
         if (v is HashMap<String, Any>) {
             let m = (v as HashMap<String, Any>).getOrThrow()
             if (nonEmptyList(m.get("rules")) || nonEmptyList(m.get("payload"))) {
@@ -583,7 +583,7 @@ func nonEmptyList(v: Option<Any>): Bool {
 // extractYamlRule：提取 rules[0]/payload[0]（payload 优先），无则返回 ""。
 func extractYamlRule(text: String): String {
     try {
-        let v = yaml.Unmarshal(text)
+        let v = decodeYamlPayload(text)
         if (!(v is HashMap<String, Any>)) {
             return ""
         }

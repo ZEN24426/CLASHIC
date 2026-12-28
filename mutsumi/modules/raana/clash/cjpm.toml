@@ -7,6 +7,7 @@ output-type = "static"
 
 [dependencies]
 mutsumi_base = { path = "../../mutsumi/base" }
+mutsumi_contract = { path = "../../mutsumi/contract" }
 mutsumi_log = { path = "../../mutsumi/log" }
 mutsumi_schema = { path = "../../mutsumi/schema" }
 

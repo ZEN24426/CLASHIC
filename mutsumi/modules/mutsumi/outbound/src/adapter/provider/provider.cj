@@ -25,7 +25,7 @@ import mutsumi_outbound.adapter
 import mutsumi_schema.common.convert
 import mutsumi_schema.common.json
 import mutsumi_base.common.utils
-import mutsumi_schema.common.yaml
+import mutsumi_contract.{decodeYamlPayload, encodeYamlPayload}
 import mutsumi_core.component.resource
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
@@ -319,7 +319,7 @@ public func NewProxySetProvider(name: String, interval: Duration, payload: Array
         // ProxySchema{Proxies: payload} 序列化 yaml 后走 parser（对照 Go）
         let schema = HashMap<String, Any>()
         schema.add("proxies", payloadToAny(payload))
-        let buf = yaml.Marshal(schema).toArray()
+        let buf = encodeYamlPayload(schema).toArray()
         proxies = parser(buf)
         // direct call setProxies on hc to avoid starting a health check process
         // immediately, it should be done by Initial()
@@ -432,7 +432,7 @@ public func NewInlineProvider(name: String, payload: ArrayList<HashMap<String, A
         parser: resource.Parser<Array<constant.Proxy>>, hc: HealthCheck): InlineProvider {
     let schema = HashMap<String, Any>()
     schema.add("proxies", payloadToAny(payload))
-    let buf = yaml.Marshal(schema).toArray()
+    let buf = encodeYamlPayload(schema).toArray()
     let proxies = parser(buf)
     // direct call setProxies on hc to avoid starting a health check process
     // immediately, it should be done by Initial()
@@ -658,7 +658,7 @@ public func NewProxiesParser(pdName: String, tunnel: Option<constant.Tunnel>, fi
         var schemaProxies: Option<ArrayList<HashMap<String, Any>>> = None
         var yamlErr: Option<Exception> = None
         try {
-            let root = yaml.Unmarshal(String.fromUtf8(buf))
+            let root = decodeYamlPayload(String.fromUtf8(buf))
             if (root is HashMap<String, Any>) {
                 let m = (root as HashMap<String, Any>).getOrThrow()
                 let pxOpt = m.get("proxies")

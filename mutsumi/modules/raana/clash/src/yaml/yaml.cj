@@ -1,4 +1,4 @@
-package mutsumi_schema.common.yaml
+package raana_clash.yaml
 
 import std.collection.{ArrayList, HashMap}
 import mutsumi_schema.common.json.{JsonNull, ParseFloatText}

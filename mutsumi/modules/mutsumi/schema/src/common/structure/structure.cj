@@ -6,7 +6,24 @@ import std.sync.Mutex
 import mutsumi_schema.common.json.{JsonNull, ParseFloatText, Tag, Parse}
 import mutsumi_base.common.orderedmap.OrderedMap
 import mutsumi_base.common.utils.{IsAnyMap, AnyMapPairs, ToLower}
-import mutsumi_schema.common.yaml.BoolWordOf
+import std.core.Option as CoreOption
+
+private let boolTrueWords: Array<String> = ["y", "Y", "yes", "Yes", "YES", "on", "On", "ON"]
+private let boolFalseWords: Array<String> = ["n", "N", "no", "No", "NO", "off", "Off", "OFF"]
+
+private func BoolWordOf(text: String): CoreOption<Bool> {
+    for (w in boolTrueWords) {
+        if (text == w) {
+            return Some(true)
+        }
+    }
+    for (w in boolFalseWords) {
+        if (text == w) {
+            return Some(false)
+        }
+    }
+    return CoreOption<Bool>.None
+}
 
 public class StringReplacer {
     private let fromStr: String

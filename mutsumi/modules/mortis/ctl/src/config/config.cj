@@ -293,6 +293,7 @@ func emptyRules(): Array<constant.Rule> {
 
 // Parse config
 public func Parse(buf: Array<Byte>): (Option<Config>, Option<Exception>) {
+    raana_clash.registerProviderCodecs()
     let (rawCfg, err) = UnmarshalRawConfig(buf)
     if (err.isSome()) {
         return (None, err)

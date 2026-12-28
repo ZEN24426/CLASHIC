@@ -574,44 +574,20 @@ public func DefaultRawConfig(): RawConfig {
     return RawConfig()
 }
 
-private let latestReportMu: Mutex = Mutex()
-private var latestReport: raana_clash.TranslationReport = raana_clash.TranslationReport()
-
 public func SetLatestReport(rep: raana_clash.TranslationReport): Unit {
-    latestReportMu.lock()
-    latestReport = rep
-    latestReportMu.unlock()
+    raana_clash.SetLatestReport(rep)
 }
 
 public func GetLatestReport(): raana_clash.TranslationReport {
-    latestReportMu.lock()
-    let r = latestReport
-    latestReportMu.unlock()
-    return r
+    return raana_clash.GetLatestReport()
 }
 
 public func GetLatestReportJson(): String {
-    return GetLatestReport().toJson()
+    return raana_clash.GetLatestReportJson()
 }
 
 func proxyIRToMapping(p: raana_clash.ProxyIR): HashMap<String, Any> {
-    let m = HashMap<String, Any>()
-    if (p.name != "") { m.add("name", p.name) }
-    if (p.proxyType != "") { m.add("type", p.proxyType) }
-    if (p.server != "") { m.add("server", p.server) }
-    if (p.port > 0) { m.add("port", p.port) }
-    if (p.network != "") { m.add("network", p.network) }
-    if (p.tls) { m.add("tls", true) }
-    if (p.udp) { m.add("udp", true) }
-    if (p.sni != "") { m.add("sni", p.sni) }
-    if (p.skipCertVerify) { m.add("skip-cert-verify", true) }
-    if (p.uuid != "") { m.add("uuid", p.uuid) }
-    if (p.password != "") { m.add("password", p.password) }
-    if (p.cipher != "") { m.add("cipher", p.cipher) }
-    for ((k, v) in p.extras) {
-        m.add(k, v)
-    }
-    return m
+    return raana_clash.proxyIRToMapping(p)
 }
 
 // UnmarshalRawConfig 解码 yaml 配置到 RawConfig（主链直走 raana_clash.parseClashIR 单遍强类型 IR）。

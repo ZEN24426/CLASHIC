@@ -3,7 +3,7 @@ package raana_clash
 import std.collection.{ArrayList, HashMap, HashSet}
 import std.time.MonoTime
 import mutsumi_schema.common.json.JsonNull
-import mutsumi_schema.common.yaml
+import raana_clash.yaml
 import mutsumi_log.log
 
 func isYamlNull(v: Any): Bool {
