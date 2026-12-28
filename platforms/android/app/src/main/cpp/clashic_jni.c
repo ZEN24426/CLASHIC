@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <android/log.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define LOG_TAG "CLASHIC_JNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -55,6 +57,19 @@ static int g_rt_ready = 0;
 static MutsumiApi g_api;
 static char g_last_init_error[512] = "";
 static char g_native_lib_dir[512] = "";
+
+/* Dedicated persistent OS pthread for safe ART VpnService.protect(fd) calls */
+static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pw_cond_req = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_pw_cond_done = PTHREAD_COND_INITIALIZER;
+static pthread_t g_pw_thread;
+static int g_pw_started = 0;
+static int g_pw_stop = 0;
+static int g_pw_busy = 0;
+static int32_t g_pw_fd = -1;
+static int32_t g_pw_result = 0;
+static uint64_t g_pw_req_seq = 0;
+static uint64_t g_pw_done_seq = 0;
 
 static void set_last_init_error(const char *fmt, ...) {
     va_list ap;
@@ -140,16 +155,129 @@ static JNIEnv *get_jni_env(void) {
     return NULL;
 }
 
+static void *protect_worker_main(void *arg) {
+    (void)arg;
+    if (g_jvm == NULL) return NULL;
+    JNIEnv *env = NULL;
+    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != JNI_OK || env == NULL) {
+        LOGE("protect_worker: AttachCurrentThread failed");
+        return NULL;
+    }
+    LOGI("protect_worker: OS pthread attached and ready");
+    for (;;) {
+        pthread_mutex_lock(&g_pw_mu);
+        while (!g_pw_stop && g_pw_done_seq >= g_pw_req_seq) {
+            pthread_cond_wait(&g_pw_cond_req, &g_pw_mu);
+        }
+        if (g_pw_stop) {
+            pthread_mutex_unlock(&g_pw_mu);
+            break;
+        }
+        int32_t fd = g_pw_fd;
+        uint64_t seq = g_pw_req_seq;
+        pthread_mutex_unlock(&g_pw_mu);
+
+        int32_t res = 0;
+        if (g_bridge_cls != NULL && g_protect_mid != NULL && fd >= 0) {
+            jboolean ok = (*env)->CallStaticBooleanMethod(env, g_bridge_cls, g_protect_mid, (jint)fd);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                res = 0;
+            } else {
+                res = ok ? 1 : 0;
+            }
+        } else {
+            res = 1;
+        }
+
+        pthread_mutex_lock(&g_pw_mu);
+        g_pw_result = res;
+        g_pw_done_seq = seq;
+        g_pw_busy = 0;
+        pthread_cond_broadcast(&g_pw_cond_done);
+        pthread_mutex_unlock(&g_pw_mu);
+    }
+    (*g_jvm)->DetachCurrentThread(g_jvm);
+    return NULL;
+}
+
+static void ensure_protect_worker_started(void) {
+    pthread_mutex_lock(&g_pw_mu);
+    if (!g_pw_started && g_jvm != NULL) {
+        g_pw_stop = 0;
+        if (pthread_create(&g_pw_thread, NULL, protect_worker_main, NULL) == 0) {
+            g_pw_started = 1;
+        } else {
+            LOGE("protect_worker: pthread_create failed");
+        }
+    }
+    pthread_mutex_unlock(&g_pw_mu);
+}
+
+static void make_abs_deadline(struct timespec *ts, long timeout_ms) {
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += timeout_ms / 1000;
+    ts->tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
 static int32_t bridge_protect_fd_cb(int32_t fd, void *user_ctx) {
     (void)user_ctx;
-    JNIEnv *env = get_jni_env();
-    if (env == NULL || g_bridge_cls == NULL || g_protect_mid == NULL) return 1;
-    jboolean ok = (*env)->CallStaticBooleanMethod(env, g_bridge_cls, g_protect_mid, (jint)fd);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
+    if (g_jvm == NULL || g_bridge_cls == NULL || g_protect_mid == NULL || fd < 0) {
+        return 1;
+    }
+    /* Fast path: caller is already attached on a genuine OS pthread stack */
+    if (is_on_pthread_stack()) {
+        JNIEnv *env = NULL;
+        if ((*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env != NULL) {
+            jboolean ok = (*env)->CallStaticBooleanMethod(env, g_bridge_cls, g_protect_mid, (jint)fd);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                return 0;
+            }
+            return ok ? 1 : 0;
+        }
+    }
+
+    /* Safe path: dispatch to dedicated OS pthread protect_worker */
+    pthread_mutex_lock(&g_pw_mu);
+    if (!g_pw_started || g_pw_stop) {
+        pthread_mutex_unlock(&g_pw_mu);
+        LOGE("protect_worker unavailable for fd=%d", fd);
         return 0;
     }
-    return ok ? 1 : 0;
+    struct timespec dl;
+    make_abs_deadline(&dl, 1500);
+    while (g_pw_busy && !g_pw_stop) {
+        if (pthread_cond_timedwait(&g_pw_cond_done, &g_pw_mu, &dl) == ETIMEDOUT) {
+            pthread_mutex_unlock(&g_pw_mu);
+            LOGE("protect_worker queue timeout for fd=%d", fd);
+            return 0;
+        }
+    }
+    if (g_pw_stop) {
+        pthread_mutex_unlock(&g_pw_mu);
+        return 0;
+    }
+    g_pw_fd = fd;
+    g_pw_busy = 1;
+    uint64_t seq = ++g_pw_req_seq;
+    pthread_cond_signal(&g_pw_cond_req);
+
+    make_abs_deadline(&dl, 1500);
+    while (g_pw_done_seq < seq && !g_pw_stop) {
+        if (pthread_cond_timedwait(&g_pw_cond_done, &g_pw_mu, &dl) == ETIMEDOUT) {
+            pthread_mutex_unlock(&g_pw_mu);
+            LOGE("protect_worker exec timeout for fd=%d", fd);
+            return 0;
+        }
+    }
+    int32_t res = (g_pw_done_seq >= seq) ? g_pw_result : 0;
+    pthread_mutex_unlock(&g_pw_mu);
+    return res;
 }
 
 static void bridge_log_cb(int32_t level, const char *msg, void *user_ctx) {
@@ -319,6 +447,7 @@ Java_com_clashic_android_ClashicNative_nativeCreate(JNIEnv *env, jclass clazz, j
         pthread_mutex_unlock(&g_lock);
         return -1;
     }
+    ensure_protect_worker_started();
     const char *home = homeDir ? (*env)->GetStringUTFChars(env, homeDir, NULL) : "";
     MutsumiOptions opts;
     memset(&opts, 0, sizeof(opts));

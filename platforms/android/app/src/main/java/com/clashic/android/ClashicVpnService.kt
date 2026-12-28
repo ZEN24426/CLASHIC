@@ -205,6 +205,7 @@ class ClashicVpnService : VpnService() {
         if (startRc != 0) {
             val status = runCatching { ClashicNative.nativeStatusJson(sessionId) }.getOrDefault("")
             val failedId = sessionId
+            repo.trace("nativeStart 失败详情 (rc=$startRc, sessionId=$failedId): $status", isError = true)
             repo.setStartingState(false)
             repo.setError("核心启动失败 (rc=$startRc): $status")
             stopVpn()
@@ -274,6 +275,7 @@ class ClashicVpnService : VpnService() {
             repo.trace("after nativeAttachTunFd (rc=$tunRc)", isError = tunRc != 0)
             if (tunRc != 0) {
                 val status = runCatching { ClashicNative.nativeStatusJson(sessionId) }.getOrDefault("")
+                repo.trace("nativeAttachTunFd 失败详情 (rc=$tunRc): $status", isError = true)
                 repo.setStartingState(false)
                 repo.setError("挂载 TUN fd 失败 (rc=$tunRc): $status")
                 stopVpn()
