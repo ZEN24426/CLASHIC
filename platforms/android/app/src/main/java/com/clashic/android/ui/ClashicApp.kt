@@ -384,8 +384,13 @@ fun ClashicApp(
 }
 
 @Composable
-private fun ErrorBannerCard(error: String, onClick: (() -> Unit)? = null) {
+private fun ErrorBannerCard(
+    error: String,
+    onClick: (() -> Unit)? = null,
+    onCopyRedacted: (() -> Unit)? = null
+) {
     if (error.isEmpty()) return
+    var copied by remember(error) { mutableStateOf(false) }
     val baseModifier = Modifier.fillMaxWidth()
     Card(
         modifier = if (onClick != null) baseModifier.clickable { onClick() } else baseModifier,
@@ -401,8 +406,29 @@ private fun ErrorBannerCard(error: String, onClick: (() -> Unit)? = null) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("错误 / 诊断", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                if (onClick != null) {
-                    Text("查看详情", style = MaterialTheme.typography.labelSmall)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (onCopyRedacted != null) {
+                        TextButton(
+                            onClick = {
+                                onCopyRedacted()
+                                copied = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 28.dp)
+                        ) {
+                            Text(
+                                text = if (copied) "已复制脱敏排障信息" else "复制脱敏排障",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                    if (onClick != null) {
+                        Text("查看详情", style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
             Text(error, style = MaterialTheme.typography.bodySmall)
@@ -452,9 +478,11 @@ private fun HomeTab(
     onToggleVpn: (Boolean) -> Unit,
     onOpenDiagnostics: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     val running by repo.running.collectAsStateWithLifecycle()
     val starting by repo.starting.collectAsStateWithLifecycle()
     val coreVer by repo.coreVersion.collectAsStateWithLifecycle()
+    val verInfo by repo.kernelVersionInfo.collectAsStateWithLifecycle()
     val currentIp by repo.currentIp.collectAsStateWithLifecycle()
     val upBps by repo.upBps.collectAsStateWithLifecycle()
     val downBps by repo.downBps.collectAsStateWithLifecycle()
@@ -517,30 +545,54 @@ private fun HomeTab(
                         .copy(alpha = 0.16f)
                 )
 
+                val kernelReady = verInfo.isLoaded
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     VersionChip(Modifier.weight(1f), "CLASHIC", repo.appVersion)
-                    VersionChip(Modifier.weight(1f), "mutsumi", coreVer)
+                    VersionChip(
+                        Modifier.weight(1f),
+                        "mutsumi",
+                        if (kernelReady) verInfo.mutsumi.ifBlank { coreVer } else "内核未运行"
+                    )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    VersionChip(Modifier.weight(1f), "mortis", "$coreVer (内置)")
-                    VersionChip(Modifier.weight(1f), "raana", "$coreVer (内置)")
+                    VersionChip(
+                        Modifier.weight(1f),
+                        "mortis",
+                        if (kernelReady) verInfo.mortis.ifBlank { coreVer } else "—"
+                    )
+                    VersionChip(
+                        Modifier.weight(1f),
+                        "raana",
+                        if (kernelReady) verInfo.raanaClash.ifBlank { verInfo.raana.ifBlank { coreVer } } else "—"
+                    )
                 }
             }
         }
 
-        // Conditional compact diagnostic banner (click -> KernelDiagnostics)
+        // Conditional compact diagnostic banner (click -> KernelDiagnostics, button -> copy redacted)
         if (err.isNotEmpty()) {
-            ErrorBannerCard(error = err, onClick = onOpenDiagnostics)
+            ErrorBannerCard(
+                error = err,
+                onClick = onOpenDiagnostics,
+                onCopyRedacted = {
+                    clipboard.setText(AnnotatedString(repo.buildRedactedDiagnosticBundle()))
+                    repo.setNotice("已复制脱敏排障信息")
+                }
+            )
         } else if (hasAbnormalExit) {
             ErrorBannerCard(
                 error = "检测到上次异常退出，点击查看崩溃黑匣子",
-                onClick = onOpenDiagnostics
+                onClick = onOpenDiagnostics,
+                onCopyRedacted = {
+                    clipboard.setText(AnnotatedString(repo.buildRedactedDiagnosticBundle()))
+                    repo.setNotice("已复制脱敏排障信息")
+                }
             )
         } else if (notice.isNotEmpty()) {
             NoticeBannerCard(notice)
@@ -1138,6 +1190,8 @@ private fun KernelDiagnosticsScreen(
     val clipboard = LocalClipboardManager.current
     val running by repo.running.collectAsStateWithLifecycle()
     val ver by repo.coreVersion.collectAsStateWithLifecycle()
+    val verInfo by repo.kernelVersionInfo.collectAsStateWithLifecycle()
+    val reportInfo by repo.raanaReport.collectAsStateWithLifecycle()
     val ctrl by repo.controllerAddr.collectAsStateWithLifecycle()
     val port by repo.mixedPort.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
@@ -1162,35 +1216,21 @@ private fun KernelDiagnosticsScreen(
         val sid = ClashicVpnService.sessionId
         repo.refreshLocalMetrics()
         repo.loadCrashArtifacts()
+        repo.refreshDiagnosticsApis()
         statusJson = runCatching { ClashicNative.nativeStatusJson(sid) }.getOrElse { "读取失败: ${it.message}" }
         initErr = runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
         logs = ClashicNative.getRecentLogs().takeLast(40)
     }
 
-    fun copyAllDiagnostics() {
-        val text = buildString {
-            appendLine("=== CLASHIC Diagnostics [${com.clashic.android.BuildConfig.CLASHIC_BUILD_TAG}] ===")
-            appendLine("VPN: ${if (running) "运行中" else "未连接"} (sessionId=${ClashicVpnService.sessionId})")
-            appendLine("内核: $ver | 端口: $port | 控制面: $ctrl")
-            appendLine("内存 ($memSource): PrivateDirty=${formatMemoryMb(privateDirtyBytes)} | PSS=${formatMemoryMb(pssBytes)} | VmRSS=${formatMemoryMb(rssBytes)} | Kernel=${formatMemoryMb(kernelMemBytes)}")
-            appendLine("状态: ${diag.ifEmpty { "无" }}")
-            if (err.isNotEmpty()) appendLine("lastError: $err")
-            if (initErr.isNotEmpty()) appendLine("nativeLastInitError: $initErr")
-            appendLine("mutsumi_cj_status_json: ${statusJson.ifEmpty { "{}" }}")
-            appendLine("\n--- 系统退出记录 (ApplicationExitInfo) ---")
-            appendLine(exitReasons.ifEmpty { "无" })
-            appendLine("\n--- 上次未捕获异常 (last_crash.log) ---")
-            appendLine(lastCrash.ifEmpty { "无" })
-            appendLine("\n--- 原生启动阶段检查点 (last_native_stage.log) ---")
-            appendLine(lastNativeStage.ifEmpty { "无" })
-            appendLine("\n--- 最新落盘启动轨迹 (last_startup_trace.log) ---")
-            appendLine(lastDiskTrace.ifEmpty { "无" })
-            appendLine("\n--- 当前内存启动轨迹 ---")
-            appendLine(if (trace.isEmpty()) "无" else trace.joinToString("\n"))
-            appendLine("\n--- 原生日志 ---")
-            appendLine(if (logs.isEmpty()) "无" else logs.joinToString("\n"))
-        }
-        clipboard.setText(AnnotatedString(text))
+    val redactedPreview = remember(
+        running, verInfo, reportInfo, err, initErr, lastNativeStage, lastDiskTrace, trace, ctrl, port
+    ) {
+        repo.buildRedactedDiagnosticBundle(initErr)
+    }
+
+    fun copyRedactedDiagnostics() {
+        clipboard.setText(AnnotatedString(redactedPreview))
+        repo.setNotice("已复制脱敏排障信息")
         copiedTip = true
     }
 
@@ -1205,8 +1245,8 @@ private fun KernelDiagnosticsScreen(
                 }
             },
             actions = {
-                TextButton(onClick = { copyAllDiagnostics() }) {
-                    Text(if (copiedTip) "已复制" else "复制诊断")
+                TextButton(onClick = { copyRedactedDiagnostics() }) {
+                    Text(if (copiedTip) "已复制脱敏" else "复制脱敏")
                 }
                 TextButton(onClick = {
                     copiedTip = false
@@ -1223,10 +1263,108 @@ private fun KernelDiagnosticsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "构建指纹: ${com.clashic.android.BuildConfig.CLASHIC_BUILD_TAG}",
+                text = "CLASHIC ${repo.appVersion} · 构建指纹: ${com.clashic.android.BuildConfig.CLASHIC_BUILD_TAG}",
                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                 color = MaterialTheme.colorScheme.primary
             )
+
+            Button(
+                onClick = { copyRedactedDiagnostics() },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (copiedTip) "已复制脱敏排障信息" else "一键复制脱敏排障信息")
+            }
+
+            SectionCard {
+                Text("组件版本与能力 (GET /version)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (verInfo.isLoaded) {
+                        buildString {
+                            appendLine("内核: ${verInfo.version} (meta=${verInfo.meta})")
+                            appendLine("mutsumi: ${verInfo.mutsumi.ifBlank { "—" }} · mortis: ${verInfo.mortis.ifBlank { "—" }}")
+                            appendLine("raana_pal: ${verInfo.raanaPal.ifBlank { "—" }} · raana_clash: ${verInfo.raanaClash.ifBlank { verInfo.raana.ifBlank { "—" } }}")
+                            append("快照 schema: ${verInfo.snapshotSchemaVersion?.toString() ?: "—"} · xhttp: ${verInfo.xhttpSupported?.toString() ?: "—"}")
+                        }
+                    } else {
+                        "内核未运行"
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            SectionCard {
+                Text("订阅翻译报告 (GET /raana/report)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                if (!reportInfo.loaded) {
+                    Text(
+                        text = if (running) "等待拉取翻译报告…" else "内核未运行",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        text = "节点: ${reportInfo.acceptedProxies}/${reportInfo.totalProxies} · 跳过 ${reportInfo.skippedProxies.size} · 剪枝组 ${reportInfo.prunedGroups.size} · 告警 ${reportInfo.warnings.size}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                    )
+                    if (!reportInfo.hasIssues) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "无跳过或告警",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Spacer(Modifier.height(6.dp))
+                        if (reportInfo.skippedProxies.isNotEmpty()) {
+                            Text("跳过节点:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            reportInfo.skippedProxies.forEach { sp ->
+                                val loc = if (sp.line > 0) "L${sp.line}" else "#${sp.index}"
+                                Text(
+                                    text = "[$loc] (${sp.type}) ${com.clashic.android.DiagnosticFormatter.redact(sp.name)} — ${com.clashic.android.DiagnosticFormatter.redact(sp.reason)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (reportInfo.prunedGroups.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text("剪枝策略组:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            reportInfo.prunedGroups.forEach { pg ->
+                                val fb = if (pg.fallbackDirect) " -> DIRECT" else ""
+                                Text(
+                                    text = "${com.clashic.android.DiagnosticFormatter.redact(pg.groupName)}: 移除 ${pg.removedProxies} 项$fb",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (reportInfo.warnings.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text("告警:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            reportInfo.warnings.forEach { w ->
+                                Text(
+                                    text = "• ${com.clashic.android.DiagnosticFormatter.redact(w)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            SectionCard {
+                Text("脱敏排障预览（粘贴前可自查）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = redactedPreview.take(2400),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             SectionCard {
                 Text("上次崩溃与退出记录（黑匣子）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
@@ -1262,9 +1400,15 @@ private fun KernelDiagnosticsScreen(
                 )
             }
 
-            ErrorBannerCard(err)
+            ErrorBannerCard(
+                error = err,
+                onCopyRedacted = { copyRedactedDiagnostics() }
+            )
             if (initErr.isNotEmpty()) {
-                ErrorBannerCard("JNI 初始化错误: $initErr")
+                ErrorBannerCard(
+                    error = "JNI 初始化错误: $initErr",
+                    onCopyRedacted = { copyRedactedDiagnostics() }
+                )
             }
 
             SectionCard {
@@ -1308,6 +1452,7 @@ private fun SettingsTab(
     onReloadCore: () -> String,
     onOpenDiagnostics: () -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val mode by repo.mode.collectAsStateWithLifecycle()
     val logLevel by repo.logLevel.collectAsStateWithLifecycle()
@@ -1315,6 +1460,8 @@ private fun SettingsTab(
     val ipv6 by repo.ipv6.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
+    val verInfo by repo.kernelVersionInfo.collectAsStateWithLifecycle()
+    val reportInfo by repo.raanaReport.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { repo.refreshAll() }
 
@@ -1325,7 +1472,14 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        ErrorBannerCard(err)
+        ErrorBannerCard(
+            error = err,
+            onClick = onOpenDiagnostics,
+            onCopyRedacted = {
+                clipboard.setText(AnnotatedString(repo.buildRedactedDiagnosticBundle()))
+                repo.setNotice("已复制脱敏排障信息")
+            }
+        )
 
         SectionCard {
             Text("路由模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -1411,18 +1565,57 @@ private fun SettingsTab(
         }
 
         SectionCard {
-            Text("控制面操作与诊断", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
+            Text("版本与订阅报告", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = buildString {
+                    appendLine("CLASHIC ${repo.appVersion} (${com.clashic.android.BuildConfig.CLASHIC_BUILD_TAG})")
+                    if (verInfo.isLoaded) {
+                        appendLine("mutsumi ${verInfo.mutsumi.ifBlank { "—" }} · mortis ${verInfo.mortis.ifBlank { "—" }} · raana ${verInfo.raanaClash.ifBlank { verInfo.raana.ifBlank { "—" } }}")
+                        appendLine("快照 schema v${verInfo.snapshotSchemaVersion?.toString() ?: "—"} · xhttp=${verInfo.xhttpSupported?.toString() ?: "—"}")
+                    } else {
+                        appendLine("内核未运行")
+                    }
+                    if (reportInfo.loaded) {
+                        append(
+                            if (reportInfo.hasIssues) {
+                                "翻译报告: 跳过 ${reportInfo.skippedProxies.size} · 剪枝组 ${reportInfo.prunedGroups.size} · 告警 ${reportInfo.warnings.size}"
+                            } else {
+                                "翻译报告: 无跳过或告警 (${reportInfo.acceptedProxies}/${reportInfo.totalProxies})"
+                            }
+                        )
+                    } else {
+                        append("翻译报告: 暂无数据")
+                    }
+                },
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { repo.refreshAll() }) { Text("刷新状态") }
                 OutlinedButton(onClick = { onReloadCore() }) { Text("重载配置") }
             }
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onOpenDiagnostics,
-                modifier = Modifier.fillMaxWidth()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("内核诊断与原生日志")
+                OutlinedButton(
+                    onClick = onOpenDiagnostics,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("诊断与日志")
+                }
+                OutlinedButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(repo.buildRedactedDiagnosticBundle()))
+                        repo.setNotice("已复制脱敏排障信息")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("复制脱敏排障")
+                }
             }
             if (notice.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))

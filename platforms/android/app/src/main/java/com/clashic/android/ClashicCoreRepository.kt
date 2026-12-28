@@ -90,6 +90,8 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val running = MutableStateFlow(false)
     val starting = MutableStateFlow(false)
     val coreVersion = MutableStateFlow("1.0.0")
+    val kernelVersionInfo = MutableStateFlow(KernelVersionInfo())
+    val raanaReport = MutableStateFlow(RaanaReportInfo())
     val mixedPort = MutableStateFlow(17890)
     val controllerAddr = MutableStateFlow(DEFAULT_CONTROLLER)
     val controllerSecret = MutableStateFlow("")
@@ -888,28 +890,157 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         }
     }
 
+    private fun parseVersionJson(body: String): KernelVersionInfo {
+        val o = JSONObject(body)
+        val comps = o.optJSONObject("components")
+        val raanaTop = o.optString("raana", "")
+        val snapVer = if (o.has("snapshot_schema_version") && !o.isNull("snapshot_schema_version")) {
+            o.optInt("snapshot_schema_version", -1).takeIf { it >= 0 }
+        } else null
+        val xhttpCap = if (o.has("xhttp") && !o.isNull("xhttp")) {
+            o.optBoolean("xhttp", false)
+        } else null
+        return KernelVersionInfo(
+            version = o.optString("version", "1.0.0").ifBlank { "1.0.0" },
+            meta = o.optBoolean("meta", false),
+            mutsumi = comps?.optString("mutsumi", "").orEmpty(),
+            mortis = comps?.optString("mortis", "").orEmpty(),
+            raanaPal = comps?.optString("raana_pal", "").orEmpty(),
+            raanaClash = comps?.optString("raana_clash", "").orEmpty().ifBlank { raanaTop },
+            raana = raanaTop,
+            snapshotSchemaVersion = snapVer,
+            xhttpSupported = xhttpCap
+        )
+    }
+
+    private fun parseRaanaReportJson(body: String): RaanaReportInfo {
+        val o = JSONObject(body)
+        val skipped = mutableListOf<SkippedProxyEntry>()
+        val skippedArr = o.optJSONArray("skipped_proxies")
+        if (skippedArr != null) {
+            for (i in 0 until skippedArr.length()) {
+                val item = skippedArr.optJSONObject(i) ?: continue
+                skipped.add(
+                    SkippedProxyEntry(
+                        index = item.optInt("index", i),
+                        line = item.optInt("line", 0),
+                        name = item.optString("name", ""),
+                        type = item.optString("type", ""),
+                        reason = item.optString("reason", "")
+                    )
+                )
+            }
+        }
+        val pruned = mutableListOf<PrunedGroupEntry>()
+        val prunedArr = o.optJSONArray("pruned_groups")
+        if (prunedArr != null) {
+            for (i in 0 until prunedArr.length()) {
+                val item = prunedArr.optJSONObject(i) ?: continue
+                pruned.add(
+                    PrunedGroupEntry(
+                        groupName = item.optString("group_name", ""),
+                        removedProxies = item.optInt("removed_proxies", 0),
+                        fallbackDirect = item.optBoolean("fallback_direct", false)
+                    )
+                )
+            }
+        }
+        val warnings = mutableListOf<String>()
+        val warnArr = o.optJSONArray("warnings")
+        if (warnArr != null) {
+            for (i in 0 until warnArr.length()) {
+                val w = warnArr.optString(i, "")
+                if (w.isNotBlank()) warnings.add(w)
+            }
+        }
+        val diagObj = o.optJSONObject("diagnostic")
+        return RaanaReportInfo(
+            totalProxies = o.optInt("total_proxies", 0),
+            acceptedProxies = o.optInt("accepted_proxies", 0),
+            skippedProxies = skipped,
+            prunedGroups = pruned,
+            warnings = warnings,
+            parseDurationUs = o.optLong("parse_duration_us", 0L),
+            diagnosticJson = diagObj?.toString(2).orEmpty(),
+            loaded = true
+        )
+    }
+
+    private fun fetchVersionBlocking(): HttpResult {
+        val verRes = httpGetDetailed("/version")
+        if (verRes.body != null) {
+            runCatching {
+                val info = parseVersionJson(verRes.body)
+                kernelVersionInfo.value = info
+                coreVersion.value = info.version
+            }.onFailure {
+                diagSummary.value = "解析 /version 失败: ${it.message}"
+            }
+        }
+        return verRes
+    }
+
+    private fun fetchRaanaReportBlocking() {
+        val repRes = httpGetDetailed("/raana/report")
+        if (repRes.body != null) {
+            runCatching {
+                raanaReport.value = parseRaanaReportJson(repRes.body)
+            }
+        }
+    }
+
+    fun refreshDiagnosticsApis() {
+        refreshExecutor.execute {
+            if (!ClashicVpnService.isRunning && ClashicVpnService.sessionId <= 0L) {
+                return@execute
+            }
+            fetchVersionBlocking()
+            fetchRaanaReportBlocking()
+        }
+    }
+
+    fun buildRedactedDiagnosticBundle(nativeInitError: String = ""): String {
+        val initErr = nativeInitError.ifBlank {
+            runCatching { ClashicNative.nativeLastInitError() }.getOrDefault("")
+        }
+        val traceText = lastDiskTraceText.value.ifBlank {
+            startupTrace.value.joinToString("\n")
+        }
+        return DiagnosticFormatter.formatBundle(
+            appVersion = appVersion,
+            buildTag = BuildConfig.CLASHIC_BUILD_TAG,
+            running = running.value,
+            sessionId = ClashicVpnService.sessionId,
+            controllerAddr = controllerAddr.value,
+            mixedPort = mixedPort.value,
+            versionInfo = kernelVersionInfo.value,
+            reportInfo = raanaReport.value,
+            lastError = lastError.value,
+            nativeInitError = initErr,
+            lastNativeStage = lastNativeStageText.value,
+            lastStartupTrace = traceText
+        )
+    }
+
     private fun refreshAllBlocking(reportErrors: Boolean): Boolean {
         if (!ClashicVpnService.isRunning && ClashicVpnService.sessionId <= 0L) {
             return false
         }
-        val verRes = httpGetDetailed("/version")
-        if (verRes.body != null) {
-            runCatching {
-                val o = JSONObject(verRes.body)
-                coreVersion.value = o.optString("version", "1.0.0").ifBlank { "1.0.0" }
-            }.onFailure {
-                diagSummary.value = "解析 /version 失败: ${it.message}"
+        val verRes = fetchVersionBlocking()
+        if (verRes.body == null) {
+            if (reportErrors) {
+                val msg = "控制面连接失败 (${apiUrl("/version")}): ${verRes.error}"
+                lastError.value = msg
+                diagSummary.value = msg
+                trace(msg, isError = true)
+                return false
+            } else {
+                diagSummary.value = "等待控制面就绪 (${controllerAddr.value}): ${verRes.error}"
+                return false
             }
-        } else if (reportErrors) {
-            val msg = "控制面连接失败 (${apiUrl("/version")}): ${verRes.error}"
-            lastError.value = msg
-            diagSummary.value = msg
-            trace(msg, isError = true)
-            return false
-        } else {
-            diagSummary.value = "等待控制面就绪 (${controllerAddr.value}): ${verRes.error}"
-            return false
         }
+        // Silently fetch raana translation report without blocking primary control plane state
+        fetchRaanaReportBlocking()
 
         val cfgRes = httpGetDetailed("/configs")
         if (cfgRes.body != null) {

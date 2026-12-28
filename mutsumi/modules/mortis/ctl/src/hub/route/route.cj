@@ -908,17 +908,7 @@ func zeroPad2(v: Int64): String {
 }
 
 func version(w: ResponseWriter, req: Request): Unit {
-    let m = HashMap<String, Any>()
-    m.add("meta", constant.Meta)
-    m.add("version", constant.Version)
-    m.add("raana", raana_clash.RAANA_CLASH_VERSION)
-    let comps = HashMap<String, Any>()
-    comps.add("mutsumi", statistic.MUTSUMI_VERSION)
-    comps.add("mortis", MORTIS_VERSION)
-    comps.add("raana_pal", raana_pal.RAANA_PAL_VERSION)
-    comps.add("raana_clash", raana_clash.RAANA_CLASH_VERSION)
-    m.add("components", comps)
-    renderJSON(w, req, m)
+    renderJSON(w, req, VersionPayloadMap())
 }
 
 public func VersionPayloadMap(): HashMap<String, Any> {
@@ -926,6 +916,8 @@ public func VersionPayloadMap(): HashMap<String, Any> {
     m.add("meta", constant.Meta)
     m.add("version", constant.Version)
     m.add("raana", raana_clash.RAANA_CLASH_VERSION)
+    m.add("snapshot_schema_version", raana_clash.IR_SNAPSHOT_SCHEMA_VERSION)
+    m.add("xhttp", true)
     let comps = HashMap<String, Any>()
     comps.add("mutsumi", statistic.MUTSUMI_VERSION)
     comps.add("mortis", MORTIS_VERSION)

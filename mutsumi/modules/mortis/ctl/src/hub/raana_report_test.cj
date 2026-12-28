@@ -65,6 +65,10 @@ rules:
         @Expect(v.contains("version"), true)
         @Expect(v.contains("raana"), true)
         @Expect((v.get("raana").getOrThrow() as String).getOrThrow(), raana_clash.RAANA_CLASH_VERSION)
+        @Expect(v.contains("snapshot_schema_version"), true)
+        @Expect((v.get("snapshot_schema_version").getOrThrow() as Int64).getOrThrow(), raana_clash.IR_SNAPSHOT_SCHEMA_VERSION)
+        @Expect(v.contains("xhttp"), true)
+        @Expect((v.get("xhttp").getOrThrow() as Bool).getOrThrow(), true)
 
         let comps = (v.get("components").getOrThrow() as HashMap<String, Any>).getOrThrow()
         @Expect(comps.contains("mutsumi"), true)
