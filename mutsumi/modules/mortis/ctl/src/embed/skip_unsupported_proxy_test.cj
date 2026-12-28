@@ -154,5 +154,51 @@ rules:
         let _ = s.stop(2, 1000)
         s.destroy()
     }
+
+    @TestCase
+    func testBuildTimeBadNodeSkippedAndGroupFallback() {
+        let yaml = """
+mixed-port: 17892
+external-controller: 127.0.0.1:19092
+mode: rule
+log-level: warning
+proxies:
+  - name: "ok-node"
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: "secret"
+  - name: "bad-cipher-node"
+    type: ss
+    server: 127.0.0.1
+    port: 8389
+    cipher: nonexistent-cipher-xyz
+    password: "secret"
+proxy-groups:
+  - name: "MIXED-GRP"
+    type: select
+    proxies:
+      - "bad-cipher-node"
+      - "ok-node"
+  - name: "ONLY-BAD-BUILD"
+    type: select
+    proxies:
+      - "bad-cipher-node"
+rules:
+  - MATCH,MIXED-GRP
+"""
+        let s = createSession()
+        let rc = s.start(yaml.toArray(), 1)
+        if (rc != 0) {
+            println("UNEXPECTED BUILD-TOLERANCE ERR: ${s.statusJson()}")
+        }
+        @Assert(rc, 0)
+        let st = s.statusJson()
+        @Assert(st.contains("\"skipped_proxies\":1"), true)
+        let _ = s.stop(2, 1000)
+        s.destroy()
+    }
 }
+
 

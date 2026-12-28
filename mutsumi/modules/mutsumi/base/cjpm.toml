@@ -6,7 +6,7 @@ version = "1.0.0"
 output-type = "static"
 
 [dependencies]
-raana_pal = { path = "../raana/pal" }
+raana_pal = { path = "../../raana/pal" }
 
 
 [target.x86_64-unknown-linux-gnu]
