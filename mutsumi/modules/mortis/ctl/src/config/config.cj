@@ -289,20 +289,37 @@ func emptyRules(): Array<constant.Rule> {
     return ArrayList<constant.Rule>().toArray()
 }
 
-// === Parse / ParseRawConfig ===
+// === LatestReport delegations (single source in raana_clash) ===
 
-// Parse config
+public func SetLatestReport(rep: raana_clash.TranslationReport): Unit {
+    raana_clash.SetLatestReport(rep)
+}
+
+public func GetLatestReport(): raana_clash.TranslationReport {
+    return raana_clash.GetLatestReport()
+}
+
+public func GetLatestReportJson(): String {
+    return raana_clash.GetLatestReportJson()
+}
+
+// === Parse / ParseIR ===
+
+// Parse config directly from raana_clash ClashConfigIR (zero RawConfig intermediate layer).
 public func Parse(buf: Array<Byte>): (Option<Config>, Option<Exception>) {
     raana_clash.registerProviderCodecs()
-    let (rawCfg, err) = UnmarshalRawConfig(buf)
+    let (irCfg, err) = raana_clash.UnmarshalClashConfig(
+        buf,
+        defaultGeodataMode: geodata.GeodataMode(),
+        defaultUA: "clash.meta/${constant.Version}"
+    )
     if (err.isSome()) {
         return (None, err)
     }
-    return ParseRawConfig(rawCfg)
+    return ParseIR(irCfg)
 }
 
-// parseRawConfigInternal 抛异常版本（供 ParseRawConfig 包装）。
-func parseRawConfigInternal(rawCfg: RawConfig): Config {
+func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
     let config = Config()
     log.Infoln("Start initial configuration in progress") // Segment finished in xxm
     let startTime = DateTime.now()
@@ -361,7 +378,16 @@ func parseRawConfigInternal(rawCfg: RawConfig): Config {
 
         config.Users = parseAuthentication(rawCfg.Authentication)
 
-        config.Tunnels = rawCfg.Tunnels.toArray()
+        let tunnelList = ArrayList<LC.Tunnel>()
+        for (ti in rawCfg.Tunnels) {
+            let t = LC.Tunnel()
+            t.Network = ti.Network
+            t.Address = ti.Address
+            t.Target = ti.Target
+            t.Proxy = ti.Proxy
+            tunnelList.add(t)
+        }
+        config.Tunnels = tunnelList.toArray()
         // verify tunnels
         for (t in config.Tunnels) {
             if (t.Proxy.size > 0) {
@@ -388,10 +414,9 @@ func parseRawConfigInternal(rawCfg: RawConfig): Config {
     return config
 }
 
-// ParseRawConfig 将 RawConfig 解析为 Config。
-public func ParseRawConfig(rawCfg: RawConfig): (Option<Config>, Option<Exception>) {
+public func ParseIR(irCfg: raana_clash.ClashConfigIR): (Option<Config>, Option<Exception>) {
     try {
-        return (Some(parseRawConfigInternal(rawCfg)), None)
+        return (Some(parseConfigFromIRInternal(irCfg)), None)
     } catch (e: Exception) {
         return (None, Some(e))
     }

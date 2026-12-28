@@ -50,7 +50,7 @@ import mutsumi_core.rules.wrapper as RW
 
 // AuthUser 内聚于 config 包：MiaoMeng 未建 auth 包（listener/reality 等未移植 [-]）。
 
-public func parseHosts(cfg: RawConfig): trie.DomainTrie<resolver.HostValue> {
+public func parseHosts(cfg: raana_clash.ClashConfigIR): trie.DomainTrie<resolver.HostValue> {
     let tree = trie.DomainTrie<resolver.HostValue>()
 
     // add default hosts
@@ -406,7 +406,7 @@ public func parseNameServerPolicy(nsPolicy: OrderedMap<String, Any>, adapterName
 
 // parseDNS 解析 DNS 配置（失败抛异常）。
 // public：供 verify 向量测试。
-public func parseDNS(rawCfg: RawConfig, ruleProviders: HashMap<String, P.RuleProvider>): DNS {
+public func parseDNS(rawCfg: raana_clash.ClashConfigIR, ruleProviders: HashMap<String, P.RuleProvider>): DNS {
     let cfg = rawCfg.DNS
     if (cfg.Enable && cfg.NameServer.size == 0) {
         throw IllegalArgumentException("if DNS configuration is turned on, NameServer cannot be empty")

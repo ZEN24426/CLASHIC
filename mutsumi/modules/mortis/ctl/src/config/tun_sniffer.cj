@@ -62,7 +62,7 @@ public func parseAuthentication(rawRecords: ArrayList<String>): Array<AuthUser> 
     return users.toArray()
 }
 
-func parseIPV6(rawCfg: RawConfig): Unit {
+func parseIPV6(rawCfg: raana_clash.ClashConfigIR): Unit {
     if (!rawCfg.IPv6 || !verifyIP6()) {
         rawCfg.DNS.FakeIPRange6 = ""
         rawCfg.Tun.Inet6Address.clear()
@@ -70,7 +70,7 @@ func parseIPV6(rawCfg: RawConfig): Unit {
 }
 
 // public：供 verify 向量测试。
-public func parseTun(rawTun: RawTun, dnsCfg: DNS, general: General): Unit {
+public func parseTun(rawTun: raana_clash.TunConfigIR, dnsCfg: DNS, general: General): Unit {
     var tunAddressPrefix = dnsCfg.FakeIPRange
     if (!tunAddressPrefix.IsValid()) {
         tunAddressPrefix = netip.MustParsePrefix("198.18.0.1/16")
@@ -134,7 +134,7 @@ public func parseTun(rawTun: RawTun, dnsCfg: DNS, general: General): Unit {
 }
 
 // public：供 verify 向量测试。
-public func parseTuicServer(rawTuic: RawTuicServer, general: General): Unit {
+public func parseTuicServer(rawTuic: raana_clash.TuicServerIR, general: General): Unit {
     let t = LC.TuicServer()
     t.Enable = rawTuic.Enable
     t.Listen = rawTuic.Listen
@@ -152,7 +152,7 @@ public func parseTuicServer(rawTuic: RawTuicServer, general: General): Unit {
 }
 
 // public：供 verify 向量测试。
-public func parseSniffer(snifferRaw: RawSniffer,
+public func parseSniffer(snifferRaw: raana_clash.SnifferConfigIR,
         ruleProviders: HashMap<String, P.RuleProvider>): sniffer.Config {
     let snifferConfig = sniffer.Config()
     snifferConfig.Enable = snifferRaw.Enable

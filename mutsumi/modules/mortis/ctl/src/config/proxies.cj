@@ -58,7 +58,7 @@ func filterSkippedFromGroup(mapping: HashMap<String, Any>, skippedNames: HashSet
     return out
 }
 
-func parseProxies(cfg: RawConfig): (HashMap<String, constant.Proxy>, HashMap<String, P.ProxyProvider>) {
+func parseProxies(cfg: raana_clash.ClashConfigIR): (HashMap<String, constant.Proxy>, HashMap<String, P.ProxyProvider>) {
     let proxies = HashMap<String, constant.Proxy>()
     let providersMap = HashMap<String, P.ProxyProvider>()
     let proxiesConfig = cfg.Proxy

@@ -50,7 +50,7 @@ import mutsumi_core.rules.wrapper as RW
 
 // AuthUser 内聚于 config 包：MiaoMeng 未建 auth 包（listener/reality 等未移植 [-]）。
 
-public func parseGeneral(cfg: RawConfig): General { // public：供 verify 向量测试
+public func parseGeneral(cfg: raana_clash.ClashConfigIR): General { // public：供 verify 向量测试
     if (cfg.GlobalClientFingerprint != "") {
         log.Errorln("The `global-client-fingerprint` configuration is removed, " +
             "please set `client-fingerprint` directly on the proxy instead")
@@ -109,7 +109,7 @@ func pathIsLocal(p: String): Bool {
     return true
 }
 
-func parseController(cfg: RawConfig): Controller {
+func parseController(cfg: raana_clash.ClashConfigIR): Controller {
     let uiPath = cfg.ExternalUI
     if (uiPath != "" && !constant.Path.IsSafePath(uiPath)) {
         throw constant.Path.ErrNotSafePath(uiPath)
@@ -134,7 +134,7 @@ func parseController(cfg: RawConfig): Controller {
     return c
 }
 
-func parseExperimental(cfg: RawConfig): Experimental {
+func parseExperimental(cfg: raana_clash.ClashConfigIR): Experimental {
     let e = Experimental()
     e.QUICGoDisableGSO = cfg.Experimental.QUICGoDisableGSO
     e.QUICGoDisableECN = cfg.Experimental.QUICGoDisableECN
@@ -142,7 +142,7 @@ func parseExperimental(cfg: RawConfig): Experimental {
     return e
 }
 
-func parseIPTables(cfg: RawConfig): IPTables {
+func parseIPTables(cfg: raana_clash.ClashConfigIR): IPTables {
     let i = IPTables()
     i.Enable = cfg.IPTables.Enable
     i.InboundInterface = cfg.IPTables.InboundInterface
@@ -151,7 +151,7 @@ func parseIPTables(cfg: RawConfig): IPTables {
     return i
 }
 
-func parseNTP(cfg: RawConfig): NTP {
+func parseNTP(cfg: raana_clash.ClashConfigIR): NTP {
     let n = NTP()
     n.Enable = cfg.NTP.Enable
     n.Server = cfg.NTP.Server
@@ -162,14 +162,14 @@ func parseNTP(cfg: RawConfig): NTP {
     return n
 }
 
-func parseProfile(cfg: RawConfig): Profile {
+func parseProfile(cfg: raana_clash.ClashConfigIR): Profile {
     let p = Profile()
     p.StoreSelected = cfg.Profile.StoreSelected
     p.StoreFakeIP = cfg.Profile.StoreFakeIP
     return p
 }
 
-func parseTLS(cfg: RawConfig): TLS {
+func parseTLS(cfg: raana_clash.ClashConfigIR): TLS {
     let t = TLS()
     t.Certificate = cfg.TLS.Certificate
     t.PrivateKey = cfg.TLS.PrivateKey

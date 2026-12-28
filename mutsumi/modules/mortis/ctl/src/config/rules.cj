@@ -50,7 +50,7 @@ import mutsumi_core.rules.wrapper as RW
 
 // AuthUser 内聚于 config 包：MiaoMeng 未建 auth 包（listener/reality 等未移植 [-]）。
 
-func parseListeners(cfg: RawConfig): HashMap<String, constant.InboundListener> {
+func parseListeners(cfg: raana_clash.ClashConfigIR): HashMap<String, constant.InboundListener> {
     let listeners = HashMap<String, constant.InboundListener>()
     var index: Int64 = 0
     for (mapping in cfg.Listeners) {
@@ -74,7 +74,7 @@ func parseListeners(cfg: RawConfig): HashMap<String, constant.InboundListener> {
 // parseRuleProviders 解析 rule-providers。
 // 差异：上游先 SetTunnel(T.Tunnel) 注入全局 Tunnel 再解析；MiaoMeng tunnel 包
 // 未移植 [-]，跳过注入（provider 内 Tunnel 引用为 Option，缺失时按无 Tunnel 处理）。
-func parseRuleProviders(cfg: RawConfig): HashMap<String, P.RuleProvider> {
+func parseRuleProviders(cfg: raana_clash.ClashConfigIR): HashMap<String, P.RuleProvider> {
     let ruleProviders = HashMap<String, P.RuleProvider>()
     // RP.SetTunnel(T.Tunnel)：跳过（tunnel 未移植）
     for ((name, mapping) in cfg.RuleProvider) {
@@ -85,7 +85,7 @@ func parseRuleProviders(cfg: RawConfig): HashMap<String, P.RuleProvider> {
 }
 
 // public：供 verify 向量测试。
-public func parseSubRules(cfg: RawConfig, proxies: HashMap<String, constant.Proxy>,
+public func parseSubRules(cfg: raana_clash.ClashConfigIR, proxies: HashMap<String, constant.Proxy>,
         ruleProviders: HashMap<String, P.RuleProvider>): HashMap<String, Array<constant.Rule>> {
     let subRules = HashMap<String, Array<constant.Rule>>()
     let keys = ArrayList<String>()
