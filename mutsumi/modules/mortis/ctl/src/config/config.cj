@@ -319,6 +319,24 @@ public func Parse(buf: Array<Byte>): (Option<Config>, Option<Exception>) {
     return ParseIR(irCfg)
 }
 
+// ParseWithCache skips YAML AST parsing when the offline IR snapshot matches
+// schema_version and raw content SHA-256; falls back cleanly on miss/mismatch/corruption.
+// Returns (config, error, cacheHit).
+public func ParseWithCache(buf: Array<Byte>, cachePath: String): (Option<Config>, Option<Exception>, Bool) {
+    raana_clash.registerProviderCodecs()
+    let (irCfg, err, hit) = raana_clash.UnmarshalClashConfigWithCache(
+        buf,
+        cachePath,
+        defaultGeodataMode: geodata.GeodataMode(),
+        defaultUA: "clash.meta/${constant.Version}"
+    )
+    if (err.isSome()) {
+        return (None, err, false)
+    }
+    let (cfgOpt, buildErr) = ParseIR(irCfg)
+    return (cfgOpt, buildErr, hit)
+}
+
 func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
     let config = Config()
     log.Infoln("Start initial configuration in progress") // Segment finished in xxm

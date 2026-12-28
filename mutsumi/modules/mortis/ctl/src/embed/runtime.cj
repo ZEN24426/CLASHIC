@@ -75,6 +75,16 @@ public class EmbedSession {
         if (yamlBytes.size == 0) {
             return (None, Some(Exception("empty yaml config")))
         }
+        if (this.homeDir != "") {
+            let cachePath = "${this.homeDir}/config.ir.cache.json"
+            let (cfgOpt, errOpt, hit) = config.ParseWithCache(yamlBytes, cachePath)
+            if (hit) {
+                executor.TraceNativeStage("ir_cache_hit")
+            } else {
+                executor.TraceNativeStage("ir_cache_miss")
+            }
+            return (cfgOpt, errOpt)
+        }
         return config.Parse(yamlBytes)
     }
 

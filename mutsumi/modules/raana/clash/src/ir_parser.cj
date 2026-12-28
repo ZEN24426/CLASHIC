@@ -491,18 +491,83 @@ func applySnifferMap(sn: SnifferIR, m: HashMap<String, Any>): Unit {
     }
 }
 
-func finalizeProxy(node: ProxySpec, ir: ClashIR, proxyIdx: Int64): Int64 {
+func extractLineNumber(msg: String): Int64 {
+    let marker = "line "
+    if (let Some(idx) <- msg.indexOf(marker)) {
+        let bytes = msg.toArray()
+        var p = idx + marker.size
+        var acc: Int64 = 0
+        var any = false
+        while (p < bytes.size && bytes[p] >= 48 && bytes[p] <= 57) {
+            acc = acc * 10 + Int64(bytes[p] - 48)
+            any = true
+            p += 1
+        }
+        if (any) {
+            return acc
+        }
+    }
+    return 0
+}
+
+func snippetAroundLine(rawText: String, targetLine: Int64): String {
+    if (rawText.size == 0) {
+        return ""
+    }
+    let lines = rawText.split("\n")
+    let startIdx: Int64 = if (targetLine > 1) { targetLine - 2 } else { 0 }
+    let endIdx: Int64 = if (targetLine > 0 && targetLine < lines.size) { targetLine + 1 } else if (lines.size < 3) { lines.size } else { 3 }
+    let sb = StringBuilder()
+    var i = startIdx
+    while (i < endIdx && i < lines.size) {
+        if (sb.size > 0) { sb.append("\n") }
+        sb.append("L${i + 1}: ")
+        sb.append(redactSensitiveText(lines[i]))
+        i += 1
+    }
+    return sb.toString()
+}
+
+func findProxyLine(rawText: String, proxyName: String): Int64 {
+    if (proxyName == "" || rawText.size == 0) {
+        return 0
+    }
+    let lines = rawText.split("\n")
+    var i: Int64 = 0
+    while (i < lines.size) {
+        if (lines[i].contains(proxyName)) {
+            return i + 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+func failWithReport(stage: String, location: String, reason: String, rawText: String, lineNo: Int64): (Option<ClashIR>, Option<Exception>) {
+    let rep = TranslationReport()
+    rep.errorStage = stage
+    rep.errorLocation = location
+    rep.errorReason = redactSensitiveText(reason)
+    rep.errorSnippet = snippetAroundLine(rawText, lineNo)
+    SetLatestReport(rep)
+    let locPrefix = if (location != "") { "[${stage} @ ${location}] " } else { "[${stage}] " }
+    return (None, Some(Exception("${locPrefix}${reason}")))
+}
+
+func finalizeProxy(node: ProxySpec, ir: ClashIR, proxyIdx: Int64, rawText: String): Int64 {
     ir.report.totalProxies += 1
     let dispName = if (node.name == "") { "<unnamed>" } else { node.name }
     if (node.proxyType == "vless" && (node.network == "xhttp" || node.network == "splithttp")) {
         if (node.name != "") {
             ir.skippedProxyNames.add(node.name)
         }
+        let lineNo = findProxyLine(rawText, node.name)
+        let locStr = if (lineNo > 0) { "proxies[${proxyIdx}] (line ${lineNo})" } else { "proxies[${proxyIdx}]" }
         let reason = "vless outbound network ${node.network} is not supported"
-        let w = "[raana_clash] skip unsupported proxy ${proxyIdx} (${dispName}): ${reason}"
+        let w = "[raana_clash] skip unsupported ${locStr} (${dispName}): ${reason}"
         ir.warnings.add(w)
         ir.report.warnings.add(w)
-        ir.report.skippedProxies.add(SkippedProxyReport(proxyIdx, dispName, node.proxyType, reason))
+        ir.report.skippedProxies.add(SkippedProxyReport(proxyIdx, dispName, node.proxyType, reason, line: lineNo))
         log.Warnln(w)
     } else {
         ir.proxies.add(node)
@@ -516,18 +581,20 @@ func finalizeProxy(node: ProxySpec, ir: ClashIR, proxyIdx: Int64): Int64 {
 public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>) {
     let t0 = MonoTime.now()
     if (buf.size == 0) {
-        return (None, Some(Exception("empty yaml config")))
+        return failWithReport("yaml_input", "root", "empty yaml config", "", 0)
     }
     let rawText = stripUtf8BomAndNormalizeEol(buf)
     if (rawText.startsWith(AgeArmorHeader)) {
-        return (None, Some(Exception("decrypt config error: age decrypt not supported")))
+        return failWithReport("yaml_decrypt", "line 1", "decrypt config error: age decrypt not supported", "", 1)
     }
-    // Strip YAML directive lines (e.g. %YAML 1.2) which mutsumi_schema.common.yaml does not consume.
+    // Strip YAML directive lines (e.g. %YAML 1.2) which raana_clash.yaml does not consume.
     let cleanedSb = StringBuilder()
     var skippingDirectives = true
+    var directiveLines: Int64 = 0
     for (ln in rawText.split("\n")) {
         let tr = ln.trimAscii()
         if (skippingDirectives && tr.startsWith("%")) {
+            directiveLines += 1
             continue
         }
         if (tr.size > 0) {
@@ -542,14 +609,17 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
     try {
         rootAny = yaml.Unmarshal(text)
     } catch (e: Exception) {
-        return (None, Some(Exception("yaml syntax error: ${e.message}")))
+        let errLine = extractLineNumber(e.message)
+        let origLine = if (errLine > 0) { errLine + directiveLines } else { 0 }
+        let loc = if (origLine > 0) { "line ${origLine}" } else { "document" }
+        return failWithReport("yaml_parse", loc, "yaml syntax error: ${e.message}", rawText, origLine)
     }
 
     if (isYamlNull(rootAny)) {
         return (Some(ClashIR()), None)
     }
     if (!(rootAny is HashMap<String, Any>)) {
-        return (None, Some(Exception("yaml syntax error: expected mapping at document root")))
+        return failWithReport("yaml_schema", "root", "yaml syntax error: expected mapping at document root", rawText, 1 + directiveLines)
     }
     let root = (rootAny as HashMap<String, Any>).getOrThrow()
 
@@ -565,7 +635,9 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
             }
         }
         if (onlyColons) {
-            return (None, Some(Exception("yaml syntax error: invalid top-level key '${rawKey}'")))
+            let lineNo = findProxyLine(rawText, rawKey)
+            let loc = if (lineNo > 0) { "line ${lineNo} key '${rawKey}'" } else { "key '${rawKey}'" }
+            return failWithReport("yaml_schema", loc, "yaml syntax error: invalid top-level key '${rawKey}'", rawText, lineNo)
         }
         let (key, renamed) = mapLegacyTopLevelKey(rawKey)
         if (renamed) {
@@ -581,7 +653,7 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
                 for (item in (val as ArrayList<Any>).getOrThrow()) {
                     if (item is HashMap<String, Any>) {
                         let node = parseProxyNode((item as HashMap<String, Any>).getOrThrow())
-                        proxyIdx = finalizeProxy(node, ir, proxyIdx)
+                        proxyIdx = finalizeProxy(node, ir, proxyIdx, rawText)
                     }
                 }
             }

@@ -7,12 +7,14 @@ public class SkippedProxyReport {
     public let name: String
     public let proxyType: String
     public let reason: String
+    public let line: Int64
 
-    public init(index: Int64, name: String, proxyType: String, reason: String) {
+    public init(index: Int64, name: String, proxyType: String, reason: String, line!: Int64 = 0) {
         this.index = index
         this.name = name
         this.proxyType = proxyType
         this.reason = reason
+        this.line = line
     }
 }
 
@@ -60,8 +62,16 @@ public class TranslationReport {
     public var prunedGroups: ArrayList<PrunedGroupReport> = ArrayList<PrunedGroupReport>()
     public var warnings: ArrayList<String> = ArrayList<String>()
     public var parseDurationUs: Int64 = 0
+    public var errorStage: String = ""
+    public var errorLocation: String = ""
+    public var errorReason: String = ""
+    public var errorSnippet: String = ""
 
     public init() {}
+
+    public func toDiagnosticBundleJson(): String {
+        return buildDiagnosticBundleJson(this)
+    }
 
     public func toJson(): String {
         let sb = StringBuilder()
@@ -71,7 +81,7 @@ public class TranslationReport {
         var i: Int64 = 0
         for (sp in skippedProxies) {
             if (i > 0) { sb.append(",") }
-            sb.append("{\"index\":${sp.index},\"name\":\"${jsonEscape(sp.name)}\",\"type\":\"${jsonEscape(sp.proxyType)}\",\"reason\":\"${jsonEscape(sp.reason)}\"}")
+            sb.append("{\"index\":${sp.index},\"line\":${sp.line},\"name\":\"${jsonEscape(sp.name)}\",\"type\":\"${jsonEscape(sp.proxyType)}\",\"reason\":\"${jsonEscape(sp.reason)}\"}")
             i += 1
         }
         sb.append("],\"pruned_groups\":[")
@@ -88,7 +98,8 @@ public class TranslationReport {
             sb.append("\"${jsonEscape(w)}\"")
             i += 1
         }
-        sb.append("],\"parse_duration_us\":${parseDurationUs}}")
+        sb.append("],\"parse_duration_us\":${parseDurationUs}")
+        sb.append(",\"diagnostic\":${buildDiagnosticBundleJson(this)}}")
         return sb.toString()
     }
 }
