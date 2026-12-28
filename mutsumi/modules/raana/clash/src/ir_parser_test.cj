@@ -151,7 +151,7 @@ Rule:
 
         @Expect(ir.proxyGroups[1].groupType, "url-test")
         @Expect(ir.proxyGroups[1].interval, 300)
-        @Expect(ir.proxyGroups[1].tolerance, 50)
+        @Expect(ir.proxyGroups[1].tolerance, UInt16(50))
         @Expect(ir.proxyGroups[1].lazy, true)
         @Expect(ir.proxyGroups[1].proxies.size, 1)
 

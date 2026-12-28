@@ -3,6 +3,7 @@ package raana_clash
 import std.collection.{ArrayList, HashMap}
 import mutsumi_base.common.netip
 import mutsumi_base.common.orderedmap.OrderedMap
+import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
 import mutsumi_schema.common.structure
 
 public class CorsIR {
@@ -265,8 +266,8 @@ public class ClashConfigIR {
     public var DisableKeepAlive: Bool = false
     public var ProxyProvider: HashMap<String, HashMap<String, Any>> = HashMap<String, HashMap<String, Any>>()
     public var RuleProvider: HashMap<String, HashMap<String, Any>> = HashMap<String, HashMap<String, Any>>()
-    public var Proxy: ArrayList<HashMap<String, Any>> = ArrayList<HashMap<String, Any>>()
-    public var ProxyGroup: ArrayList<HashMap<String, Any>> = ArrayList<HashMap<String, Any>>()
+    public var Proxy: ArrayList<ProxySpec> = ArrayList<ProxySpec>()
+    public var ProxyGroup: ArrayList<ProxyGroupSpec> = ArrayList<ProxyGroupSpec>()
     public var Rule: ArrayList<String> = ArrayList<String>()
     public var SubRules: HashMap<String, ArrayList<String>> = HashMap<String, ArrayList<String>>()
     public var Listeners: ArrayList<HashMap<String, Any>> = ArrayList<HashMap<String, Any>>()
@@ -319,12 +320,8 @@ public func UnmarshalClashConfig(buf: Array<Byte>, defaultGeodataMode!: Bool = f
 
     cfg.Rule = ir.rules
 
-    for (grp in ir.proxyGroups) {
-        cfg.ProxyGroup.add(grp.toMapping())
-    }
-    for (p in ir.proxies) {
-        cfg.Proxy.add(proxyIRToMapping(p))
-    }
+    cfg.ProxyGroup = ir.proxyGroups
+    cfg.Proxy = ir.proxies
 
     let d = ir.dns
     cfg.DNS.Enable = d.enable

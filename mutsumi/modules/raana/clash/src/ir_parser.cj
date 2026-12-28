@@ -3,6 +3,7 @@ package raana_clash
 import std.collection.{ArrayList, HashMap, HashSet}
 import std.time.MonoTime
 import mutsumi_schema.common.json.JsonNull
+import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
 import raana_clash.yaml
 import mutsumi_log.log
 
@@ -116,6 +117,16 @@ func appendStringList(target: ArrayList<String>, v: Any): Unit {
     }
 }
 
+func applyStringMap(target: HashMap<String, String>, v: Any): Unit {
+    if (v is HashMap<String, Any>) {
+        for ((hk, hv) in (v as HashMap<String, Any>).getOrThrow()) {
+            if (let Some(s) <- asString(hv)) {
+                target.add(hk, s)
+            }
+        }
+    }
+}
+
 func applyGeneralField(gen: GeneralIR, key: String, val: Any): Unit {
     if (isYamlNull(val)) {
         return
@@ -141,49 +152,291 @@ func applyGeneralField(gen: GeneralIR, key: String, val: Any): Unit {
     else if (key == "routing-mark") { gen.routingMark = asInt64(val, gen.routingMark) }
 }
 
-func parseProxyNode(m: HashMap<String, Any>): ProxyIR {
-    let p = ProxyIR()
+func applyWsOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    p.ws.present = true
+    for ((k, v) in m) {
+        if (isYamlNull(v)) { continue }
+        let lk = lowerAscii(k)
+        if (lk == "path") { if (let Some(s) <- asString(v)) { p.ws.path = s } }
+        else if (lk == "headers") { applyStringMap(p.ws.headers, v) }
+        else if (lk == "max-early-data") { p.ws.maxEarlyData = asInt64(v, p.ws.maxEarlyData) }
+        else if (lk == "early-data-header-name") { if (let Some(s) <- asString(v)) { p.ws.earlyDataHeaderName = s } }
+        else if (lk == "v2ray-http-upgrade") { p.ws.v2rayHttpUpgrade = asBool(v, p.ws.v2rayHttpUpgrade) }
+        else if (lk == "v2ray-http-upgrade-fast-open") { p.ws.v2rayHttpUpgradeFastOpen = asBool(v, p.ws.v2rayHttpUpgradeFastOpen) }
+    }
+}
+
+func applyGrpcOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    p.grpc.present = true
+    for ((k, v) in m) {
+        if (isYamlNull(v)) { continue }
+        let lk = lowerAscii(k)
+        if (lk == "grpc-service-name") { if (let Some(s) <- asString(v)) { p.grpc.grpcServiceName = s } }
+        else if (lk == "grpc-user-agent") { if (let Some(s) <- asString(v)) { p.grpc.grpcUserAgent = s } }
+        else if (lk == "ping-interval") { p.grpc.pingInterval = asInt64(v, p.grpc.pingInterval) }
+        else if (lk == "max-connections") { p.grpc.maxConnections = asInt64(v, p.grpc.maxConnections) }
+        else if (lk == "min-streams") { p.grpc.minStreams = asInt64(v, p.grpc.minStreams) }
+        else if (lk == "max-streams") { p.grpc.maxStreams = asInt64(v, p.grpc.maxStreams) }
+    }
+}
+
+func applyH2Opts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    p.h2.present = true
+    for ((k, v) in m) {
+        if (isYamlNull(v)) { continue }
+        let lk = lowerAscii(k)
+        if (lk == "path") { if (let Some(s) <- asString(v)) { p.h2.path = s } }
+        else if (lk == "host") { appendStringList(p.h2.host, v) }
+    }
+}
+
+func applyRealityOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    p.tls.reality.present = true
+    for ((k, v) in m) {
+        if (isYamlNull(v)) { continue }
+        let lk = lowerAscii(k)
+        if (lk == "public-key") { if (let Some(s) <- asString(v)) { p.tls.reality.publicKey = s } }
+        else if (lk == "short-id") { if (let Some(s) <- asString(v)) { p.tls.reality.shortId = s } }
+        else if (lk == "support-x25519mlkem768") { p.tls.reality.supportX25519MLKEM768 = asBool(v, p.tls.reality.supportX25519MLKEM768) }
+    }
+}
+
+func applySmuxOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    p.smux.present = true
+    for ((k, v) in m) {
+        if (isYamlNull(v)) { continue }
+        let lk = lowerAscii(k)
+        if (lk == "enabled") { p.smux.enabled = asBool(v, p.smux.enabled) }
+        else if (lk == "protocol") { if (let Some(s) <- asString(v)) { p.smux.protocol = s } }
+        else if (lk == "max-connections") { p.smux.maxConnections = asInt64(v, p.smux.maxConnections) }
+        else if (lk == "min-streams") { p.smux.minStreams = asInt64(v, p.smux.minStreams) }
+        else if (lk == "max-streams") { p.smux.maxStreams = asInt64(v, p.smux.maxStreams) }
+        else if (lk == "padding") { p.smux.padding = asBool(v, p.smux.padding) }
+        else if (lk == "statistic") { p.smux.statistic = asBool(v, p.smux.statistic) }
+        else if (lk == "only-tcp") { p.smux.onlyTcp = asBool(v, p.smux.onlyTcp) }
+        else if (lk == "brutal-opts") {
+            if (v is HashMap<String, Any>) {
+                for ((bk, bv) in (v as HashMap<String, Any>).getOrThrow()) {
+                    if (isYamlNull(bv)) { continue }
+                    let blk = lowerAscii(bk)
+                    if (blk == "enabled") { p.smux.brutal.enabled = asBool(bv, p.smux.brutal.enabled) }
+                    else if (blk == "up") { if (let Some(s) <- asString(bv)) { p.smux.brutal.up = s } }
+                    else if (blk == "down") { if (let Some(s) <- asString(bv)) { p.smux.brutal.down = s } }
+                }
+            }
+        }
+    }
+}
+
+func applyPluginOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    for ((k, v) in m) {
+        if (isYamlNull(v)) { continue }
+        let lk = lowerAscii(k)
+        if (lk == "mode") { if (let Some(s) <- asString(v)) { p.ssPlugin.mode = s } }
+        else if (lk == "host") { if (let Some(s) <- asString(v)) { p.ssPlugin.host = s } }
+        else if (lk == "path") { if (let Some(s) <- asString(v)) { p.ssPlugin.path = s } }
+        else if (lk == "tls") { p.ssPlugin.tls = asBool(v, p.ssPlugin.tls) }
+        else if (lk == "skip-cert-verify") { p.ssPlugin.skipCertVerify = asBool(v, p.ssPlugin.skipCertVerify) }
+        else if (lk == "name-cert-verify") { if (let Some(s) <- asString(v)) { p.ssPlugin.nameCertVerify = s } }
+        else if (lk == "certificate") { if (let Some(s) <- asString(v)) { p.ssPlugin.certificate = s } }
+        else if (lk == "private-key") { if (let Some(s) <- asString(v)) { p.ssPlugin.privateKey = s } }
+        else if (lk == "fingerprint") { if (let Some(s) <- asString(v)) { p.ssPlugin.fingerprint = s } }
+        else if (lk == "mux") { p.ssPlugin.mux = asBool(v, p.ssPlugin.mux) }
+        else if (lk == "headers") { applyStringMap(p.ssPlugin.headers, v) }
+        else if (lk == "v2ray-http-upgrade") { p.ssPlugin.v2rayHttpUpgrade = asBool(v, p.ssPlugin.v2rayHttpUpgrade) }
+        else if (lk == "v2ray-http-upgrade-fast-open") { p.ssPlugin.v2rayHttpUpgradeFastOpen = asBool(v, p.ssPlugin.v2rayHttpUpgradeFastOpen) }
+        else if (lk == "password") { if (let Some(s) <- asString(v)) { p.ssPlugin.password = s } }
+        else if (lk == "version") { p.ssPlugin.version = asInt64(v, p.ssPlugin.version) }
+        else if (lk == "alpn") { appendStringList(p.ssPlugin.alpn, v) }
+    }
+}
+
+func parseProxyNode(m: HashMap<String, Any>): ProxySpec {
+    let p = ProxySpec()
     for ((k, v) in m) {
         if (k == "<<" || isYamlNull(v)) {
             continue
         }
         let lk = lowerAscii(k)
+        // Core identity & auth
         if (lk == "name") { if (let Some(s) <- asString(v)) { p.name = s.trimAscii() } }
         else if (lk == "type") { if (let Some(s) <- asString(v)) { p.proxyType = lowerAscii(s.trimAscii()) } }
         else if (lk == "server") { if (let Some(s) <- asString(v)) { p.server = s.trimAscii() } }
-        else if (lk == "port") { p.port = asInt64(v, p.port) }
-        else if (lk == "network") { if (let Some(s) <- asString(v)) { p.network = lowerAscii(s.trimAscii()) } }
-        else if (lk == "tls") { p.tls = asBool(v, p.tls) }
-        else if (lk == "udp") { p.udp = asBool(v, p.udp) }
-        else if (lk == "sni" || lk == "servername") { if (let Some(s) <- asString(v)) { p.sni = s.trimAscii() } }
-        else if (lk == "skip-cert-verify") { p.skipCertVerify = asBool(v, p.skipCertVerify) }
+        else if (lk == "port") {
+            p.port = asInt64(v, p.port)
+            p.hasPort = true
+        }
         else if (lk == "uuid") { if (let Some(s) <- asString(v)) { p.uuid = s.trimAscii() } }
+        else if (lk == "username") { if (let Some(s) <- asString(v)) { p.username = s } }
         else if (lk == "password") { if (let Some(s) <- asString(v)) { p.password = s } }
         else if (lk == "cipher") { if (let Some(s) <- asString(v)) { p.cipher = s.trimAscii() } }
-        else {
-            p.extras.add(k, v)
+        else if (lk == "alterid") { p.alterId = asInt64(v, p.alterId) }
+        else if (lk == "flow") { if (let Some(s) <- asString(v)) { p.flow = s.trimAscii() } }
+        else if (lk == "encryption") { if (let Some(s) <- asString(v)) { p.encryption = s } }
+        else if (lk == "network") { if (let Some(s) <- asString(v)) { p.network = lowerAscii(s.trimAscii()) } }
+        else if (lk == "udp") {
+            p.udp = asBool(v, p.udp)
+            p.hasUdp = true
         }
+        else if (lk == "packet-addr") { p.packetAddr = asBool(v, p.packetAddr) }
+        else if (lk == "xudp") { p.xudp = asBool(v, p.xudp) }
+        else if (lk == "packet-encoding") { if (let Some(s) <- asString(v)) { p.packetEncoding = s } }
+        else if (lk == "plugin") { if (let Some(s) <- asString(v)) { p.plugin = s } }
+        else if (lk == "udp-over-tcp") { p.udpOverTcp = asBool(v, p.udpOverTcp) }
+        // Dialer basic options
+        else if (lk == "tfo") { p.dialer.tfo = asBool(v, p.dialer.tfo) }
+        else if (lk == "mptcp") { p.dialer.mptcp = asBool(v, p.dialer.mptcp) }
+        else if (lk == "interface-name") { if (let Some(s) <- asString(v)) { p.dialer.interfaceName = s } }
+        else if (lk == "routing-mark") { p.dialer.routingMark = asInt64(v, p.dialer.routingMark) }
+        else if (lk == "ip-version") { if (let Some(s) <- asString(v)) { p.dialer.ipVersion = s } }
+        else if (lk == "dialer-proxy") { if (let Some(s) <- asString(v)) { p.dialer.dialerProxy = s } }
+        // TLS options
+        else if (lk == "tls") { p.tls.enabled = asBool(v, p.tls.enabled) }
+        else if (lk == "sni" || lk == "servername") { if (let Some(s) <- asString(v)) { p.tls.sni = s.trimAscii() } }
+        else if (lk == "alpn") { appendStringList(p.tls.alpn, v) }
+        else if (lk == "skip-cert-verify") { p.tls.skipCertVerify = asBool(v, p.tls.skipCertVerify) }
+        else if (lk == "name-cert-verify") { if (let Some(s) <- asString(v)) { p.tls.nameCertVerify = s } }
+        else if (lk == "fingerprint") { if (let Some(s) <- asString(v)) { p.tls.fingerprint = s } }
+        else if (lk == "certificate") { if (let Some(s) <- asString(v)) { p.tls.certificate = s } }
+        else if (lk == "private-key") {
+            if (let Some(s) <- asString(v)) {
+                p.tls.privateKey = s
+                p.ssh.privateKey = s
+            }
+        }
+        else if (lk == "client-fingerprint") { if (let Some(s) <- asString(v)) { p.tls.clientFingerprint = s } }
+        // Transport & mux sub-maps
+        else if (lk == "ws-opts") { if (v is HashMap<String, Any>) { applyWsOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        else if (lk == "grpc-opts") { if (v is HashMap<String, Any>) { applyGrpcOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        else if (lk == "h2-opts") { if (v is HashMap<String, Any>) { applyH2Opts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        else if (lk == "reality-opts") { if (v is HashMap<String, Any>) { applyRealityOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        else if (lk == "smux") { if (v is HashMap<String, Any>) { applySmuxOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        else if (lk == "headers") {
+            let hm = HashMap<String, String>()
+            applyStringMap(hm, v)
+            p.httpHeaders = Some(hm)
+        }
+        // Rematch
+        else if (lk == "target-rematch-name") { if (let Some(s) <- asString(v)) { p.rematch.targetRematchName = Some(s) } }
+        else if (lk == "target-sub-rule") { if (let Some(s) <- asString(v)) { p.rematch.targetSubRule = Some(s) } }
+        // SS plugin
+        else if (lk == "plugin-opts") { if (v is HashMap<String, Any>) { applyPluginOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        // Trojan ss-opts
+        else if (lk == "ss-opts") {
+            if (v is HashMap<String, Any>) {
+                for ((sk, sv) in (v as HashMap<String, Any>).getOrThrow()) {
+                    if (isYamlNull(sv)) { continue }
+                    let slk = lowerAscii(sk)
+                    if (slk == "enabled") { p.trojanSs.enabled = asBool(sv, p.trojanSs.enabled) }
+                    else if (slk == "method") { if (let Some(s) <- asString(sv)) { p.trojanSs.method = s } }
+                    else if (slk == "password") { if (let Some(s) <- asString(sv)) { p.trojanSs.password = s } }
+                }
+            }
+        }
+        // Hysteria2
+        else if (lk == "ports") { if (let Some(s) <- asString(v)) { p.hysteria2.ports = s } }
+        else if (lk == "hop-interval") { if (let Some(s) <- asString(v)) { p.hysteria2.hopInterval = s } }
+        else if (lk == "obfs") {
+            if (let Some(s) <- asString(v)) {
+                p.hysteria2.obfs = s
+                p.ssr.obfs = s
+            }
+        }
+        else if (lk == "obfs-password") { if (let Some(s) <- asString(v)) { p.hysteria2.obfsPassword = s } }
+        else if (lk == "obfs-min-packet-size") { p.hysteria2.obfsMinPacketSize = asInt64(v, p.hysteria2.obfsMinPacketSize) }
+        else if (lk == "obfs-max-packet-size") { p.hysteria2.obfsMaxPacketSize = asInt64(v, p.hysteria2.obfsMaxPacketSize) }
+        else if (lk == "up") { if (let Some(s) <- asString(v)) { p.hysteria2.up = s } }
+        else if (lk == "down") { if (let Some(s) <- asString(v)) { p.hysteria2.down = s } }
+        // TUIC
+        else if (lk == "udp-relay-mode") { if (let Some(s) <- asString(v)) { p.tuic.udpRelayMode = s } }
+        else if (lk == "heartbeat-interval") { p.tuic.heartbeatInterval = asInt64(v, p.tuic.heartbeatInterval) }
+        else if (lk == "request-timeout") { p.tuic.requestTimeout = asInt64(v, p.tuic.requestTimeout) }
+        else if (lk == "max-udp-relay-packet-size") { p.tuic.maxUdpRelayPacketSize = asInt64(v, p.tuic.maxUdpRelayPacketSize) }
+        // SSR
+        else if (lk == "obfs-param") { if (let Some(s) <- asString(v)) { p.ssr.obfsParam = s } }
+        else if (lk == "protocol") { if (let Some(s) <- asString(v)) { p.ssr.protocol = s } }
+        else if (lk == "protocol-param") { if (let Some(s) <- asString(v)) { p.ssr.protocolParam = s } }
+        // Snell
+        else if (lk == "psk") { if (let Some(s) <- asString(v)) { p.snell.psk = s } }
+        else if (lk == "userkey") { if (let Some(s) <- asString(v)) { p.snell.userKey = s } }
+        else if (lk == "version") { p.snell.version = asInt64(v, p.snell.version) }
+        else if (lk == "reuse") { p.snell.reuse = asBool(v, p.snell.reuse) }
+        else if (lk == "mode") { if (let Some(s) <- asString(v)) { p.snell.mode = s } }
+        else if (lk == "obfs-opts") {
+            if (v is HashMap<String, Any>) {
+                for ((ok, ov) in (v as HashMap<String, Any>).getOrThrow()) {
+                    if (isYamlNull(ov)) { continue }
+                    let olk = lowerAscii(ok)
+                    if (olk == "mode") { if (let Some(s) <- asString(ov)) { p.snell.obfs.mode = s } }
+                    else if (olk == "host") { if (let Some(s) <- asString(ov)) { p.snell.obfs.host = s } }
+                }
+            }
+        }
+        // SSH
+        else if (lk == "private-key-passphrase") { if (let Some(s) <- asString(v)) { p.ssh.privateKeyPassphrase = s } }
+        else if (lk == "host-key") { appendStringList(p.ssh.hostKey, v) }
+        else if (lk == "host-key-algorithms") { appendStringList(p.ssh.hostKeyAlgorithms, v) }
+        // AnyTLS
+        else if (lk == "client-metadata") { if (let Some(s) <- asString(v)) { p.anyTls.clientMetadata = s } }
+        else if (lk == "disable-reuse") { p.anyTls.disableReuse = asBool(v, p.anyTls.disableReuse) }
+        else if (lk == "idle-session-check-interval") { p.anyTls.idleSessionCheckInterval = asInt64(v, p.anyTls.idleSessionCheckInterval) }
+        else if (lk == "idle-session-timeout") { p.anyTls.idleSessionTimeout = asInt64(v, p.anyTls.idleSessionTimeout) }
+        else if (lk == "min-idle-session") { p.anyTls.minIdleSession = asInt64(v, p.anyTls.minIdleSession) }
+        // TrustTunnel
+        else if (lk == "max-connections") { p.trustTunnel.maxConnections = asInt64(v, p.trustTunnel.maxConnections) }
+        else if (lk == "min-streams") { p.trustTunnel.minStreams = asInt64(v, p.trustTunnel.minStreams) }
+        else if (lk == "max-streams") { p.trustTunnel.maxStreams = asInt64(v, p.trustTunnel.maxStreams) }
+        // GostRelay
+        else if (lk == "forward") { p.gostRelay.forward = asBool(v, p.gostRelay.forward) }
+        else if (lk == "ws") { p.gostRelay.ws = asBool(v, p.gostRelay.ws) }
+        else if (lk == "mux") { p.gostRelay.mux = asBool(v, p.gostRelay.mux) }
     }
     return p
 }
 
-func parseProxyGroupNode(m: HashMap<String, Any>): ProxyGroupIR {
-    let g = ProxyGroupIR()
+func parseProxyGroupNode(m: HashMap<String, Any>): ProxyGroupSpec {
+    let g = ProxyGroupSpec()
     for ((k, v) in m) {
-        if (k == "<<" || isYamlNull(v)) {
+        if (k == "<<") {
             continue
         }
         let lk = lowerAscii(k)
+        // Track deprecated keys even if null (matching upstream config.contains check)
+        if (lk == "routing-mark") { g.hasRoutingMark = true; continue }
+        if (lk == "interface-name") { g.hasInterfaceName = true; continue }
+        if (lk == "dialer-proxy") { g.hasDialerProxy = true; continue }
+        if (isYamlNull(v)) {
+            continue
+        }
         if (lk == "name") { if (let Some(s) <- asString(v)) { g.name = s.trimAscii() } }
         else if (lk == "type") { if (let Some(s) <- asString(v)) { g.groupType = lowerAscii(s.trimAscii()) } }
-        else if (lk == "url") { if (let Some(s) <- asString(v)) { g.url = s.trimAscii() } }
-        else if (lk == "interval") { g.interval = asInt64(v, g.interval) }
-        else if (lk == "tolerance") { g.tolerance = asInt64(v, g.tolerance) }
-        else if (lk == "lazy") { g.lazy = asBool(v, g.lazy) }
-        else if (lk == "strategy") { if (let Some(s) <- asString(v)) { g.strategy = s.trimAscii() } }
-        else if (lk == "hidden") { g.hidden = asBool(v, g.hidden) }
         else if (lk == "proxies") { appendStringList(g.proxies, v) }
         else if (lk == "use") { appendStringList(g.use, v) }
+        else if (lk == "url") { if (let Some(s) <- asString(v)) { g.url = s.trimAscii() } }
+        else if (lk == "interval") { g.interval = asInt64(v, g.interval) }
+        else if (lk == "timeout") { g.timeout = asInt64(v, g.timeout) }
+        else if (lk == "max-failed-times") { g.maxFailedTimes = asInt64(v, g.maxFailedTimes) }
+        else if (lk == "empty-fallback") { if (let Some(s) <- asString(v)) { g.emptyFallback = s.trimAscii() } }
+        else if (lk == "lazy") { g.lazy = asBool(v, g.lazy) }
+        else if (lk == "disable-udp") { g.disableUdp = asBool(v, g.disableUdp) }
+        else if (lk == "filter") { if (let Some(s) <- asString(v)) { g.filter = s } }
+        else if (lk == "exclude-filter") { if (let Some(s) <- asString(v)) { g.excludeFilter = s } }
+        else if (lk == "exclude-type") { if (let Some(s) <- asString(v)) { g.excludeType = s } }
+        else if (lk == "expected-status") { if (let Some(s) <- asString(v)) { g.expectedStatus = s } }
+        else if (lk == "include-all") { g.includeAll = asBool(v, g.includeAll) }
+        else if (lk == "include-all-proxies") { g.includeAllProxies = asBool(v, g.includeAllProxies) }
+        else if (lk == "include-all-providers") { g.includeAllProviders = asBool(v, g.includeAllProviders) }
+        else if (lk == "hidden") { g.hidden = asBool(v, g.hidden) }
+        else if (lk == "icon") { if (let Some(s) <- asString(v)) { g.icon = s } }
+        else if (lk == "tolerance") {
+            let tv = asInt64(v, Int64(g.tolerance))
+            if (tv >= 0 && tv <= 65535) {
+                g.tolerance = UInt16(tv)
+            }
+        }
+        else if (lk == "default-selected") { if (let Some(s) <- asString(v)) { g.defaultSelected = s } }
+        else if (lk == "strategy") { if (let Some(s) <- asString(v)) { g.strategy = s.trimAscii() } }
+        else if (lk == "hash-key") { if (let Some(s) <- asString(v)) { g.hashKey = s } }
     }
     return g
 }
@@ -238,7 +491,7 @@ func applySnifferMap(sn: SnifferIR, m: HashMap<String, Any>): Unit {
     }
 }
 
-func finalizeProxy(node: ProxyIR, ir: ClashIR, proxyIdx: Int64): Int64 {
+func finalizeProxy(node: ProxySpec, ir: ClashIR, proxyIdx: Int64): Int64 {
     ir.report.totalProxies += 1
     let dispName = if (node.name == "") { "<unnamed>" } else { node.name }
     if (node.proxyType == "vless" && (node.network == "xhttp" || node.network == "splithttp")) {
@@ -374,7 +627,7 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
 
 func dfsBreakGroupCycles(
     name: String,
-    groupMap: HashMap<String, ProxyGroupIR>,
+    groupMap: HashMap<String, ProxyGroupSpec>,
     state: HashMap<String, Int64>,
     ir: ClashIR
 ): Unit {
@@ -430,7 +683,7 @@ func sanitizeProxyGroupsAndBreakCycles(ir: ClashIR): Unit {
             validSymbols.add(p.name)
         }
     }
-    let groupMap = HashMap<String, ProxyGroupIR>()
+    let groupMap = HashMap<String, ProxyGroupSpec>()
     for (g in ir.proxyGroups) {
         if (g.name != "" && !groupMap.contains(g.name)) {
             groupMap.add(g.name, g)

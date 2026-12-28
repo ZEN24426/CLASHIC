@@ -1,6 +1,7 @@
 package raana_clash
 
-import std.collection.{ArrayList, HashMap, HashSet}
+import std.collection.{ArrayList, HashSet}
+import mutsumi_contract.ProxyGroupSpec
 
 public let AgeArmorHeader: String = "-----BEGIN AGE ENCRYPTED FILE-----"
 
@@ -52,71 +53,25 @@ func mapLegacyTopLevelKey(key: String): (String, Bool) {
     return (key, false)
 }
 
-func getStringField(m: HashMap<String, Any>, key: String): String {
-    match (m.get(key)) {
-        case Some(v) =>
-            if (v is String) {
-                return (v as String).getOrThrow()
-            }
-        case None => ()
-    }
-    return ""
-}
-
-// Remove skipped node references from a proxy-group HashMap while preserving container type.
+// Remove skipped node references from a strongly-typed ProxyGroupSpec.
 // Falls back to ["DIRECT"] if the group would otherwise become empty.
-public func filterSkippedFromGroup(mapping: HashMap<String, Any>, skippedNames: HashSet<String>, groupIdx: Int64): (HashMap<String, Any>, Option<String>) {
-    if (skippedNames.size == 0) {
-        return (mapping, None)
+public func filterSkippedFromGroup(group: ProxyGroupSpec, skippedNames: HashSet<String>, groupIdx: Int64): Option<String> {
+    if (skippedNames.size == 0 || group.proxies.size == 0) {
+        return None
     }
-    let rawList = mapping.get("proxies")
-    if (rawList.isNone()) {
-        return (mapping, None)
-    }
-    let groupName = { =>
-        let n = getStringField(mapping, "name")
-        if (n == "") { "<unnamed>" } else { n }
-    }()
-    let kept = ArrayList<Any>()
-    var originalCount: Int64 = 0
+    let groupName = if (group.name == "") { "<unnamed>" } else { group.name }
+    let kept = ArrayList<String>()
+    let originalCount = group.proxies.size
     var removedCount: Int64 = 0
-    match (rawList.getOrThrow()) {
-        case arr: Array<Any> =>
-            originalCount = arr.size
-            for (elem in arr) {
-                if (elem is String && skippedNames.contains((elem as String).getOrThrow())) {
-                    removedCount += 1
-                } else {
-                    kept.add(elem)
-                }
-            }
-        case list: ArrayList<Any> =>
-            originalCount = list.size
-            for (elem in list) {
-                if (elem is String && skippedNames.contains((elem as String).getOrThrow())) {
-                    removedCount += 1
-                } else {
-                    kept.add(elem)
-                }
-            }
-        case sarr: Array<String> =>
-            originalCount = sarr.size
-            for (s in sarr) {
-                if (skippedNames.contains(s)) {
-                    removedCount += 1
-                } else {
-                    kept.add(s)
-                }
-            }
-        case _ =>
-            return (mapping, None)
+    for (s in group.proxies) {
+        if (skippedNames.contains(s)) {
+            removedCount += 1
+        } else {
+            kept.add(s)
+        }
     }
     if (removedCount == 0) {
-        return (mapping, None)
-    }
-    let out = HashMap<String, Any>()
-    for ((k, v) in mapping) {
-        out.add(k, v)
+        return None
     }
     let warnMsg = if (kept.size == 0 && originalCount > 0) {
         kept.add("DIRECT")
@@ -124,19 +79,6 @@ public func filterSkippedFromGroup(mapping: HashMap<String, Any>, skippedNames: 
     } else {
         "[raana_clash] proxy group[${groupIdx}] (${groupName}) pruned ${removedCount} skipped node reference(s)"
     }
-    match (rawList.getOrThrow()) {
-        case _: ArrayList<Any> =>
-            out.add("proxies", kept)
-        case _: Array<String> =>
-            let sList = ArrayList<String>()
-            for (elem in kept) {
-                if (elem is String) {
-                    sList.add((elem as String).getOrThrow())
-                }
-            }
-            out.add("proxies", sList.toArray())
-        case _ =>
-            out.add("proxies", kept.toArray())
-    }
-    return (out, Some(warnMsg))
+    group.proxies = kept
+    return Some(warnMsg)
 }

@@ -1,6 +1,5 @@
 package raana_clash
 
-import std.collection.HashMap
 import std.sync.Mutex
 import mutsumi_contract.{setYamlUnmarshalHook, setYamlMarshalHook}
 import raana_clash.yaml
@@ -38,24 +37,4 @@ public func GetLatestReport(): TranslationReport {
 
 public func GetLatestReportJson(): String {
     return GetLatestReport().toJson()
-}
-
-public func proxyIRToMapping(p: ProxyIR): HashMap<String, Any> {
-    let m = HashMap<String, Any>()
-    if (p.name != "") { m.add("name", p.name) }
-    if (p.proxyType != "") { m.add("type", p.proxyType) }
-    if (p.server != "") { m.add("server", p.server) }
-    if (p.port > 0) { m.add("port", p.port) }
-    if (p.network != "") { m.add("network", p.network) }
-    if (p.tls) { m.add("tls", true) }
-    if (p.udp) { m.add("udp", true) }
-    if (p.sni != "") { m.add("sni", p.sni) }
-    if (p.skipCertVerify) { m.add("skip-cert-verify", true) }
-    if (p.uuid != "") { m.add("uuid", p.uuid) }
-    if (p.password != "") { m.add("password", p.password) }
-    if (p.cipher != "") { m.add("cipher", p.cipher) }
-    for ((k, v) in p.extras) {
-        m.add(k, v)
-    }
-    return m
 }

@@ -1,6 +1,7 @@
 package raana_clash
 
-import std.collection.{ArrayList, HashMap, HashSet}
+import std.collection.{ArrayList, HashSet}
+import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
 
 public class GeneralIR {
     public var port: Int64 = 0
@@ -24,63 +25,6 @@ public class GeneralIR {
     public var routingMark: Int64 = 0
 
     public init() {}
-}
-
-public class ProxyIR {
-    public var name: String = ""
-    public var proxyType: String = ""
-    public var server: String = ""
-    public var port: Int64 = 0
-    public var network: String = ""
-    public var tls: Bool = false
-    public var udp: Bool = false
-    public var sni: String = ""
-    public var skipCertVerify: Bool = false
-    public var uuid: String = ""
-    public var password: String = ""
-    public var cipher: String = ""
-    // Minimal per-node extras map for protocol-specific fields consumed by mutsumi_outbound factories.
-    public var extras: HashMap<String, Any> = HashMap<String, Any>()
-
-    public init() {}
-}
-
-public class ProxyGroupIR {
-    public var name: String = ""
-    public var groupType: String = ""
-    public var proxies: ArrayList<String> = ArrayList<String>()
-    public var use: ArrayList<String> = ArrayList<String>()
-    public var url: String = ""
-    public var interval: Int64 = 0
-    public var tolerance: Int64 = 0
-    public var lazy: Bool = false
-    public var strategy: String = ""
-    public var hidden: Bool = false
-
-    public init() {}
-
-    public func toMapping(): HashMap<String, Any> {
-        let m = HashMap<String, Any>()
-        m.add("name", name)
-        m.add("type", groupType)
-        if (proxies.size > 0) {
-            let pList = ArrayList<Any>()
-            for (p in proxies) { pList.add(p) }
-            m.add("proxies", pList)
-        }
-        if (use.size > 0) {
-            let uList = ArrayList<Any>()
-            for (u in use) { uList.add(u) }
-            m.add("use", uList)
-        }
-        if (url != "") { m.add("url", url) }
-        if (interval > 0) { m.add("interval", interval) }
-        if (tolerance > 0) { m.add("tolerance", tolerance) }
-        if (lazy) { m.add("lazy", lazy) }
-        if (strategy != "") { m.add("strategy", strategy) }
-        if (hidden) { m.add("hidden", hidden) }
-        return m
-    }
 }
 
 public class DnsIR {
@@ -139,8 +83,8 @@ public class HostEntryIR {
 
 public class ClashIR {
     public var general: GeneralIR = GeneralIR()
-    public var proxies: ArrayList<ProxyIR> = ArrayList<ProxyIR>()
-    public var proxyGroups: ArrayList<ProxyGroupIR> = ArrayList<ProxyGroupIR>()
+    public var proxies: ArrayList<ProxySpec> = ArrayList<ProxySpec>()
+    public var proxyGroups: ArrayList<ProxyGroupSpec> = ArrayList<ProxyGroupSpec>()
     public var rules: ArrayList<String> = ArrayList<String>()
     public var dns: DnsIR = DnsIR()
     public var tun: TunIR = TunIR()

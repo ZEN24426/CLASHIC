@@ -17,7 +17,7 @@ import std.collection.{ArrayList, HashMap, HashSet}
 import std.sort.sort
 import std.time.DateTime
 
-import mutsumi_outbound.adapter.{NewProxy, ParseProxy, ProxyOption}
+import mutsumi_outbound.adapter.{NewProxy, ParseProxySpec, ProxyOption}
 import mutsumi_outbound.adapter.outbound
 import mutsumi_outbound.adapter.outboundgroup
 import mutsumi_outbound.adapter.provider
@@ -33,7 +33,7 @@ import mutsumi_core.component.process
 import mutsumi_core.component.resolver
 import mutsumi_core.component.sniffer
 import mutsumi_core.component.trie
-import mutsumi_contract.constant
+import mutsumi_contract.{ProxyGroupSpec, constant}
 import mutsumi_contract.constant.provider as P
 import mutsumi_contract.constant.sniffer as snifferTypes
 import mutsumi_core.dns
@@ -50,12 +50,10 @@ import mutsumi_core.rules.wrapper as RW
 
 // AuthUser 内聚于 config 包：MiaoMeng 未建 auth 包（listener/reality 等未移植 [-]）。
 
-func filterSkippedFromGroup(mapping: HashMap<String, Any>, skippedNames: HashSet<String>, groupIdx: Int64): HashMap<String, Any> {
-    let (out, warnOpt) = raana_clash.filterSkippedFromGroup(mapping, skippedNames, groupIdx)
-    if (let Some(msg) <- warnOpt) {
+func filterSkippedFromGroup(group: ProxyGroupSpec, skippedNames: HashSet<String>, groupIdx: Int64): Unit {
+    if (let Some(msg) <- raana_clash.filterSkippedFromGroup(group, skippedNames, groupIdx)) {
         log.Warnln(msg)
     }
-    return out
 }
 
 func parseProxies(cfg: raana_clash.ClashConfigIR): (HashMap<String, constant.Proxy>, HashMap<String, P.ProxyProvider>) {
@@ -84,26 +82,18 @@ func parseProxies(cfg: raana_clash.ClashConfigIR): (HashMap<String, constant.Pro
     let skippedNames = HashSet<String>()
     let report = GetLatestReport()
     var reportDirty = false
-    for (mapping in proxiesConfig) {
+    for (spec in proxiesConfig) {
         let (proxyOpt, errOpt) = try {
-            ParseProxy(mapping, noOpts)
+            ParseProxySpec(spec, noOpts)
         } catch (e: Exception) {
             (Option<constant.Proxy>.None, Some(e))
         }
         if (errOpt.isSome()) {
-            let rawName = match (mapping.get("name")) {
-                case Some(v) =>
-                    if (v is String) { (v as String).getOrThrow() } else { "<unnamed>" }
-                case None => "<unnamed>"
-            }
-            let rawType = match (mapping.get("type")) {
-                case Some(v) =>
-                    if (v is String) { (v as String).getOrThrow() } else { "unknown" }
-                case None => "unknown"
-            }
+            let rawName = if (spec.name == "") { "<unnamed>" } else { spec.name }
+            let rawType = if (spec.proxyType == "") { "unknown" } else { spec.proxyType }
             let reason = (errOpt.getOrThrow()).message
-            if (rawName != "<unnamed>" && rawName != "") {
-                skippedNames.add(rawName)
+            if (spec.name != "") {
+                skippedNames.add(spec.name)
             }
             let w = "[Config] skip unsupported proxy ${idx} (${rawName}): ${reason}"
             log.Warnln(w)
@@ -141,17 +131,15 @@ func parseProxies(cfg: raana_clash.ClashConfigIR): (HashMap<String, constant.Pro
         validSymbols.add(pk)
     }
     idx = 0
-    for (mapping in groupsConfig) {
-        let nameRaw = mapping.get("name")
-        if (nameRaw.isNone() || !(nameRaw.getOrThrow() is String)) {
+    for (groupSpec in groupsConfig) {
+        if (groupSpec.name == "") {
             throw IllegalArgumentException("proxy group ${idx}: missing name")
         }
-        let groupName = (nameRaw.getOrThrow() as String).getOrThrow()
-        if (groupName == "GLOBAL") {
+        if (groupSpec.name == "GLOBAL") {
             hasGlobal = true
         }
-        proxyList.add(groupName)
-        validSymbols.add(groupName)
+        proxyList.add(groupSpec.name)
+        validSymbols.add(groupSpec.name)
         idx += 1
     }
 
@@ -184,61 +172,39 @@ func parseProxies(cfg: raana_clash.ClashConfigIR): (HashMap<String, constant.Pro
 
     // parse proxy group (filter skipped & dangling refs against actual built proxies ∪ group names ∪ builtins)
     idx = 0
-    for (mapping in groupsConfig) {
-        let groupMapping = if (skippedNames.size > 0) {
-            filterSkippedFromGroup(mapping, skippedNames, idx)
-        } else {
-            mapping
+    for (groupSpec in groupsConfig) {
+        if (skippedNames.size > 0) {
+            filterSkippedFromGroup(groupSpec, skippedNames, idx)
         }
-        let hasUse = groupMapping.contains("use")
-        let finalMapping = if (!hasUse) {
-            if (let Some(pVal) <- groupMapping.get("proxies")) {
-                if (pVal is ArrayList<Any>) {
-                    let kept = ArrayList<Any>()
-                    var pruned: Int64 = 0
-                    for (item in (pVal as ArrayList<Any>).getOrThrow()) {
-                        if (item is String && validSymbols.contains((item as String).getOrThrow())) {
-                            kept.add(item)
-                        } else {
-                            pruned += 1
-                        }
-                    }
-                    if (pruned > 0) {
-                        var fb = false
-                        if (kept.size == 0) {
-                            kept.add("DIRECT")
-                            fb = true
-                        }
-                        let gm = HashMap<String, Any>()
-                        for ((k, v) in groupMapping) {
-                            gm.add(k, v)
-                        }
-                        gm.add("proxies", kept)
-                        let gName = match (groupMapping.get("name")) {
-                            case Some(v) => if (v is String) { (v as String).getOrThrow() } else { "<unnamed>" }
-                            case None => "<unnamed>"
-                        }
-                        let w = "[Config] proxy group[${idx}] (${gName}) pruned ${pruned} dangling node reference(s)" + (if (fb) { ", fallback DIRECT" } else { "" })
-                        log.Warnln(w)
-                        let rep = GetLatestReport()
-                        rep.prunedGroups.add(raana_clash.PrunedGroupReport(gName, pruned, fb))
-                        rep.warnings.add(w)
-                        SetLatestReport(rep)
-                        gm
-                    } else {
-                        groupMapping
-                    }
+        let hasUse = (groupSpec.use.size > 0)
+        if (!hasUse && groupSpec.proxies.size > 0) {
+            let kept = ArrayList<String>()
+            var pruned: Int64 = 0
+            for (item in groupSpec.proxies) {
+                if (validSymbols.contains(item)) {
+                    kept.add(item)
                 } else {
-                    groupMapping
+                    pruned += 1
                 }
-            } else {
-                groupMapping
             }
-        } else {
-            groupMapping
+            if (pruned > 0) {
+                var fb = false
+                if (kept.size == 0) {
+                    kept.add("DIRECT")
+                    fb = true
+                }
+                groupSpec.proxies = kept
+                let gName = if (groupSpec.name == "") { "<unnamed>" } else { groupSpec.name }
+                let w = "[Config] proxy group[${idx}] (${gName}) pruned ${pruned} dangling node reference(s)" + (if (fb) { ", fallback DIRECT" } else { "" })
+                log.Warnln(w)
+                let rep = GetLatestReport()
+                rep.prunedGroups.add(raana_clash.PrunedGroupReport(gName, pruned, fb))
+                rep.warnings.add(w)
+                SetLatestReport(rep)
+            }
         }
         let group = try {
-            outboundgroup.ParseProxyGroup(finalMapping, proxies, providersMap, allProxiesArr, allProvidersArr)
+            outboundgroup.ParseProxyGroupSpec(groupSpec, proxies, providersMap, allProxiesArr, allProvidersArr)
         } catch (e: Exception) {
             throw IllegalArgumentException("proxy group[${idx}]: ${e.message}")
         }

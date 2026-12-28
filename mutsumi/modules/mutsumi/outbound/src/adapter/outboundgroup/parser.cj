@@ -10,8 +10,8 @@ import std.regex.Regex
 
 import mutsumi_outbound.adapter.provider
 import mutsumi_schema.common.json.Tag
-import mutsumi_schema.common.structure
 import mutsumi_base.common.utils
+import mutsumi_contract.ProxyGroupSpec
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
 import mutsumi_log.log.Errorln
@@ -62,37 +62,46 @@ public class GroupCommonOption {
     }
 }
 
-// ParseProxyGroup：解析并构造策略分组（对照 Go）。
-// config: 分组映射；proxyMap: 已解析代理表；providersMap: 已解析 provider 表；
-// allProxies: 全部代理名（include-all-proxies 用）；allProviders: 全部 provider 名。
-// 错误契约：throw（decode 失败/type 或 name 缺失 → "format error"）。
-public func ParseProxyGroup(config: HashMap<String, Any>, proxyMap: HashMap<String, constant.Proxy>,
+// ParseProxyGroupSpec builds a ProxyGroup directly from a strongly-typed ProxyGroupSpec
+// with zero HashMap<String, Any> boxing and zero structure.Decoder reflection.
+public func ParseProxyGroupSpec(spec: ProxyGroupSpec, proxyMap: HashMap<String, constant.Proxy>,
         providersMap: HashMap<String, P.ProxyProvider>, allProxies: Array<String>,
         allProviders: Array<String>): ProxyGroup {
-    let decoder = structure.NewDecoder(structure.Option(TagName: "group", WeaklyTypedInput: true))
+    if (spec.groupType == "" || spec.name == "") {
+        throw IllegalArgumentException("format error")
+    }
 
     let groupOption = GroupCommonOption()
-    // 对照 Go Lazy: true 预设（decode 不覆盖缺失字段）
-    groupOption.Lazy = true
-    try {
-        decoder.Decode(config, groupOption)
-    } catch (_: Exception) {
-        throw IllegalArgumentException("format error")
-    }
+    groupOption.Name = spec.name
+    groupOption.Type = spec.groupType
+    groupOption.Proxies = ArrayList<String>(spec.proxies)
+    groupOption.Use = ArrayList<String>(spec.use)
+    groupOption.URL = spec.url
+    groupOption.Interval = spec.interval
+    groupOption.TestTimeout = spec.timeout
+    groupOption.MaxFailedTimes = spec.maxFailedTimes
+    groupOption.EmptyFallback = spec.emptyFallback
+    groupOption.Lazy = spec.lazy
+    groupOption.DisableUDP = spec.disableUdp
+    groupOption.Filter = spec.filter
+    groupOption.ExcludeFilter = spec.excludeFilter
+    groupOption.ExcludeType = spec.excludeType
+    groupOption.ExpectedStatus = spec.expectedStatus
+    groupOption.IncludeAll = spec.includeAll
+    groupOption.IncludeAllProxies = spec.includeAllProxies
+    groupOption.IncludeAllProviders = spec.includeAllProviders
+    groupOption.Hidden = spec.hidden
+    groupOption.Icon = spec.icon
 
-    if (groupOption.Type == "" || groupOption.Name == "") {
-        throw IllegalArgumentException("format error")
-    }
-
-    if (config.contains("routing-mark")) {
+    if (spec.hasRoutingMark) {
         Errorln("The group [${groupOption.Name}] with routing-mark configuration was removed, " +
             "please set it directly on the proxy instead")
     }
-    if (config.contains("interface-name")) {
+    if (spec.hasInterfaceName) {
         Errorln("The group [${groupOption.Name}] with interface-name configuration was removed, " +
             "please set it directly on the proxy instead")
     }
-    if (config.contains("dialer-proxy")) {
+    if (spec.hasDialerProxy) {
         Errorln("The group [${groupOption.Name}] with dialer-proxy configuration is not allowed, " +
             "please set it directly on the proxy instead")
     }
@@ -226,19 +235,19 @@ public func ParseProxyGroup(config: HashMap<String, Any>, proxyMap: HashMap<Stri
     match (groupOption.Type) {
         case "url-test" =>
             let opt = URLTestOption()
-            decoder.Decode(config, opt)
+            opt.Tolerance = spec.tolerance
             return NewURLTest(groupOption, opt, emptyFallback, providers.toArray())
         case "select" =>
             let opt = SelectorOption()
-            decoder.Decode(config, opt)
+            opt.DefaultSelected = spec.defaultSelected
             return NewSelector(groupOption, opt, emptyFallback, providers.toArray())
         case "fallback" =>
             let opt = FallbackOption()
-            decoder.Decode(config, opt)
             return NewFallback(groupOption, opt, emptyFallback, providers.toArray())
         case "load-balance" =>
             let opt = LoadBalanceOption()
-            decoder.Decode(config, opt)
+            opt.Strategy = spec.strategy
+            opt.HashKey = spec.hashKey
             return NewLoadBalance(groupOption, opt, emptyFallback, providers.toArray())
         case "relay" =>
             throw IllegalArgumentException("unsupported type: The group [${groupName}] with relay type was removed, " +

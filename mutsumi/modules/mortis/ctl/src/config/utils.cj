@@ -5,22 +5,19 @@ package mortis_ctl.config
 // 1. verifyIP6：std.net/std.posix 无接口枚举 API（getifaddrs 不可用），
 //    永久走上游 "InterfaceAddrs 失败 → just ignore → return true" 路径；
 //    SKIP_SYSTEM_IPV6_CHECK 环境变量仍生效（经 std.env.getVariable）。
-// 2. GroupCommonOption 解码沿用 adapter/outboundgroup/parser.cj 的 @Tag 注解。
+// 2. proxyGroupsDagSort 直接消费强类型 ProxyGroupSpec，零动态字典与反射解码。
 
 import std.collection.{ArrayList, HashMap}
 import std.env
 
-import mutsumi_outbound.adapter.outboundgroup.GroupCommonOption
-import mutsumi_schema.common.structure
-import mutsumi_contract.constant
+import mutsumi_contract.{ProxyGroupSpec, constant}
 
 // graphNode 为 proxyGroupsDagSort 的图节点。
 private class GraphNode {
     var indegree: Int64 = 0
     var topo: Int64 = -1 // topological order
-    var data: Option<HashMap<String, Any>> = None // the original data in `groupsConfig`
+    var data: Option<ProxyGroupSpec> = None // the original spec in `groupsConfig`
     var outdegree: Int64 = 0 // used in loop locating
-    var option: Option<GroupCommonOption> = None
     var from: ArrayList<String> = ArrayList<String>()
 
     public init() {
@@ -29,36 +26,26 @@ private class GraphNode {
 
 // proxyGroupsDagSort checks if ProxyGroups form DAG(Directed Acyclic Graph),
 // and sort all ProxyGroups by dependency order.
-// Meanwhile, record the original index in the config file.
 // If loop is detected, return an error with location of loop.
 // groupsConfig 按依赖序原地重排。
-public func proxyGroupsDagSort(groupsConfig: ArrayList<HashMap<String, Any>>): Option<Exception> {
-    let decoder = structure.NewDecoder(structure.Option(TagName: "group", WeaklyTypedInput: true))
+public func proxyGroupsDagSort(groupsConfig: ArrayList<ProxyGroupSpec>): Option<Exception> {
     let graph = HashMap<String, GraphNode>()
 
     // Step 1.1 build dependency graph
-    for (mapping in groupsConfig) {
-        let option = GroupCommonOption()
-        try {
-            decoder.Decode(mapping, option)
-        } catch (e: Exception) {
-            return Some(Exception("ProxyGroup ${option.Name}: ${e.message}"))
-        }
-        let groupName = option.Name
+    for (spec in groupsConfig) {
+        let groupName = spec.name
         if (graph.contains(groupName)) {
             let node = (graph.get(groupName)).getOrThrow()
             if (node.data.isSome()) {
                 return Some(Exception("ProxyGroup ${groupName}: duplicate group name"))
             }
-            node.data = Some(mapping)
-            node.option = Some(option)
+            node.data = Some(spec)
         } else {
             let node = GraphNode()
-            node.data = Some(mapping)
-            node.option = Some(option)
+            node.data = Some(spec)
             graph.add(groupName, node)
         }
-        for (proxy in option.Proxies) {
+        for (proxy in spec.proxies) {
             let depOpt = graph.get(proxy)
             if (depOpt.isSome()) {
                 let depNode = depOpt.getOrThrow()
@@ -92,22 +79,15 @@ public func proxyGroupsDagSort(groupsConfig: ArrayList<HashMap<String, Any>>): O
         let nodeOpt = graph.get(name)
         if (nodeOpt.isSome()) {
             let node = nodeOpt.getOrThrow()
-            if (node.option.isSome()) {
+            if (let Some(spec) <- node.data) {
                 index += 1
-                // groupsConfig[len(groupsConfig)-index] = node.data
                 let slot = groupsConfig.size - index
-                match (node.data) {
-                    case Some(d) =>
-                        groupsConfig[slot] = d
-                    case None =>
-                        ()
-                }
-                let option = (node.option).getOrThrow()
-                if (option.Proxies.size == 0) {
+                groupsConfig[slot] = spec
+                if (spec.proxies.size == 0) {
                     let _ = graph.remove(name)
                     continue
                 }
-                for (proxy in option.Proxies) {
+                for (proxy in spec.proxies) {
                     let childOpt = graph.get(proxy)
                     if (childOpt.isSome()) {
                         let child = childOpt.getOrThrow()
@@ -139,14 +119,14 @@ public func proxyGroupsDagSort(groupsConfig: ArrayList<HashMap<String, Any>>): O
             continue
         }
         let node = nodeOpt.getOrThrow()
-        if (node.option.isNone()) {
+        if (node.data.isNone()) {
             continue
         }
-        let option = (node.option).getOrThrow()
-        if (option.Proxies.size == 0) {
+        let spec = (node.data).getOrThrow()
+        if (spec.proxies.size == 0) {
             continue
         }
-        for (proxy in option.Proxies) {
+        for (proxy in spec.proxies) {
             node.outdegree += 1
             let childOpt = graph.get(proxy)
             if (childOpt.isSome()) {

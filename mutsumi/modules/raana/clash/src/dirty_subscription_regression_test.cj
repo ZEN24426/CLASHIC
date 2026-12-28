@@ -219,10 +219,12 @@ rules:
         @Expect(hk.name, "🇭🇰 [HK] 1:1")
         @Expect(hk.proxyType, "vless")
         @Expect(hk.port, 443)
-        @Expect(hk.tls, true)
+        @Expect(hk.tls.enabled, true)
         @Expect(hk.network, "ws")
-        @Expect(hk.extras.contains("ws-opts"), true)
-        @Expect(hk.extras.contains("alpn"), true)
+        @Expect(hk.ws.present, true)
+        @Expect(hk.ws.path, "/ws?ed=2048")
+        @Expect(hk.ws.headers.get("Host") ?? "", "cdn.example.com")
+        @Expect(hk.tls.alpn.size, 2)
 
         // JSON-style flow-map proxy without spaces after colon + IPv6 server + colon in password
         let jp = ir.proxies[1]
@@ -234,10 +236,14 @@ rules:
         // Block-style proxy with nested ws-opts, reality-opts, alpn list, and null scalar
         let us = ir.proxies[2]
         @Expect(us.name, "US-BLOCK")
-        @Expect(us.extras.contains("ws-opts"), true)
-        @Expect(us.extras.contains("reality-opts"), true)
-        @Expect(us.extras.contains("alpn"), true)
-        @Expect(us.extras.contains("client-fingerprint"), false)
+        @Expect(us.ws.present, true)
+        @Expect(us.ws.path, "/vless-ws")
+        @Expect(us.ws.headers.get("Host") ?? "", "us-cdn.example.com")
+        @Expect(us.tls.reality.present, true)
+        @Expect(us.tls.reality.publicKey, "pub123")
+        @Expect(us.tls.reality.shortId, "abcd")
+        @Expect(us.tls.alpn.size, 2)
+        @Expect(us.tls.clientFingerprint, "")
 
         // Flow-style proxy group pruned SG-XHTTP
         @Expect(ir.proxyGroups.size, 1)
@@ -502,15 +508,40 @@ rules:
         let wsNode = ir.proxies[1]
         @Expect(wsNode.name, "Node-VLESS-WS")
         @Expect(wsNode.server, "2403:4fc0:0:201::248")
-        @Expect(wsNode.tls, true)
+        @Expect(wsNode.tls.enabled, true)
         @Expect(wsNode.network, "ws")
-        @Expect(!wsNode.extras.contains("flow"), true)
-        @Expect(wsNode.extras.contains("ws-opts"), true)
-        @Expect(wsNode.extras.contains("smux"), true)
+        @Expect(wsNode.flow, "")
+        @Expect(wsNode.ws.present, true)
+        @Expect(wsNode.ws.path, "/ws")
+        @Expect(wsNode.ws.headers.get("Host") ?? "", "ws.example.test")
+        @Expect(wsNode.smux.present, true)
+        @Expect(wsNode.smux.enabled, true)
+
+        // Reality node strongly typed
+        let realityNode = ir.proxies[0]
+        @Expect(realityNode.flow, "xtls-rprx-vision")
+        @Expect(realityNode.tls.reality.present, true)
+        @Expect(realityNode.tls.reality.publicKey, "dummy-pub-key")
+        @Expect(realityNode.tls.reality.shortId, "0123abcd")
+
+        // Hysteria2 ports + hop-interval + defaults strongly typed
+        let hy2Node = ir.proxies[2]
+        @Expect(hy2Node.name, "Node-HY2")
+        @Expect(hy2Node.hysteria2.ports, "20000-30000")
+        @Expect(hy2Node.hysteria2.hopInterval, "30")
+        @Expect(hy2Node.hysteria2.up, "0")
+        @Expect(hy2Node.hysteria2.down, "0")
+
+        // AnyTLS strongly typed
+        let anyTlsNode = ir.proxies[3]
+        @Expect(anyTlsNode.name, "Node-AnyTLS")
+        @Expect(anyTlsNode.anyTls.idleSessionCheckInterval, 30)
+        @Expect(anyTlsNode.anyTls.idleSessionTimeout, 30)
 
         // Flow-1 node parsed with nested ws-opts.headers
         @Expect(ir.proxies[4].name, "Flow-1")
-        @Expect(ir.proxies[4].extras.contains("ws-opts"), true)
+        @Expect(ir.proxies[4].ws.present, true)
+        @Expect(ir.proxies[4].ws.headers.get("Host") ?? "", "a.example")
 
         // All 8 proxy-groups preserved with exact names (zero swallowing/merging)
         @Expect(ir.proxyGroups.size, 8)
@@ -531,6 +562,109 @@ rules:
         // UTF-8 lossless JSON escaping for Chinese, ™, and Emoji
         let js = ir.report.toJson()
         @Expect(js.contains("组A™-优选"), true)
+    }
+
+    @TestCase
+    public func testStronglyTypedProtocolOptions() {
+        let yamlText = """
+mixed-port: 7890
+proxies:
+  - name: "ss-obfs"
+    type: ss
+    server: ss.example.test
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+    plugin: obfs
+    plugin-opts:
+      mode: tls
+      host: cdn.example.test
+      mux: false
+      version: 3
+  - name: "trojan-ss"
+    type: trojan
+    server: tj.example.test
+    port: 443
+    password: pw
+    sni: tj.example.test
+    ss-opts:
+      enabled: true
+      method: aes-128-gcm
+      password: ss-pw
+  - name: "vmess-grpc"
+    type: vmess
+    server: vm.example.test
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000020
+    alterId: 2
+    cipher: auto
+    network: grpc
+    tls: true
+    grpc-opts:
+      grpc-service-name: svc-a
+      ping-interval: 15
+    smux:
+      enabled: true
+      protocol: h2mux
+      max-connections: 4
+      brutal-opts:
+        enabled: true
+        up: "50 Mbps"
+        down: "200 Mbps"
+  - name: "hy2-default-port"
+    type: hysteria2
+    server: hy.example.test
+    password: pw
+    ports: 30000-40000
+    hop-interval: 15
+    obfs: salamander
+    obfs-password: obfspw
+proxy-groups:
+  - name: "G1"
+    type: select
+    default-selected: "ss-obfs"
+    proxies: [ss-obfs, trojan-ss, vmess-grpc, hy2-default-port]
+rules:
+  - MATCH,G1
+"""
+        let (irOpt, errOpt) = parseClashIR(yamlText.toArray())
+        @Expect(errOpt.isNone(), true)
+        let ir = irOpt.getOrThrow()
+        @Expect(ir.proxies.size, 4)
+
+        let ss = ir.proxies[0]
+        @Expect(ss.plugin, "obfs")
+        @Expect(ss.ssPlugin.mode, "tls")
+        @Expect(ss.ssPlugin.host, "cdn.example.test")
+        @Expect(ss.ssPlugin.mux, false)
+        @Expect(ss.ssPlugin.version, 3)
+
+        let tj = ir.proxies[1]
+        @Expect(tj.trojanSs.enabled, true)
+        @Expect(tj.trojanSs.method, "aes-128-gcm")
+        @Expect(tj.trojanSs.password, "ss-pw")
+
+        let vm = ir.proxies[2]
+        @Expect(vm.alterId, 2)
+        @Expect(vm.grpc.present, true)
+        @Expect(vm.grpc.grpcServiceName, "svc-a")
+        @Expect(vm.grpc.pingInterval, 15)
+        @Expect(vm.smux.enabled, true)
+        @Expect(vm.smux.protocol, "h2mux")
+        @Expect(vm.smux.maxConnections, 4)
+        @Expect(vm.smux.brutal.enabled, true)
+        @Expect(vm.smux.brutal.up, "50 Mbps")
+        @Expect(vm.smux.brutal.down, "200 Mbps")
+
+        let hy = ir.proxies[3]
+        @Expect(hy.hasPort, false)
+        @Expect(hy.hasUdp, false)
+        @Expect(hy.hysteria2.ports, "30000-40000")
+        @Expect(hy.hysteria2.hopInterval, "15")
+        @Expect(hy.hysteria2.obfs, "salamander")
+        @Expect(hy.hysteria2.obfsPassword, "obfspw")
+
+        @Expect(ir.proxyGroups[0].defaultSelected, "ss-obfs")
     }
 }
 
