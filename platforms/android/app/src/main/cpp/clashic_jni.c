@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <android/log.h>
 #include <dlfcn.h>
 #include <jni.h>
@@ -98,12 +99,38 @@ static void make_detach_key(void) {
     pthread_key_create(&g_detach_key, detach_thread_dtor);
 }
 
+static int is_on_pthread_stack(void) {
+#if defined(__ANDROID__) || defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) {
+        return 0;
+    }
+    void *stack_addr = NULL;
+    size_t stack_size = 0;
+    int ok = (pthread_attr_getstack(&attr, &stack_addr, &stack_size) == 0);
+    pthread_attr_destroy(&attr);
+    if (!ok || stack_addr == NULL || stack_size == 0) {
+        return 0;
+    }
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t lo = (uintptr_t)stack_addr;
+    uintptr_t hi = lo + stack_size;
+    return (sp >= lo && sp < hi) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
 static JNIEnv *get_jni_env(void) {
     if (g_jvm == NULL) return NULL;
     JNIEnv *env = NULL;
     jint st = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6);
     if (st == JNI_OK) return env;
     if (st == JNI_EDETACHED) {
+        if (!is_on_pthread_stack()) {
+            /* Do NOT call ART AttachCurrentThread from a Cangjie coroutine stack */
+            return NULL;
+        }
         pthread_once(&g_key_once, make_detach_key);
         if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
             pthread_setspecific(g_detach_key, (void *)1);
