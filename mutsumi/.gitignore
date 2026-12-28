@@ -1,0 +1,10 @@
+/target/
+**/target/
+*.o
+*.a
+*.cjo
+.cache/
+nohup.out
+*.log
+__pycache__/
+modules/*/cjpm.lock

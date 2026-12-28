@@ -1,0 +1,20 @@
+[package]
+cjc-version = "1.2.1"
+name = "raana_pal"
+description = "Layer-0 Platform Abstraction Layer (errno, protect_fd, log hook, DNS injection, WinNet)"
+version = "1.0.0"
+output-type = "static"
+
+[dependencies]
+
+[target.x86_64-unknown-linux-gnu]
+compile-option = "-O2 --lto=thin -s"
+link-option = "--gc-sections"
+
+[target.x86_64-w64-mingw32]
+compile-option = "-O2"
+link-option = "-lws2_32 -liphlpapi"
+
+[target.aarch64-linux-android31]
+compile-option = "-O2"
+link-option = "-ldl -lm -z max-page-size=16384"

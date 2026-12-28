@@ -1,0 +1,595 @@
+// DNS over HTTPS 客户端（对照 mihomo dns/doh.go，第三十四批复活）。
+//
+// 实现要点：
+//   - RFC 8484：HTTP GET + "?dns=" base64url(RawURLEncoding 无填充) 查询参数；
+//     wire 层 DNS ID 置 0（缓存友好），应答 Id 校验后恢复原值
+//   - 手写 HTTP/1.1 客户端（Connection: close，单次连接不复用）
+//   - TLS：mutsumi_core.component.tls.Client（批 32 上线），SNI=URL hostname
+//
+// 差异（[-]）：
+//   - 上游 net/http + HTTP/2 连接复用/HTTP/3(QUIC) 未移植：本实现固定
+//     HTTP/1.1 + Connection: close，preferH3/h3 参数解析后忽略
+//   - ca.GetTLSConfig 未移植：直接构造 TLSConfig（含批 106 name-cert-verify）
+//   - 上游 dialTimeout=10s 同时喂给拨号 ctx 与 http.Transport.TLSHandshakeTimeout；
+//     本端拨号 ctx 侧沿用调用方，握手侧用同名常量 DoHDialTimeoutMs（批 153）
+package mutsumi_core.dns
+
+import mutsumi_base.common.context
+import mutsumi_base.common.dnsmsg
+import mutsumi_base.common.io
+import mutsumi_base.common.net
+import mutsumi_base.common.singleflight
+import mutsumi_base.common.url
+import mutsumi_base.common.base64
+import mutsumi_core.component.resolver
+import mutsumi_core.component.http2
+import mutsumi_core.component.quic
+import mutsumi_core.component.tls
+import mutsumi_base.common.netip
+import mutsumi_contract.constant
+import mutsumi_core.tunnel
+import std.collection.{ArrayList, HashMap}
+import std.net.{IPAddress, IPSocketAddress}
+import std.sync.Mutex
+import std.convert.*
+
+// 对齐上游 dns/doh.go:39 dialTimeout = 10 * time.Second（同文件 :396 用作
+// TLSHandshakeTimeout）。对端只 accept 不回 TLS 记录时，没有这个截止会让
+// DNS 解析协程永久挂住。
+let DoHDialTimeoutMs: Int64 = 10000
+let dohMaxHeaderBytes: Int64 = 8192
+let dohReadChunkSize: Int64 = 4096
+
+// isH2StreamOnlyError：判断是否为单流级错误（如 RST_STREAM），此类错误不代表
+// 底层 H2 会话已坏，不应连带关闭正在并发复用的健康会话。
+func isH2StreamOnlyError(err: Option<Exception>): Bool {
+    match (err) {
+        case Some(e) =>
+            return e.message == "h2: stream reset by peer"
+        case None =>
+            return false
+    }
+}
+
+// readDoHHttp1Response：按 4KB 分块读取 HTTP/1.1 DoH 响应头，精准切分 \r\n\r\n，
+// 并将首块中多读出的 body 前缀拼接回后续读取（严格按 Content-Length 截断，零错位）。
+func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<Byte>, Option<Exception>) {
+    let acc = ArrayList<Byte>()
+    let chunk = Array<Byte>(dohReadChunkSize, repeat: 0)
+    var headerEndIdx: Int64 = -1
+
+    while (headerEndIdx < 0) {
+        let (n, rerr) = conn.Read(chunk, 0, dohReadChunkSize)
+        if (n > 0) {
+            let prevSize = acc.size
+            for (i in 0..n) {
+                acc.add(chunk[i])
+            }
+            // 从 prevSize - 3 起扫，保证跨块拆分的 \r\n\r\n 也能命中
+            var scan = if (prevSize >= 3) { prevSize - 3 } else { 0 }
+            let limit = acc.size - 3
+            while (scan < limit) {
+                if (acc[scan] == 13 && acc[scan + 1] == 10 && acc[scan + 2] == 13 && acc[scan + 3] == 10) {
+                    headerEndIdx = scan + 4
+                    break
+                }
+                scan += 1
+            }
+            if (headerEndIdx >= 0) {
+                break
+            }
+            if (acc.size >= dohMaxHeaderBytes) {
+                break
+            }
+        }
+        if (rerr.isSome() || n <= 0) {
+            break
+        }
+    }
+
+    if (headerEndIdx < 0 || headerEndIdx > dohMaxHeaderBytes) {
+        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: malformed http response from ${addr}")))
+    }
+
+    let headBytes = Array<Byte>(headerEndIdx, { i => acc[i] })
+    let head = String.fromUtf8(headBytes)
+    let lines = head.split("\r\n")
+    if (lines.size < 1) {
+        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: empty http response from ${addr}")))
+    }
+
+    // 状态行：HTTP/1.1 <code> <reason>
+    let statusParts = lines[0].split(" ")
+    if (statusParts.size < 2 || !statusParts[0].startsWith("HTTP/")) {
+        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: malformed http status line from ${addr}: ${lines[0]}")))
+    }
+    var code: Int64 = -1
+    try {
+        code = Int64.parse(statusParts[1])
+    } catch (_: Exception) {
+        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: invalid http status code from ${addr}: ${statusParts[1]}")))
+    }
+
+    // Content-Length（缺省 0）
+    var contentLength: Int64 = 0
+    for (i in 1..lines.size) {
+        let idx = lines[i].indexOf(":")
+        if (idx.isNone()) {
+            continue
+        }
+        let name = lines[i][0..idx.getOrThrow()].toAsciiLower()
+        if (name == "content-length") {
+            try {
+                contentLength = Int64.parse(lines[i][(idx.getOrThrow() + 1)..lines[i].size].trimAscii())
+                if (contentLength < 0) {
+                    return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: invalid content-length from ${addr}")))
+                }
+            } catch (_: Exception) {
+                return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: invalid content-length from ${addr}")))
+            }
+        }
+    }
+
+    if (code != 200) {
+        return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: expected status 200, got ${code} from ${addr}")))
+    }
+
+    // 读 body：先消费块读阶段在 \r\n\r\n 之后已落入缓冲的前缀，不足再由 ReadFull 补齐
+    var body = Array<Byte>(0, repeat: 0)
+    if (contentLength > 0) {
+        body = Array<Byte>(contentLength, repeat: 0)
+        let extraLen = acc.size - headerEndIdx
+        let copyLen = if (extraLen > contentLength) { contentLength } else { extraLen }
+        for (i in 0..copyLen) {
+            body[i] = acc[headerEndIdx + i]
+        }
+        if (copyLen < contentLength) {
+            let (_, berr) = io.ReadFull(conn, body, copyLen, contentLength - copyLen)
+            if (berr.isSome()) {
+                return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: short body from ${addr}: ${berr.getOrThrow().message}")))
+            }
+        }
+    }
+
+    return (code, body, None)
+}
+
+// dnsOverHTTPS RFC 8484 DNS over HTTPS 客户端（优先 H3/H2 连接复用，回退 HTTP/1.1）。
+public class dnsOverHTTPS <: DnsClient {
+    // 完整 URL（Address() 返回；对照 Go doh.addr = u.String()）
+    let addr: String
+    // 拨号目标 host:port（http 默认 80 / https 默认 443）
+    let dialHost: String
+    // 请求路径（空 → "/"）
+    let urlPath: String
+    // SNI（hostname，无端口）
+    let sniHost: String
+    let useTLS: Bool
+    let dialer: tunnel.DNSDialer
+    var skipCertVerify: Bool = false
+    var nameCertVerify: String = ""
+    // HTTP/2 连接复用（DoH h2）+ 冷启动单飞防并发重复握手
+    var h2Session: Option<http2.H2Client> = None
+    var h2Gen: Int64 = 0
+    var h2Unsupported: Bool = false
+    var pendingHttp1Conn: Option<net.Conn> = None
+    let h2Lock: Mutex = Mutex()
+    let h2DialGroup: singleflight.Group<Option<http2.H2Client>> = singleflight.Group<Option<http2.H2Client>>()
+    // HTTP/3（QUIC）连接复用
+    var preferH3: Bool = false
+    var h3Session: Option<quic.QuicClient> = None
+    var h3Client: Option<quic.H3Client> = None
+    let h3Lock: Mutex = Mutex()
+
+    init(addr!: String, dialHost!: String, urlPath!: String, sniHost!: String,
+        useTLS!: Bool, dialer!: tunnel.DNSDialer) {
+        this.addr = addr
+        this.dialHost = dialHost
+        this.urlPath = urlPath
+        this.sniHost = sniHost
+        this.useTLS = useTLS
+        this.dialer = dialer
+    }
+
+    // Address implements DnsClient
+    public func Address(): String {
+        return addr
+    }
+
+    private func ensureH3Locked(ctx: context.Context): Option<quic.H3Client> {
+        match (this.h3Session) {
+            case Some(q) =>
+                if (!q.IsClosed()) {
+                    return this.h3Client
+                }
+            case None => ()
+        }
+        this.h3Session = None
+        this.h3Client = None
+        let hp = net.SplitHostPort(this.dialHost)
+        var ipText = hp.Host
+        match (netip.ParseAddr(hp.Host)) {
+            case Some(ip) => ipText = ip.toString()
+            case None =>
+                let (ip, err) = resolver.ResolveIPWithResolver(ctx, hp.Host, None)
+                if (err.isSome() || !ip.IsValid()) {
+                    return None
+                }
+                ipText = ip.toString()
+        }
+        let portOpt = Int64.tryParse(hp.Port)
+        if (portOpt.isNone()) {
+            return None
+        }
+        let qopts = quic.QuicClientOptions()
+        qopts.serverName = this.sniHost
+        qopts.alpn = "h3"
+        qopts.verify = !this.skipCertVerify
+        let q = quic.QuicClient(qopts)
+        if (let Some(_) <- q.Dial(IPSocketAddress(IPAddress.parse(ipText),
+            UInt16(portOpt.getOrThrow())))) {
+            return None
+        }
+        let client = quic.H3Client(q)
+        this.h3Client = Some(client)
+        this.h3Session = Some(q)
+        return Some(client)
+    }
+
+    private func acquireH3Client(ctx: context.Context): Option<quic.H3Client> {
+        this.h3Lock.lock()
+        try {
+            return ensureH3Locked(ctx)
+        } finally {
+            this.h3Lock.unlock()
+        }
+    }
+
+    // H3Client 内部仅持有不可变 quic 引用；QuicClient 的 OpenStream/WriteStream/ReadStream
+    // 均受其内部 lock 保护，Poll 通过 recvMux.tryLock 安全并发，故请求与读回在 h3Lock 外并发执行。
+    private func exchangeH3(ctx: context.Context, wire: Array<UInt8>,
+        id: UInt16): Option<dnsmsg.Msg> {
+        let clientOpt = acquireH3Client(ctx)
+        if (clientOpt.isNone()) {
+            return None
+        }
+        let client = clientOpt.getOrThrow()
+        let q = base64.RawURLEncoding.encode(wire)
+        let path = if (urlPath == "") { "/" } else { urlPath }
+        let reqPath = "${path}?dns=${q}"
+        let hs = [
+            quic.H3Header(":method", "GET"),
+            quic.H3Header(":scheme", "https"),
+            quic.H3Header(":authority", this.dialHost),
+            quic.H3Header(":path", reqPath),
+            quic.H3Header("accept", "application/dns-message")
+        ]
+        match (client.Request(hs)) {
+            case Some(sid) =>
+                match (client.ReadResponse(sid, 5000)) {
+                    case Some(r) =>
+                        if (r.status != 200) {
+                            return None
+                        }
+                        let resp = dnsmsg.Msg()
+                        try {
+                            resp.Unpack(r.body)
+                        } catch (_: Exception) {
+                            return None
+                        }
+                        resp.Id = id
+                        return Some(resp)
+                    case None =>
+                        return None
+                }
+            case None =>
+                return None
+        }
+    }
+
+    private func evictH2SessionIfSame(sess: http2.H2Client, gen: Int64): Unit {
+        var shouldClose = false
+        h2Lock.lock()
+        if (let Some(cur) <- h2Session) {
+            if (h2Gen == gen || cur.IsClosed()) {
+                h2Session = None
+                shouldClose = true
+            }
+        } else {
+            shouldClose = true
+        }
+        h2Lock.unlock()
+        if (shouldClose) {
+            sess.Close()
+        }
+    }
+
+    private func dialTLSConn(ctx: context.Context): (Option<net.Conn>, Option<Exception>) {
+        let (dialCtx, dialCancel) = context.WithTimeout(ctx, Duration.millisecond * DoHDialTimeoutMs)
+        let (connOpt, derr) = dialer.DialContext(dialCtx, "tcp", dialHost)
+        dialCancel()
+        if (derr.isSome()) {
+            return (None, derr)
+        }
+        let raw = connOpt.getOrThrow()
+        if (!useTLS) {
+            return (Some(raw), None)
+        }
+        let cfg = tls.TLSConfig()
+        cfg.HandshakeTimeoutMs = DoHDialTimeoutMs
+        cfg.ServerName = sniHost
+        cfg.InsecureSkipVerify = skipCertVerify
+        cfg.NameCertVerify = nameCertVerify
+        cfg.NextProtos.add("h2")
+        cfg.NextProtos.add("http/1.1")
+        let (tlsOpt, terr) = tls.Client(raw, cfg)
+        if (terr.isSome()) {
+            raw.Close()
+            return (None, terr)
+        }
+        return (Some(tlsOpt.getOrThrow()), None)
+    }
+
+    // getOrDialH2Session：冷启动单飞建立共享 H2 会话，并发突发只做一次 TCP+TLS 握手。
+    // 若对端仅协商 http/1.1，则记录 h2Unsupported=true 并把已建连交回首调用方复用。
+    private func getOrDialH2Session(ctx: context.Context): (Option<http2.H2Client>, Int64, Option<Exception>) {
+        if (ctx.Done()) {
+            return (None, 0, ctx.Err())
+        }
+        let self = this
+        let (resOpt, errOpt, _) = h2DialGroup.Do("h2", { =>
+            self.h2Lock.lock()
+            let existing = self.h2Session
+            let unsupported = self.h2Unsupported
+            self.h2Lock.unlock()
+            if (let Some(s) <- existing) {
+                if (!s.IsClosed()) {
+                    return (Some(s), None)
+                }
+            }
+            if (unsupported) {
+                return (None, None)
+            }
+            let (connOpt, derr) = self.dialTLSConn(context.Background())
+            if (derr.isSome()) {
+                return (None, derr)
+            }
+            let conn = connOpt.getOrThrow()
+            var proto = ""
+            if (let Some(tc) <- (conn as tls.TlsConn)) {
+                proto = tc.NegotiatedProtocol()
+            }
+            if (proto == "h2") {
+                let sess = http2.H2Client(conn)
+                var oldSess: Option<http2.H2Client> = None
+                self.h2Lock.lock()
+                oldSess = self.h2Session
+                self.h2Session = Some(sess)
+                self.h2Gen += 1
+                self.h2Lock.unlock()
+                if (let Some(old) <- oldSess) {
+                    old.Close()
+                }
+                return (Some(sess), None)
+            }
+            var staleConn: Option<net.Conn> = None
+            self.h2Lock.lock()
+            self.h2Unsupported = true
+            staleConn = self.pendingHttp1Conn
+            self.pendingHttp1Conn = Some(conn)
+            self.h2Lock.unlock()
+            if (let Some(sc) <- staleConn) {
+                sc.Close()
+            }
+            return (None, None)
+        })
+        if (errOpt.isSome()) {
+            return (None, 0, errOpt)
+        }
+        match (resOpt) {
+            case Some(Some(sess)) =>
+                h2Lock.lock()
+                let gen = h2Gen
+                h2Lock.unlock()
+                return (Some(sess), gen, None)
+            case _ =>
+                return (None, 0, None)
+        }
+    }
+
+    private func takePendingHttp1Conn(): Option<net.Conn> {
+        h2Lock.lock()
+        let c = pendingHttp1Conn
+        pendingHttp1Conn = None
+        h2Lock.unlock()
+        return c
+    }
+
+    public func ExchangeContext(ctx: context.Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
+        // RFC 8484：DNS ID 置 0 最大化 HTTP 缓存友好；应答恢复原值
+        // （上游 m.Copy() 防篡改调用方消息；本实现 pack 后立即恢复，等价且免拷贝）
+        let id = m.Id
+        m.Id = 0
+        let wire = m.Pack()
+        m.Id = id
+
+        if (preferH3) {
+            if (let Some(resp) <- exchangeH3(ctx, wire, id)) {
+                return (Some(resp), None)
+            }
+        }
+
+        let q = base64.RawURLEncoding.encode(wire)
+        let path = if (urlPath == "") { "/" } else { urlPath }
+        let reqPath = "${path}?dns=${q}"
+        let reqLine = "GET ${reqPath} HTTP/1.1\r\n" +
+            "Host: ${dialHost}\r\n" +
+            "Accept: application/dns-message\r\n" +
+            "User-Agent: \r\n" +
+            "Connection: close\r\n" +
+            "\r\n"
+
+        // h2 连接复用：优先使用既有会话（多流）；单流 RST 不误杀共享会话，
+        // 仅在会话已关闭或连接级错误时按代际安全驱逐并通过单飞重建。
+        if (useTLS) {
+            h2Lock.lock()
+            let sessOpt = h2Session
+            let sessGen = h2Gen
+            let unsupported = h2Unsupported
+            h2Lock.unlock()
+
+            if (let Some(sess) <- sessOpt) {
+                if (!sess.IsClosed()) {
+                    let (stOpt, body, herr) = sess.Request(dialHost, reqPath, 5000)
+                    if (herr.isNone()) {
+                        let st = stOpt.getOrThrow()
+                        if (st != 200) {
+                            return (None, Some(Exception("doh: expected status 200, got ${st} from ${addr}")))
+                        }
+                        return unpackDoHResponse(body, id, addr)
+                    }
+                    if (!sess.IsClosed() && isH2StreamOnlyError(herr)) {
+                        return (None, herr)
+                    }
+                }
+                evictH2SessionIfSame(sess, sessGen)
+            }
+
+            if (!unsupported) {
+                let (dialSessOpt, dialGen, dialErr) = getOrDialH2Session(ctx)
+                if (dialErr.isSome()) {
+                    return (None, dialErr)
+                }
+                if (let Some(sess) <- dialSessOpt) {
+                    let (stOpt, body, herr) = sess.Request(dialHost, reqPath, 5000)
+                    if (herr.isSome()) {
+                        if (sess.IsClosed() || !isH2StreamOnlyError(herr)) {
+                            evictH2SessionIfSame(sess, dialGen)
+                        }
+                        return (None, herr)
+                    }
+                    let st = stOpt.getOrThrow()
+                    if (st != 200) {
+                        return (None, Some(Exception("doh: expected status 200, got ${st} from ${addr}")))
+                    }
+                    return unpackDoHResponse(body, id, addr)
+                }
+            }
+        }
+
+        // HTTP/1.1 回退路径：若单飞探测已顺手建好非 h2 连接则直接复用，避免二次握手
+        var connOpt: Option<net.Conn> = None
+        if (useTLS) {
+            connOpt = takePendingHttp1Conn()
+        }
+        if (connOpt.isNone()) {
+            let (dialed, derr) = dialTLSConn(ctx)
+            if (derr.isSome()) {
+                return (None, derr)
+            }
+            connOpt = dialed
+        }
+        let conn = connOpt.getOrThrow()
+
+        let reqBytes = reqLine.toArray()
+        let (_, werr) = conn.Write(reqBytes, 0, reqBytes.size)
+        if (werr.isSome()) {
+            conn.Close()
+            return (None, werr)
+        }
+
+        conn.SetReadDeadline(nowMs() + 5000)
+        let (_, body, rerr) = readDoHHttp1Response(conn, addr)
+        conn.Close()
+        if (rerr.isSome()) {
+            return (None, rerr)
+        }
+
+        return unpackDoHResponse(body, id, addr)
+    }
+
+    public func ResetConnection(): Unit {
+        h2Lock.lock()
+        let sess = h2Session
+        let pending = pendingHttp1Conn
+        h2Session = None
+        h2Gen += 1
+        h2Unsupported = false
+        pendingHttp1Conn = None
+        h2Lock.unlock()
+        h2DialGroup.Reset()
+        if (let Some(s) <- sess) {
+            s.Close()
+        }
+        if (let Some(c) <- pending) {
+            c.Close()
+        }
+        h3Lock.lock()
+        let q = h3Session
+        h3Session = None
+        h3Client = None
+        h3Lock.unlock()
+        if (let Some(qc) <- q) {
+            qc.Close()
+        }
+    }
+
+    public func Close(): Unit {
+        ResetConnection()
+    }
+}
+
+// unpackDoHResponse：wire Id 必须为 0，成功后恢复原 Id。
+func unpackDoHResponse(body: Array<Byte>, id: UInt16,
+    addr: String): (Option<dnsmsg.Msg>, Option<Exception>) {
+    let resp = dnsmsg.Msg()
+    try {
+        resp.Unpack(body)
+    } catch (e: Exception) {
+        return (None, Some(Exception("doh: unpacking response from ${addr}: ${e.message}")))
+    }
+    if (resp.Id != 0) {
+        return (None, Some(Exception("doh: response id mismatch from ${addr}")))
+    }
+    resp.Id = id
+    return (Some(resp), None)
+}
+
+// NewDoHClient 对照 Go newDoHClient（params：skip-cert-verify；preferH3/h3 解析后忽略 [-]）。
+public func NewDoHClient(
+    addr: String,
+    r: Option<resolver.Resolver>,
+    preferH3: Bool,
+    params: HashMap<String, String>,
+    proxyAdapter: Option<constant.ProxyAdapter>,
+    proxyName: String,
+): dnsOverHTTPS {
+    let u = url.Parse(addr)
+    var port = "443"
+    if (u.scheme == "http") {
+        port = "80"
+    }
+    // host 默认端口补全（Go url.Parse 不补，http.Transport 按 scheme 补）
+    var dialHost = u.host
+    if (!u.host.contains(":") || (u.host.startsWith("[") && !u.host.contains("]:"))) {
+        dialHost = net.JoinHostPort(u.Hostname(), port)
+    }
+    let sni = u.Hostname()
+    let useTLS = u.scheme != "http"
+    let c = dnsOverHTTPS(
+        addr: addr,
+        dialHost: dialHost,
+        urlPath: u.path,
+        sniHost: sni,
+        useTLS: useTLS,
+        dialer: tunnel.NewDNSDialer(r, proxyAdapter, proxyName),
+    )
+    c.preferH3 = preferH3 || params.get("h3") == "true"
+    if (params.get("skip-cert-verify") == "true") {
+        c.skipCertVerify = true
+    }
+    if (let Some(ncv) <- params.get("name-cert-verify")) {
+        c.nameCertVerify = ncv
+    }
+    return c
+}

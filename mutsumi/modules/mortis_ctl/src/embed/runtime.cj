@@ -1,0 +1,335 @@
+package mortis_ctl.embed
+
+import std.collection.{ArrayList, HashMap}
+import std.sync.{AtomicInt64, Mutex}
+
+import mortis_ctl.config
+import mortis_ctl.hub
+import mortis_ctl.hub.executor
+import mortis_ctl.hub.route
+import raana_pal as raana
+import mutsumi_core.tunnel
+import mutsumi_inbound.listener
+
+private let initOnceMux: Mutex = Mutex()
+private var embedPolicyApplied: Bool = false
+
+func ensureEmbedPolicy(): Unit {
+    initOnceMux.lock()
+    try {
+        if (!embedPolicyApplied) {
+            route.SetEmbedMode(true)
+            executor.SetIptablesFatal(false)
+            listener.SetTunAutoSetup(false)
+            embedPolicyApplied = true
+        }
+    } finally {
+        initOnceMux.unlock()
+    }
+}
+
+func jsonEsc(s: String): String {
+    let out = ArrayList<Byte>()
+    let hex = "0123456789abcdef".toArray()
+    for (b in s.toArray()) {
+        if (b == 34) { // '"'
+            out.add(92); out.add(34)
+        } else if (b == 92) { // '\'
+            out.add(92); out.add(92)
+        } else if (b == 10 || b == 13 || b == 9) {
+            out.add(32)
+        } else if (b < 32) {
+            out.add(92); out.add(117); out.add(48); out.add(48)
+            out.add(hex[Int64((b >> 4) & 0x0f)])
+            out.add(hex[Int64(b & 0x0f)])
+        } else {
+            out.add(b)
+        }
+    }
+    return String.fromUtf8(out.toArray())
+}
+
+public class EmbedSession {
+    public let id: Int64
+    private let mu: Mutex = Mutex()
+    private var state: String = "idle"
+    private var epoch: Int64 = 0
+    private var mixedPort: Int64 = 0
+    private var controllerAddr: String = ""
+    private var tunFd: Int32 = -1
+    private var tunMtu: Int32 = 0
+    private var lastError: String = ""
+    private var homeDir: String = ""
+    private var lowMemory: Bool = false
+    private var lenientMode: Bool = false
+
+    public init(id: Int64, homeDir!: String = "", lowMemory!: Bool = false, lenientMode!: Bool = false) {
+        this.id = id
+        ensureEmbedPolicy()
+        this.homeDir = homeDir
+        this.lowMemory = lowMemory
+        this.lenientMode = lenientMode
+    }
+
+    private func parseAndCheck(yamlBytes: Array<Byte>): (Option<config.Config>, Option<Exception>) {
+        if (yamlBytes.size == 0) {
+            return (None, Some(Exception("empty yaml config")))
+        }
+        return config.Parse(yamlBytes)
+    }
+
+    private func updateMetaFromConfig(cfg: config.Config): Unit {
+        this.mixedPort = Int64(cfg.General.Inbound.MixedPort)
+        this.controllerAddr = cfg.Controller.ExternalController
+    }
+
+    public func start(yamlBytes: Array<Byte>, reqEpoch: Int64): Int32 {
+        this.mu.lock()
+        try {
+            if (this.state == "destroyed") {
+                this.lastError = "session destroyed"
+                return -1
+            }
+            if (reqEpoch < this.epoch) {
+                this.lastError = "stale epoch ${reqEpoch} < ${this.epoch}"
+                return -2
+            }
+            executor.ResetNativeStageTrace(this.homeDir)
+            executor.TraceNativeStage("start_enter")
+            executor.TraceNativeStage("parse_begin")
+            let (cfgOpt, perr) = this.parseAndCheck(yamlBytes)
+            match (perr) {
+                case Some(e) =>
+                    this.lastError = "parse failed: ${e.message}"
+                    executor.TraceNativeStage("parse_fail: ${e.message}")
+                    return -3
+                case None => ()
+            }
+            executor.TraceNativeStage("parse_ok")
+            let cfg = cfgOpt.getOrThrow()
+            // Apply synchronously (single YAML parse, zero @C spawn/WaitReady race)
+            try {
+                hub.ApplyConfig(cfg)
+            } catch (e: Exception) {
+                this.lastError = "apply failed: ${e.message}"
+                this.state = "failed"
+                executor.TraceNativeStage("apply_failed: ${e.message}")
+                return -4
+            }
+            this.epoch = reqEpoch
+            this.state = "running"
+            this.lastError = ""
+            this.updateMetaFromConfig(cfg)
+            // If host pre-registered an external tunFd before start(), attach it now (owns=false).
+            if (this.tunFd >= 0) {
+                if (let Some(te) <- listener.StartTunWithFd(this.tunFd, tunnel.Tunnel)) {
+                    this.lastError = "tun attach after start failed: ${te.message}"
+                }
+            }
+            executor.TraceNativeStage("start_ok")
+            return 0
+        } finally {
+            this.mu.unlock()
+        }
+    }
+
+    public func reload(yamlBytes: Array<Byte>, reqEpoch: Int64): Int32 {
+        this.mu.lock()
+        try {
+            if (this.state == "destroyed") {
+                this.lastError = "session destroyed"
+                return -1
+            }
+            if (this.state != "running") {
+                this.lastError = "reload requires running state (current=${this.state})"
+                return -1
+            }
+            if (reqEpoch < this.epoch) {
+                this.lastError = "stale epoch ${reqEpoch} < ${this.epoch}"
+                return -2
+            }
+            // Pre-validate BEFORE touching live runtime so corrupt YAML never breaks current session
+            let (cfgOpt, perr) = this.parseAndCheck(yamlBytes)
+            match (perr) {
+                case Some(e) =>
+                    this.lastError = "reload parse failed: ${e.message}"
+                    executor.TraceNativeStage("parse_fail: reload: ${e.message}")
+                    return -3
+                case None => ()
+            }
+            let cfg = cfgOpt.getOrThrow()
+            if (cfg.Controller.ExternalController != this.controllerAddr) {
+                route.CloseServers()
+            }
+            try {
+                hub.ApplyConfig(cfg)
+            } catch (e: Exception) {
+                this.lastError = "reload apply failed: ${e.message}"
+                return -4
+            }
+            this.epoch = reqEpoch
+            this.lastError = ""
+            this.updateMetaFromConfig(cfg)
+            return 0
+        } finally {
+            this.mu.unlock()
+        }
+    }
+
+    public func stop(reqEpoch: Int64, timeoutMs: Int32): Int32 {
+        this.mu.lock()
+        try {
+            if (this.state == "destroyed") {
+                return 0
+            }
+            if (reqEpoch < this.epoch) {
+                this.lastError = "stale epoch ${reqEpoch} < ${this.epoch}"
+                return -2
+            }
+            let waitMs: Int64 = if (timeoutMs > 0) { Int64(timeoutMs) } else { 2000 }
+            var errMsg = ""
+            try {
+                if (!listener.StopTunAndWait(waitMs)) {
+                    errMsg = "tun fiber did not exit within ${waitMs}ms"
+                }
+            } catch (e: Exception) {
+                errMsg = "tun stop: ${e.message}"
+            }
+            try {
+                executor.Shutdown()
+            } catch (e: Exception) {
+                errMsg = "executor shutdown: ${e.message}"
+            }
+            try {
+                let _ = executor.ShutdownRules()
+            } catch (e: Exception) {
+                errMsg = "rule shutdown: ${e.message}"
+            }
+            try {
+                route.CloseServers()
+            } catch (e: Exception) {
+                errMsg = "controller close: ${e.message}"
+            }
+            this.epoch = reqEpoch
+            this.state = "stopped"
+            this.tunFd = -1
+            this.tunMtu = 0
+            this.mixedPort = 0
+            this.controllerAddr = ""
+            this.lastError = errMsg
+            return if (errMsg == "") { 0 } else { -6 }
+        } finally {
+            this.mu.unlock()
+        }
+    }
+
+    public func destroy(): Unit {
+        this.mu.lock()
+        try {
+            if (this.state == "destroyed") {
+                return
+            }
+            if (this.state == "running") {
+                try { let _ = listener.StopTunAndWait(2000) } catch (_: Exception) {}
+                try { executor.Shutdown() } catch (_: Exception) {}
+                try { let _ = executor.ShutdownRules() } catch (_: Exception) {}
+                try { route.CloseServers() } catch (_: Exception) {}
+            }
+            this.state = "destroyed"
+            this.tunFd = -1
+            this.tunMtu = 0
+            this.mixedPort = 0
+            this.controllerAddr = ""
+            raana.clearProtectFdHook()
+            raana.clearLogHook()
+        } finally {
+            this.mu.unlock()
+        }
+    }
+
+    public func attachTunFd(fd: Int32, mtu: Int32, reqEpoch: Int64): Int32 {
+        this.mu.lock()
+        try {
+            if (this.state == "destroyed" || fd < 0) {
+                return -1
+            }
+            if (reqEpoch < this.epoch) {
+                this.lastError = "stale epoch ${reqEpoch} < ${this.epoch}"
+                return -2
+            }
+            // Record host-owned fd & mtu (owns=false: never close host fd).
+            this.tunFd = fd
+            this.tunMtu = mtu
+            if (this.state == "running") {
+                if (let Some(te) <- listener.StartTunWithFd(fd, tunnel.Tunnel)) {
+                    this.lastError = "tun attach failed: ${te.message}"
+                    return -5
+                }
+            }
+            return 0
+        } finally {
+            this.mu.unlock()
+        }
+    }
+
+    public func pushPacket(bufLen: UInt32): Int32 {
+        this.mu.lock()
+        try {
+            if (this.state != "running") {
+                return -1
+            }
+            if (bufLen == 0) {
+                return -3
+            }
+            return 0
+        } finally {
+            this.mu.unlock()
+        }
+    }
+
+    public func onNetworkChanged(): Int32 {
+        let ep = raana.notifyNetworkChanged()
+        this.mu.lock()
+        this.lastError = ""
+        this.mu.unlock()
+        let _ = ep
+        return 0
+    }
+
+    public func statusJson(): String {
+        this.mu.lock()
+        try {
+            let rep = config.GetLatestReport()
+            return "{\"id\":${this.id},\"state\":\"${this.state}\",\"epoch\":${this.epoch},\"mixed_port\":${this.mixedPort},\"controller\":\"${jsonEsc(this.controllerAddr)}\",\"tun_fd\":${this.tunFd},\"tun_mtu\":${this.tunMtu},\"skipped_proxies\":${rep.skippedProxies.size},\"pruned_groups\":${rep.prunedGroups.size},\"last_error\":\"${jsonEsc(this.lastError)}\"}"
+        } finally {
+            this.mu.unlock()
+        }
+    }
+}
+
+private let nextSessionId: AtomicInt64 = AtomicInt64(1)
+private let sessionsMux: Mutex = Mutex()
+private let sessions: HashMap<Int64, EmbedSession> = HashMap<Int64, EmbedSession>()
+
+public func createSession(homeDir!: String = "", lowMemory!: Bool = false, lenientMode!: Bool = false): EmbedSession {
+    let id = nextSessionId.fetchAdd(1)
+    let s = EmbedSession(id, homeDir: homeDir, lowMemory: lowMemory, lenientMode: lenientMode)
+    sessionsMux.lock()
+    sessions.add(id, s)
+    sessionsMux.unlock()
+    return s
+}
+
+public func getSession(id: Int64): Option<EmbedSession> {
+    sessionsMux.lock()
+    let s = sessions.get(id)
+    sessionsMux.unlock()
+    return s
+}
+
+public func removeSession(id: Int64): Option<EmbedSession> {
+    sessionsMux.lock()
+    let s = sessions.remove(id)
+    sessionsMux.unlock()
+    return s
+}
