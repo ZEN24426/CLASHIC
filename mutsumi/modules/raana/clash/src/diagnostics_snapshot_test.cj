@@ -154,14 +154,16 @@ rules:
             @Expect(hit3, false)
             @Expect(cfg3.MixedPort, 7891)
 
-            // 4. Tampered schema_version -> safe fallback
-            let tamperedVer = String.fromUtf8(fs.File.readFrom(cachePath))
-                .replace("\"schema_version\":1", "\"schema_version\":999")
-            fs.File.writeTo(cachePath, tamperedVer.toArray())
+            // 4. Legacy schema_version=1 -> safe fallback & atomic rewrite to schema_version=2
+            let legacyV1 = String.fromUtf8(fs.File.readFrom(cachePath))
+                .replace("\"schema_version\":2", "\"schema_version\":1")
+            fs.File.writeTo(cachePath, legacyV1.toArray())
             let (cfg4, err4, hit4) = UnmarshalClashConfigWithCache(modified, cachePath)
             @Expect(err4.isNone(), true)
             @Expect(hit4, false)
             @Expect(cfg4.MixedPort, 7891)
+            let rewritten = String.fromUtf8(fs.File.readFrom(cachePath))
+            @Expect(rewritten.contains("\"schema_version\":2"), true)
 
             // 5. Corrupt JSON -> safe fallback without crashing
             fs.File.writeTo(cachePath, "{not-valid-json".toArray())

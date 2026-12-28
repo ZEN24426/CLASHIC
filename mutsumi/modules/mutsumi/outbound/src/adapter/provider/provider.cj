@@ -25,7 +25,7 @@ import mutsumi_outbound.adapter
 import mutsumi_schema.common.convert
 import mutsumi_schema.common.json
 import mutsumi_base.common.utils
-import mutsumi_contract.{decodeYamlPayload, encodeYamlPayload}
+import mutsumi_contract.{OverrideSpec, ProxySpec, decodeYamlProxySpecs}
 import mutsumi_core.component.resource
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
@@ -300,29 +300,13 @@ public class ProxySetProvider <: P.ProxyProvider {
     }
 }
 
-// payloadToAny：typed payload 列表规范为 yaml canonical 形态 ArrayList<Any>。
-// Cangjie `is` 对泛型实参严格校验（不协变）：ArrayList<HashMap<...>> 不是
-// ArrayList<Any>，而 yaml.Marshal 只认 canonical 形态，须先装箱。
-private func payloadToAny(payload: ArrayList<HashMap<String, Any>>): ArrayList<Any> {
-    let out = ArrayList<Any>()
-    for (e in payload) {
-        out.add(e)
-    }
-    return out
-}
-
-// NewProxySetProvider：构造文件/HTTP 订阅提供者（对照 Go；解析失败 throw）。
-public func NewProxySetProvider(name: String, interval: Duration, payload: ArrayList<HashMap<String, Any>>,
+// NewProxySetProvider：构造文件/HTTP 订阅提供者（强类型 ProxySpec 直通，零 YAML 回编）。
+public func NewProxySetProvider(name: String, interval: Duration, payload: ArrayList<ProxySpec>,
+        specsParser: (ArrayList<ProxySpec>) -> Array<constant.Proxy>,
         parser: resource.Parser<Array<constant.Proxy>>, vehicle: P.Vehicle, hc: HealthCheck): ProxySetProvider {
     var proxies: Array<constant.Proxy> = ArrayList<constant.Proxy>().toArray()
-    if (payload.size > 0) { // using as fallback proxies
-        // ProxySchema{Proxies: payload} 序列化 yaml 后走 parser（对照 Go）
-        let schema = HashMap<String, Any>()
-        schema.add("proxies", payloadToAny(payload))
-        let buf = encodeYamlPayload(schema).toArray()
-        proxies = parser(buf)
-        // direct call setProxies on hc to avoid starting a health check process
-        // immediately, it should be done by Initial()
+    if (payload.size > 0) {
+        proxies = specsParser(payload)
         hc.setProxies(proxies)
     }
 
@@ -331,7 +315,6 @@ public func NewProxySetProvider(name: String, interval: Duration, payload: Array
         { ps: Array<constant.Proxy> =>
             bp.setProxies(ps)
         })
-    // HTTPVehicle.SetInRead 订阅头回调：[-]（transport/http 未移植）
     return ProxySetProvider(bp, fetcher)
 }
 
@@ -353,91 +336,30 @@ public class InlineProvider <: P.ProxyProvider {
             updateAtV.toUnixTimeStamp().toMilliseconds(), None)
     }
 
-    // Name implements P.Provider
-    public func Name(): String {
-        return bp.Name()
-    }
-
-    // VehicleType implements P.Provider
-    public func VehicleType(): P.VehicleType {
-        return P.VehicleType.Inline
-    }
-
-    // Type implements P.Provider
-    public func Type(): P.ProviderType {
-        return bp.Type()
-    }
-
-    // Update implements P.Provider
-    public func Update(): Unit {
-        // make api update happy
-        updateAtV = DateTime.now()
-    }
-
-    // Initial implements P.Provider
-    public func Initial(): Unit {
-        bp.Initial()
-    }
-
-    // Proxies implements P.ProxyProvider
-    public func Proxies(): Array<constant.Proxy> {
-        return bp.Proxies()
-    }
-
-    // Count implements P.ProxyProvider
-    public func Count(): Int64 {
-        return bp.Count()
-    }
-
-    // Touch implements P.ProxyProvider
-    public func Touch(): Unit {
-        bp.Touch()
-    }
-
-    // HealthCheck implements P.ProxyProvider
-    public func HealthCheck(): Unit {
-        bp.HealthCheck()
-    }
-
-    // Version implements P.ProxyProvider
-    public func Version(): UInt32 {
-        return bp.Version()
-    }
-
-    // RegisterHealthCheckTask implements P.ProxyProvider
+    public func Name(): String { return bp.Name() }
+    public func VehicleType(): P.VehicleType { return P.VehicleType.Inline }
+    public func Type(): P.ProviderType { return bp.Type() }
+    public func Update(): Unit { updateAtV = DateTime.now() }
+    public func Initial(): Unit { bp.Initial() }
+    public func Proxies(): Array<constant.Proxy> { return bp.Proxies() }
+    public func Count(): Int64 { return bp.Count() }
+    public func Touch(): Unit { bp.Touch() }
+    public func HealthCheck(): Unit { bp.HealthCheck() }
+    public func Version(): UInt32 { return bp.Version() }
     public func RegisterHealthCheckTask(url: String, expectedStatus: utils.IntRanges<UInt16>, filter: String, interval: UInt64): Unit {
         bp.RegisterHealthCheckTask(url, expectedStatus, filter, interval)
     }
-
-    // HealthCheckURL implements P.ProxyProvider
-    public func HealthCheckURL(): String {
-        return bp.HealthCheckURL()
-    }
-
-    public func Close(): Unit {
-        bp.Close()
-    }
-
-    public func Closed(): Bool {
-        return bp.Closed()
-    }
-
-    public func Serial(): UInt64 {
-        return bp.Serial()
-    }
+    public func HealthCheckURL(): String { return bp.HealthCheckURL() }
+    public func Close(): Unit { bp.Close() }
+    public func Closed(): Bool { return bp.Closed() }
+    public func Serial(): UInt64 { return bp.Serial() }
 }
 
-// NewInlineProvider：构造内联提供者（对照 Go；解析失败 throw）。
-public func NewInlineProvider(name: String, payload: ArrayList<HashMap<String, Any>>,
-        parser: resource.Parser<Array<constant.Proxy>>, hc: HealthCheck): InlineProvider {
-    let schema = HashMap<String, Any>()
-    schema.add("proxies", payloadToAny(payload))
-    let buf = encodeYamlPayload(schema).toArray()
-    let proxies = parser(buf)
-    // direct call setProxies on hc to avoid starting a health check process
-    // immediately, it should be done by Initial()
+// NewInlineProvider：构造内联提供者（强类型 ProxySpec 直通，零 YAML 回编）。
+public func NewInlineProvider(name: String, payload: ArrayList<ProxySpec>,
+        specsParser: (ArrayList<ProxySpec>) -> Array<constant.Proxy>, hc: HealthCheck): InlineProvider {
+    let proxies = specsParser(payload)
     hc.setProxies(proxies)
-
     let bp = baseProvider(name, proxies, hc)
     return InlineProvider(bp, DateTime.now())
 }
@@ -457,76 +379,23 @@ public class CompatibleProvider <: P.ProxyProvider {
             bp.HealthCheckURL(), bp.ExpectedStatus().toString(), 0, None)
     }
 
-    // Name implements P.Provider
-    public func Name(): String {
-        return bp.Name()
-    }
-
-    // VehicleType implements P.Provider
-    public func VehicleType(): P.VehicleType {
-        return P.VehicleType.Compatible
-    }
-
-    // Type implements P.Provider
-    public func Type(): P.ProviderType {
-        return bp.Type()
-    }
-
-    // Update implements P.Provider
-    public func Update(): Unit {
-    }
-
-    // Initial implements P.Provider
-    public func Initial(): Unit {
-        bp.Initial()
-    }
-
-    // Proxies implements P.ProxyProvider
-    public func Proxies(): Array<constant.Proxy> {
-        return bp.Proxies()
-    }
-
-    // Count implements P.ProxyProvider
-    public func Count(): Int64 {
-        return bp.Count()
-    }
-
-    // Touch implements P.ProxyProvider
-    public func Touch(): Unit {
-        bp.Touch()
-    }
-
-    // HealthCheck implements P.ProxyProvider
-    public func HealthCheck(): Unit {
-        bp.HealthCheck()
-    }
-
-    // Version implements P.ProxyProvider
-    public func Version(): UInt32 {
-        return bp.Version()
-    }
-
-    // RegisterHealthCheckTask implements P.ProxyProvider
+    public func Name(): String { return bp.Name() }
+    public func VehicleType(): P.VehicleType { return P.VehicleType.Compatible }
+    public func Type(): P.ProviderType { return bp.Type() }
+    public func Update(): Unit {}
+    public func Initial(): Unit { bp.Initial() }
+    public func Proxies(): Array<constant.Proxy> { return bp.Proxies() }
+    public func Count(): Int64 { return bp.Count() }
+    public func Touch(): Unit { bp.Touch() }
+    public func HealthCheck(): Unit { bp.HealthCheck() }
+    public func Version(): UInt32 { return bp.Version() }
     public func RegisterHealthCheckTask(url: String, expectedStatus: utils.IntRanges<UInt16>, filter: String, interval: UInt64): Unit {
         bp.RegisterHealthCheckTask(url, expectedStatus, filter, interval)
     }
-
-    // HealthCheckURL implements P.ProxyProvider
-    public func HealthCheckURL(): String {
-        return bp.HealthCheckURL()
-    }
-
-    public func Close(): Unit {
-        bp.Close()
-    }
-
-    public func Closed(): Bool {
-        return bp.Closed()
-    }
-
-    public func Serial(): UInt64 {
-        return bp.Serial()
-    }
+    public func HealthCheckURL(): String { return bp.HealthCheckURL() }
+    public func Close(): Unit { bp.Close() }
+    public func Closed(): Bool { return bp.Closed() }
+    public func Serial(): UInt64 { return bp.Serial() }
 }
 
 // NewCompatibleProvider：构造兼容提供者（对照 Go；空代理列表 throw）。
@@ -537,42 +406,27 @@ public func NewCompatibleProvider(name: String, proxies: Array<constant.Proxy>, 
     return CompatibleProvider(baseProvider(name, proxies, hc))
 }
 
-// === NewProxiesParser ===
+// === NewProxiesParser / NewProxiesSpecParsers ===
 
-// parseOneMapping：单个代理映射的过滤/覆写/解析（对照 Go NewProxiesParser
-// 内层 LOOP1 体；命中排除条件直接 return 对齐 continue LOOP1）。
-// 注意（对照上游语义）：excludeType 设置时 type 缺失/非字符串 → 跳过该代理；
-// name 缺失/非字符串 → 跳过。解析成功时写入 proxies/proxiesSet。
-private func parseOneMapping(mapping: HashMap<String, Any>, idx: Int64, filterReg: Regex, filter: String,
+private func parseOneSpec(spec: ProxySpec, idx: Int64, filterReg: Regex, filter: String,
         excludeTypeArray: Array<String>, excludeFilterRegs: ArrayList<Regex>, dialerProxy: String,
-        overrideOpt: overrideSchema, pdName: String, tunnel: Option<constant.Tunnel>,
+        overrideSpec: OverrideSpec, pdName: String, tunnel: Option<constant.Tunnel>,
         proxies: ArrayList<constant.Proxy>, proxiesSet: HashSet<String>): Unit {
     if (excludeTypeArray.size > 0) {
-        let mTypeOpt = mapping.get("type")
-        if (mTypeOpt.isNone()) {
+        if (spec.proxyType == "") {
             return
         }
-        let mType = mTypeOpt.getOrThrow()
-        if (!(mType is String)) {
-            return
-        }
-        let pType = (mType as String).getOrThrow()
+        let pType = spec.proxyType.toAsciiLower()
         for (excludeType in excludeTypeArray) {
-            // Go strings.EqualFold（Unicode 折叠）→ ASCII lower（代理类型均 ASCII）
-            if (pType.toAsciiLower() == excludeType.toAsciiLower()) {
+            if (pType == excludeType.toAsciiLower()) {
                 return
             }
         }
     }
-    let mNameOpt = mapping.get("name")
-    if (mNameOpt.isNone()) {
+    let name = spec.name
+    if (name == "") {
         return
     }
-    let mName = mNameOpt.getOrThrow()
-    if (!(mName is String)) {
-        return
-    }
-    let name = (mName as String).getOrThrow()
     if (excludeFilterRegs.size > 0) {
         for (excludeFilterReg in excludeFilterRegs) {
             if (excludeFilterReg.matches(name)) {
@@ -590,11 +444,11 @@ private func parseOneMapping(mapping: HashMap<String, Any>, idx: Int64, filterRe
     }
 
     if (dialerProxy.size > 0) {
-        mapping.add("dialer-proxy", dialerProxy)
+        spec.dialer.dialerProxy = dialerProxy
     }
 
     try {
-        overrideOpt.Apply(mapping)
+        applyOverrideToSpec(overrideSpec, spec)
     } catch (e: Exception) {
         throw IllegalArgumentException("proxy ${idx} override error: ${e.message}")
     }
@@ -604,7 +458,7 @@ private func parseOneMapping(mapping: HashMap<String, Any>, idx: Int64, filterRe
     if (let Some(t) <- tunnel) {
         opts.add(adapter.WithTunnelForAPI(t))
     }
-    let (proxyOpt, perr) = adapter.ParseProxy(mapping, opts.toArray())
+    let (proxyOpt, perr) = adapter.ParseProxySpec(spec, opts.toArray())
     if (perr.isSome()) {
         throw IllegalArgumentException("proxy ${idx} error: ${perr.getOrThrow().message}")
     }
@@ -613,9 +467,10 @@ private func parseOneMapping(mapping: HashMap<String, Any>, idx: Int64, filterRe
     proxies.add(proxyOpt.getOrThrow())
 }
 
-// NewProxiesParser：构造订阅内容解析器（对照 Go；正则非法/age 密钥 throw）。
-public func NewProxiesParser(pdName: String, tunnel: Option<constant.Tunnel>, filter: String, excludeFilter: String,
-        excludeType: String, dialerProxy: String, overrideOpt: overrideSchema, ageSecretKey: String): resource.Parser<Array<constant.Proxy>> {
+// NewProxiesSpecParsers：构造 (ProxySpec 列表解析器, 订阅字节解析器)。
+public func NewProxiesSpecParsers(pdName: String, tunnel: Option<constant.Tunnel>, filter: String, excludeFilter: String,
+        excludeType: String, dialerProxy: String, overrideSpec: OverrideSpec, ageSecretKey: String):
+        ((ArrayList<ProxySpec>) -> Array<constant.Proxy>, resource.Parser<Array<constant.Proxy>>) {
     let excludeTypeArray: Array<String> = if (excludeType != "") {
         excludeType.split("|")
     } else {
@@ -634,8 +489,6 @@ public func NewProxiesParser(pdName: String, tunnel: Option<constant.Tunnel>, fi
     }
 
     let filterRegs = ArrayList<Regex>()
-    // Go strings.Split("", "`") == [""]（filterRegs 恒非空，驱动解析主循环）；
-    // Cangjie "".split(sep) 返回空数组，空 filter 须补一个空串占位
     let filterParts: Array<String> = if (filter == "") {
         Array<String>(1, repeat: "")
     } else {
@@ -650,62 +503,20 @@ public func NewProxiesParser(pdName: String, tunnel: Option<constant.Tunnel>, fi
     }
 
     if (ageSecretKey != "") {
-        // component/age 未移植 [-]：age-secret-key 非空直接报错
         throw UnsupportedException("invalid age-secret-key: age decrypt not supported (component/age not ported [-])")
     }
 
-    return { buf: Array<Byte> =>
-        var schemaProxies: Option<ArrayList<HashMap<String, Any>>> = None
-        var yamlErr: Option<Exception> = None
-        try {
-            let root = decodeYamlPayload(String.fromUtf8(buf))
-            if (root is HashMap<String, Any>) {
-                let m = (root as HashMap<String, Any>).getOrThrow()
-                let pxOpt = m.get("proxies")
-                if (pxOpt.isSome()) {
-                    let px = pxOpt.getOrThrow()
-                    if (px is ArrayList<Any>) {
-                        let list = ArrayList<HashMap<String, Any>>()
-                        var k: Int64 = 0
-                        for (e in (px as ArrayList<Any>).getOrThrow()) {
-                            if (!(e is HashMap<String, Any>)) {
-                                throw IllegalArgumentException("yaml: proxies[${k}] is not a map")
-                            }
-                            list.add((e as HashMap<String, Any>).getOrThrow())
-                            k += 1
-                        }
-                        schemaProxies = Some(list)
-                    } else {
-                        throw IllegalArgumentException("yaml: proxies is not a slice")
-                    }
-                }
-                // proxies 字段缺失：保持 None（对照 Go schema.Proxies == nil）
-            } else {
-                throw IllegalArgumentException("yaml: cannot unmarshal into ProxySchema")
-            }
-        } catch (e: Exception) {
-            yamlErr = Some(e)
-        }
-
-        // yaml 解析失败回退 V2Ray 订阅转换（对照 Go yaml.Unmarshal err 分支）
-        if (schemaProxies.isNone() && yamlErr.isSome()) {
-            schemaProxies = Some(convert.ConvertsV2Ray(buf))
-        }
-        if (schemaProxies.isNone()) {
-            throw IllegalArgumentException("file must have a `proxies` field")
-        }
-
+    let specsParser: (ArrayList<ProxySpec>) -> Array<constant.Proxy> = { schemaProxies: ArrayList<ProxySpec> =>
         let proxies = ArrayList<constant.Proxy>()
         let proxiesSet = HashSet<String>()
         for (filterReg in filterRegs) {
             var idx: Int64 = 0
-            for (mapping in schemaProxies.getOrThrow()) {
-                parseOneMapping(mapping, idx, filterReg, filter, excludeTypeArray, excludeFilterRegs,
-                    dialerProxy, overrideOpt, pdName, tunnel, proxies, proxiesSet)
+            for (spec in schemaProxies) {
+                parseOneSpec(spec, idx, filterReg, filter, excludeTypeArray, excludeFilterRegs,
+                    dialerProxy, overrideSpec, pdName, tunnel, proxies, proxiesSet)
                 idx += 1
             }
         }
-
         if (proxies.size == 0) {
             if (filter.size > 0) {
                 throw IllegalArgumentException("doesn't match any proxy, please check your filter")
@@ -714,4 +525,31 @@ public func NewProxiesParser(pdName: String, tunnel: Option<constant.Tunnel>, fi
         }
         return proxies.toArray()
     }
+
+    let bufParser: resource.Parser<Array<constant.Proxy>> = { buf: Array<Byte> =>
+        var schemaProxies: Option<ArrayList<ProxySpec>> = None
+        var yamlErr: Option<Exception> = None
+        try {
+            schemaProxies = decodeYamlProxySpecs(String.fromUtf8(buf))
+        } catch (e: Exception) {
+            yamlErr = Some(e)
+        }
+        if (schemaProxies.isNone() && yamlErr.isSome()) {
+            schemaProxies = Some(convert.ConvertsV2Ray(buf))
+        }
+        if (schemaProxies.isNone()) {
+            throw IllegalArgumentException("file must have a `proxies` field")
+        }
+        return specsParser(schemaProxies.getOrThrow())
+    }
+
+    return (specsParser, bufParser)
+}
+
+// NewProxiesParser：便捷包装，返回字节解析器。
+public func NewProxiesParser(pdName: String, tunnel: Option<constant.Tunnel>, filter: String, excludeFilter: String,
+        excludeType: String, dialerProxy: String, overrideSpec: OverrideSpec, ageSecretKey: String): resource.Parser<Array<constant.Proxy>> {
+    let (_, bufParser) = NewProxiesSpecParsers(pdName, tunnel, filter, excludeFilter,
+        excludeType, dialerProxy, overrideSpec, ageSecretKey)
+    return bufParser
 }

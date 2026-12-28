@@ -3,10 +3,24 @@ package raana_clash
 import std.collection.{ArrayList, HashMap}
 import std.fs
 import mutsumi_base.common.crypto.SHA256
-import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
+import mutsumi_contract.{
+    AuthUserSpec,
+    ListenerSpec,
+    ListenerUserSpec,
+    OverrideProxyNameSpec,
+    ProxyGroupSpec,
+    ProxyProviderSpec,
+    ProxySpec,
+    RealityConfigSpec,
+    RuleProviderSpec,
+    ShadowTLSHandshakeSpec,
+    ShadowTLSSpec,
+    ShadowTLSUserSpec,
+    ShadowsocksSimpleObfsSpec
+}
 import mutsumi_schema.common.json
 
-public let IR_SNAPSHOT_SCHEMA_VERSION: Int64 = 1
+public let IR_SNAPSHOT_SCHEMA_VERSION: Int64 = 2
 
 public func computeConfigSha256(buf: Array<Byte>): String {
     let h = SHA256()
@@ -221,6 +235,199 @@ func appendProxyGroupSpecJson(sb: StringBuilder, g: ProxyGroupSpec): Unit {
     sb.append(",\"hrm\":${g.hasRoutingMark},\"hin\":${g.hasInterfaceName},\"hdp\":${g.hasDialerProxy}}")
 }
 
+func appendJsonHeaderMap(sb: StringBuilder, hm: HashMap<String, ArrayList<String>>): Unit {
+    sb.append("{")
+    var i: Int64 = 0
+    for ((k, vs) in hm) {
+        if (i > 0) { sb.append(",") }
+        appendJsonStr(sb, k)
+        sb.append(":")
+        appendJsonStrList(sb, vs)
+        i += 1
+    }
+    sb.append("}")
+}
+
+func appendProxyProviderSpecJson(sb: StringBuilder, p: ProxyProviderSpec): Unit {
+    sb.append("{\"name\":"); appendJsonStr(sb, p.name)
+    sb.append(",\"type\":"); appendJsonStr(sb, p.providerType)
+    sb.append(",\"path\":"); appendJsonStr(sb, p.path)
+    sb.append(",\"url\":"); appendJsonStr(sb, p.url)
+    sb.append(",\"proxy\":"); appendJsonStr(sb, p.proxy)
+    sb.append(",\"interval\":${p.interval}")
+    sb.append(",\"filter\":"); appendJsonStr(sb, p.filter)
+    sb.append(",\"exf\":"); appendJsonStr(sb, p.excludeFilter)
+    sb.append(",\"ext\":"); appendJsonStr(sb, p.excludeType)
+    sb.append(",\"dp\":"); appendJsonStr(sb, p.dialerProxy)
+    sb.append(",\"sl\":${p.sizeLimit}")
+    sb.append(",\"age\":"); appendJsonStr(sb, p.ageSecretKey)
+    sb.append(",\"oe\":${p.hasOverrideExpr}")
+    sb.append(",\"hc\":{\"en\":${p.healthCheck.enable},\"url\":")
+    appendJsonStr(sb, p.healthCheck.url)
+    sb.append(",\"iv\":${p.healthCheck.interval},\"to\":${p.healthCheck.timeout},\"lazy\":${p.healthCheck.lazy},\"es\":")
+    appendJsonStr(sb, p.healthCheck.expectedStatus)
+    sb.append("},\"ov\":{")
+    var first = true
+    func sep(): Unit { if (!first) { sb.append(",") }; first = false }
+    if (let Some(v) <- p.overrideSpec.tfo) { sep(); sb.append("\"tfo\":${v}") }
+    if (let Some(v) <- p.overrideSpec.mptcp) { sep(); sb.append("\"mptcp\":${v}") }
+    if (let Some(v) <- p.overrideSpec.udp) { sep(); sb.append("\"udp\":${v}") }
+    if (let Some(v) <- p.overrideSpec.udpOverTcp) { sep(); sb.append("\"uot\":${v}") }
+    if (let Some(v) <- p.overrideSpec.up) { sep(); sb.append("\"up\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.down) { sep(); sb.append("\"down\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.dialerProxy) { sep(); sb.append("\"dp\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.skipCertVerify) { sep(); sb.append("\"skip\":${v}") }
+    if (let Some(v) <- p.overrideSpec.nameCertVerify) { sep(); sb.append("\"ncv\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.interfaceName) { sep(); sb.append("\"iface\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.routingMark) { sep(); sb.append("\"mark\":${v}") }
+    if (let Some(v) <- p.overrideSpec.ipVersion) { sep(); sb.append("\"ipv\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.additionalPrefix) { sep(); sb.append("\"ap\":"); appendJsonStr(sb, v) }
+    if (let Some(v) <- p.overrideSpec.additionalSuffix) { sep(); sb.append("\"as\":"); appendJsonStr(sb, v) }
+    if (p.overrideSpec.proxyName.size > 0) {
+        sep()
+        sb.append("\"pn\":[")
+        var pi: Int64 = 0
+        for (pn in p.overrideSpec.proxyName) {
+            if (pi > 0) { sb.append(",") }
+            sb.append("{\"p\":"); appendJsonStr(sb, pn.pattern)
+            sb.append(",\"t\":"); appendJsonStr(sb, pn.target)
+            sb.append("}")
+            pi += 1
+        }
+        sb.append("]")
+    }
+    sb.append("},\"header\":"); appendJsonHeaderMap(sb, p.header)
+    sb.append(",\"payload\":[")
+    var k: Int64 = 0
+    for (px in p.payload) {
+        if (k > 0) { sb.append(",") }
+        appendProxySpecJson(sb, px)
+        k += 1
+    }
+    sb.append("]}")
+}
+
+func appendRuleProviderSpecJson(sb: StringBuilder, r: RuleProviderSpec): Unit {
+    sb.append("{\"name\":"); appendJsonStr(sb, r.name)
+    sb.append(",\"type\":"); appendJsonStr(sb, r.providerType)
+    sb.append(",\"beh\":"); appendJsonStr(sb, r.behavior)
+    sb.append(",\"path\":"); appendJsonStr(sb, r.path)
+    sb.append(",\"url\":"); appendJsonStr(sb, r.url)
+    sb.append(",\"proxy\":"); appendJsonStr(sb, r.proxy)
+    sb.append(",\"fmt\":"); appendJsonStr(sb, r.format)
+    sb.append(",\"iv\":${r.interval},\"sl\":${r.sizeLimit}")
+    sb.append(",\"payload\":"); appendJsonStrList(sb, r.payload)
+    sb.append(",\"header\":"); appendJsonHeaderMap(sb, r.header)
+    sb.append("}")
+}
+
+func appendShadowTLSJson(sb: StringBuilder, s: ShadowTLSSpec): Unit {
+    sb.append("{\"en\":${s.enable},\"ver\":${s.version},\"pw\":")
+    appendJsonStr(sb, s.password)
+    sb.append(",\"sm\":${s.strictMode},\"wsni\":")
+    appendJsonStr(sb, s.wildcardSni)
+    sb.append(",\"users\":[")
+    var i: Int64 = 0
+    for (u in s.users) {
+        if (i > 0) { sb.append(",") }
+        sb.append("{\"n\":"); appendJsonStr(sb, u.name)
+        sb.append(",\"pw\":"); appendJsonStr(sb, u.password)
+        sb.append("}")
+        i += 1
+    }
+    sb.append("],\"hs\":{\"d\":"); appendJsonStr(sb, s.handshake.dest)
+    sb.append(",\"p\":"); appendJsonStr(sb, s.handshake.proxy)
+    sb.append("},\"hfsn\":{")
+    i = 0
+    for ((host, hs) in s.handshakeForServerName) {
+        if (i > 0) { sb.append(",") }
+        appendJsonStr(sb, host)
+        sb.append(":{\"d\":"); appendJsonStr(sb, hs.dest)
+        sb.append(",\"p\":"); appendJsonStr(sb, hs.proxy)
+        sb.append("}")
+        i += 1
+    }
+    sb.append("}}")
+}
+
+func appendRealityConfigJson(sb: StringBuilder, r: RealityConfigSpec): Unit {
+    sb.append("{\"d\":"); appendJsonStr(sb, r.dest)
+    sb.append(",\"pk\":"); appendJsonStr(sb, r.privateKey)
+    sb.append(",\"sid\":"); appendJsonStrList(sb, r.shortId)
+    sb.append(",\"sn\":"); appendJsonStrList(sb, r.serverNames)
+    sb.append(",\"mtd\":${r.maxTimeDifference},\"p\":")
+    appendJsonStr(sb, r.proxy)
+    sb.append(",\"lfu\":{\"a\":${r.limitFallbackUpload.afterBytes},\"b\":${r.limitFallbackUpload.bytesPerSec},\"bu\":${r.limitFallbackUpload.burstBytesPerSec}}")
+    sb.append(",\"lfd\":{\"a\":${r.limitFallbackDownload.afterBytes},\"b\":${r.limitFallbackDownload.bytesPerSec},\"bu\":${r.limitFallbackDownload.burstBytesPerSec}}}")
+}
+
+func appendListenerSpecJson(sb: StringBuilder, l: ListenerSpec): Unit {
+    sb.append("{\"type\":"); appendJsonStr(sb, l.listenerType)
+    sb.append(",\"name\":"); appendJsonStr(sb, l.name)
+    sb.append(",\"listen\":"); appendJsonStr(sb, l.listen)
+    sb.append(",\"port\":"); appendJsonStr(sb, l.port)
+    sb.append(",\"rule\":"); appendJsonStr(sb, l.rule)
+    sb.append(",\"proxy\":"); appendJsonStr(sb, l.proxy)
+    sb.append(",\"mark\":${l.routingMark},\"udp\":${l.udp},\"hudp\":${l.hasUdp}")
+    sb.append(",\"au\":[")
+    var i: Int64 = 0
+    for (u in l.authUsers) {
+        if (i > 0) { sb.append(",") }
+        sb.append("{\"u\":"); appendJsonStr(sb, u.username)
+        sb.append(",\"pw\":"); appendJsonStr(sb, u.password)
+        sb.append("}")
+        i += 1
+    }
+    sb.append("],\"tu\":[")
+    i = 0
+    for (u in l.typedUsers) {
+        if (i > 0) { sb.append(",") }
+        sb.append("{\"u\":"); appendJsonStr(sb, u.username)
+        sb.append(",\"pw\":"); appendJsonStr(sb, u.password)
+        sb.append(",\"id\":"); appendJsonStr(sb, u.uuid)
+        sb.append(",\"fl\":"); appendJsonStr(sb, u.flow)
+        sb.append(",\"aid\":${u.alterId}}")
+        i += 1
+    }
+    sb.append("],\"um\":"); appendJsonStrMap(sb, l.userMap)
+    sb.append(",\"cert\":"); appendJsonStr(sb, l.certificate)
+    sb.append(",\"key\":"); appendJsonStr(sb, l.privateKey)
+    sb.append(",\"ai\":${l.allowInsecure},\"cat\":")
+    appendJsonStr(sb, l.clientAuthType)
+    sb.append(",\"cac\":"); appendJsonStr(sb, l.clientAuthCert)
+    sb.append(",\"alpn\":"); appendJsonStrList(sb, l.alpn)
+    sb.append(",\"rc\":"); appendRealityConfigJson(sb, l.realityConfig)
+    sb.append(",\"stls\":"); appendShadowTLSJson(sb, l.shadowTls)
+    sb.append(",\"wp\":"); appendJsonStr(sb, l.wsPath)
+    sb.append(",\"gsn\":"); appendJsonStr(sb, l.grpcServiceName)
+    sb.append(",\"net\":"); appendJsonStrList(sb, l.network)
+    sb.append(",\"tgt\":"); appendJsonStr(sb, l.target)
+    sb.append(",\"sso\":{\"en\":${l.ssOption.enabled},\"m\":")
+    appendJsonStr(sb, l.ssOption.method)
+    sb.append(",\"pw\":"); appendJsonStr(sb, l.ssOption.password)
+    sb.append("},\"pw\":"); appendJsonStr(sb, l.password)
+    sb.append(",\"ci\":"); appendJsonStr(sb, l.cipher)
+    sb.append(",\"so\":{\"en\":${l.simpleObfs.enable},\"m\":")
+    appendJsonStr(sb, l.simpleObfs.mode)
+    sb.append("},\"ps\":"); appendJsonStr(sb, l.paddingScheme)
+    sb.append(",\"psk\":"); appendJsonStr(sb, l.psk)
+    sb.append(",\"ver\":${l.version},\"mode\":"); appendJsonStr(sb, l.mode)
+    sb.append(",\"obf\":{\"m\":"); appendJsonStr(sb, l.obfs.mode)
+    sb.append(",\"h\":"); appendJsonStr(sb, l.obfs.host)
+    sb.append("},\"tok\":"); appendJsonStrList(sb, l.token)
+    sb.append(",\"cc\":"); appendJsonStr(sb, l.congestionController)
+    sb.append(",\"mit\":${l.maxIdleTime},\"at\":${l.authenticationTimeout},\"mur\":${l.maxUdpRelayPacketSize},\"cwnd\":${l.cwnd},\"bbr\":")
+    appendJsonStr(sb, l.bbrProfile)
+    sb.append(",\"on\":"); appendJsonStr(sb, l.obfsName)
+    sb.append(",\"opw\":"); appendJsonStr(sb, l.obfsPassword)
+    sb.append(",\"omin\":${l.obfsMinPacketSize},\"omax\":${l.obfsMaxPacketSize},\"up\":")
+    appendJsonStr(sb, l.up)
+    sb.append(",\"dn\":"); appendJsonStr(sb, l.down)
+    sb.append(",\"icb\":${l.ignoreClientBandwidth},\"masq\":")
+    appendJsonStr(sb, l.masquerade)
+    sb.append(",\"umtu\":${l.udpMtu}}")
+}
+
 public func serializeClashConfigIR(cfg: ClashConfigIR, sourceSha256: String, report: TranslationReport): String {
     let sb = StringBuilder()
     sb.append("{\"schema_version\":${IR_SNAPSHOT_SCHEMA_VERSION}")
@@ -228,6 +435,8 @@ public func serializeClashConfigIR(cfg: ClashConfigIR, sourceSha256: String, rep
     sb.append(",\"general\":{")
     sb.append("\"port\":${cfg.Port},\"socks_port\":${cfg.SocksPort},\"redir_port\":${cfg.RedirPort}")
     sb.append(",\"tproxy_port\":${cfg.TProxyPort},\"mixed_port\":${cfg.MixedPort}")
+    sb.append(",\"ss_cfg\":"); appendJsonStr(sb, cfg.ShadowSocksConfig)
+    sb.append(",\"vm_cfg\":"); appendJsonStr(sb, cfg.VmessConfig)
     sb.append(",\"allow_lan\":${cfg.AllowLan},\"bind_address\":"); appendJsonStr(sb, cfg.BindAddress)
     sb.append(",\"mode\":"); appendJsonStr(sb, cfg.Mode)
     sb.append(",\"log_level\":"); appendJsonStr(sb, cfg.LogLevel)
@@ -281,6 +490,37 @@ public func serializeClashConfigIR(cfg: ClashConfigIR, sourceSha256: String, rep
     for (g in cfg.ProxyGroup) {
         if (i > 0) { sb.append(",") }
         appendProxyGroupSpecJson(sb, g)
+        i += 1
+    }
+    sb.append("]")
+    // Proxy providers
+    sb.append(",\"proxy_providers\":{")
+    i = 0
+    for ((pk, pv) in cfg.ProxyProvider) {
+        if (i > 0) { sb.append(",") }
+        appendJsonStr(sb, pk)
+        sb.append(":")
+        appendProxyProviderSpecJson(sb, pv)
+        i += 1
+    }
+    sb.append("}")
+    // Rule providers
+    sb.append(",\"rule_providers\":{")
+    i = 0
+    for ((rk, rv) in cfg.RuleProvider) {
+        if (i > 0) { sb.append(",") }
+        appendJsonStr(sb, rk)
+        sb.append(":")
+        appendRuleProviderSpecJson(sb, rv)
+        i += 1
+    }
+    sb.append("}")
+    // Listeners
+    sb.append(",\"listeners\":[")
+    i = 0
+    for (ls in cfg.Listeners) {
+        if (i > 0) { sb.append(",") }
+        appendListenerSpecJson(sb, ls)
         i += 1
     }
     sb.append("]")
@@ -596,6 +836,241 @@ func decodeProxyGroupSpecJson(m: HashMap<String, Any>): ProxyGroupSpec {
     return g
 }
 
+func jHeaderMap(m: HashMap<String, Any>, k: String): HashMap<String, ArrayList<String>> {
+    let out = HashMap<String, ArrayList<String>>()
+    if (let Some(sub) <- jMap(m, k)) {
+        for ((hk, hv) in sub) {
+            let list = ArrayList<String>()
+            if (hv is ArrayList<Any>) {
+                for (item in (hv as ArrayList<Any>).getOrThrow()) {
+                    if (item is String) { list.add((item as String).getOrThrow()) }
+                }
+            }
+            out.add(hk, list)
+        }
+    }
+    return out
+}
+
+func decodeProxyProviderSpecJson(m: HashMap<String, Any>): ProxyProviderSpec {
+    let p = ProxyProviderSpec()
+    p.name = jStr(m, "name", "")
+    p.providerType = jStr(m, "type", "")
+    p.path = jStr(m, "path", "")
+    p.url = jStr(m, "url", "")
+    p.proxy = jStr(m, "proxy", "")
+    p.interval = jInt(m, "interval", 0)
+    p.filter = jStr(m, "filter", "")
+    p.excludeFilter = jStr(m, "exf", "")
+    p.excludeType = jStr(m, "ext", "")
+    p.dialerProxy = jStr(m, "dp", "")
+    p.sizeLimit = jInt(m, "sl", 0)
+    p.ageSecretKey = jStr(m, "age", "")
+    p.hasOverrideExpr = jBool(m, "oe", false)
+    if (let Some(hc) <- jMap(m, "hc")) {
+        p.healthCheck.enable = jBool(hc, "en", false)
+        p.healthCheck.url = jStr(hc, "url", "")
+        p.healthCheck.interval = jInt(hc, "iv", 0)
+        p.healthCheck.timeout = jInt(hc, "to", 0)
+        p.healthCheck.lazy = jBool(hc, "lazy", true)
+        p.healthCheck.expectedStatus = jStr(hc, "es", "")
+    }
+    if (let Some(ov) <- jMap(m, "ov")) {
+        if (ov.contains("tfo")) { p.overrideSpec.tfo = Some(jBool(ov, "tfo", false)) }
+        if (ov.contains("mptcp")) { p.overrideSpec.mptcp = Some(jBool(ov, "mptcp", false)) }
+        if (ov.contains("udp")) { p.overrideSpec.udp = Some(jBool(ov, "udp", false)) }
+        if (ov.contains("uot")) { p.overrideSpec.udpOverTcp = Some(jBool(ov, "uot", false)) }
+        if (ov.contains("up")) { p.overrideSpec.up = Some(jStr(ov, "up", "")) }
+        if (ov.contains("down")) { p.overrideSpec.down = Some(jStr(ov, "down", "")) }
+        if (ov.contains("dp")) { p.overrideSpec.dialerProxy = Some(jStr(ov, "dp", "")) }
+        if (ov.contains("skip")) { p.overrideSpec.skipCertVerify = Some(jBool(ov, "skip", false)) }
+        if (ov.contains("ncv")) { p.overrideSpec.nameCertVerify = Some(jStr(ov, "ncv", "")) }
+        if (ov.contains("iface")) { p.overrideSpec.interfaceName = Some(jStr(ov, "iface", "")) }
+        if (ov.contains("mark")) { p.overrideSpec.routingMark = Some(jInt(ov, "mark", 0)) }
+        if (ov.contains("ipv")) { p.overrideSpec.ipVersion = Some(jStr(ov, "ipv", "")) }
+        if (ov.contains("ap")) { p.overrideSpec.additionalPrefix = Some(jStr(ov, "ap", "")) }
+        if (ov.contains("as")) { p.overrideSpec.additionalSuffix = Some(jStr(ov, "as", "")) }
+        if (let Some(pnAny) <- ov.get("pn")) {
+            if (pnAny is ArrayList<Any>) {
+                for (item in (pnAny as ArrayList<Any>).getOrThrow()) {
+                    if (item is HashMap<String, Any>) {
+                        let pm = (item as HashMap<String, Any>).getOrThrow()
+                        p.overrideSpec.proxyName.add(OverrideProxyNameSpec(jStr(pm, "p", ""), jStr(pm, "t", "")))
+                    }
+                }
+            }
+        }
+    }
+    p.header = jHeaderMap(m, "header")
+    if (let Some(plAny) <- m.get("payload")) {
+        if (plAny is ArrayList<Any>) {
+            for (item in (plAny as ArrayList<Any>).getOrThrow()) {
+                if (item is HashMap<String, Any>) {
+                    p.payload.add(decodeProxySpecJson((item as HashMap<String, Any>).getOrThrow()))
+                }
+            }
+        }
+    }
+    return p
+}
+
+func decodeRuleProviderSpecJson(m: HashMap<String, Any>): RuleProviderSpec {
+    let r = RuleProviderSpec()
+    r.name = jStr(m, "name", "")
+    r.providerType = jStr(m, "type", "")
+    r.behavior = jStr(m, "beh", "")
+    r.path = jStr(m, "path", "")
+    r.url = jStr(m, "url", "")
+    r.proxy = jStr(m, "proxy", "")
+    r.format = jStr(m, "fmt", "")
+    r.interval = jInt(m, "iv", 0)
+    r.sizeLimit = jInt(m, "sl", 0)
+    r.payload = jStrList(m, "payload")
+    r.header = jHeaderMap(m, "header")
+    return r
+}
+
+func decodeShadowTLSJson(m: HashMap<String, Any>): ShadowTLSSpec {
+    let s = ShadowTLSSpec()
+    s.enable = jBool(m, "en", false)
+    s.version = jInt(m, "ver", 0)
+    s.password = jStr(m, "pw", "")
+    s.strictMode = jBool(m, "sm", false)
+    s.wildcardSni = jStr(m, "wsni", "")
+    if (let Some(uAny) <- m.get("users")) {
+        if (uAny is ArrayList<Any>) {
+            for (item in (uAny as ArrayList<Any>).getOrThrow()) {
+                if (item is HashMap<String, Any>) {
+                    let um = (item as HashMap<String, Any>).getOrThrow()
+                    s.users.add(ShadowTLSUserSpec(jStr(um, "n", ""), jStr(um, "pw", "")))
+                }
+            }
+        }
+    }
+    if (let Some(hs) <- jMap(m, "hs")) {
+        s.handshake.dest = jStr(hs, "d", "")
+        s.handshake.proxy = jStr(hs, "p", "")
+    }
+    if (let Some(hfsn) <- jMap(m, "hfsn")) {
+        for ((host, hv) in hfsn) {
+            if (hv is HashMap<String, Any>) {
+                let hm = (hv as HashMap<String, Any>).getOrThrow()
+                s.handshakeForServerName.add(host, ShadowTLSHandshakeSpec(jStr(hm, "d", ""), jStr(hm, "p", "")))
+            }
+        }
+    }
+    return s
+}
+
+func decodeRealityConfigJson(m: HashMap<String, Any>): RealityConfigSpec {
+    let r = RealityConfigSpec()
+    r.dest = jStr(m, "d", "")
+    r.privateKey = jStr(m, "pk", "")
+    r.shortId = jStrList(m, "sid")
+    r.serverNames = jStrList(m, "sn")
+    r.maxTimeDifference = jInt(m, "mtd", 0)
+    r.proxy = jStr(m, "p", "")
+    if (let Some(lfu) <- jMap(m, "lfu")) {
+        r.limitFallbackUpload.afterBytes = jInt(lfu, "a", 0)
+        r.limitFallbackUpload.bytesPerSec = jInt(lfu, "b", 0)
+        r.limitFallbackUpload.burstBytesPerSec = jInt(lfu, "bu", 0)
+    }
+    if (let Some(lfd) <- jMap(m, "lfd")) {
+        r.limitFallbackDownload.afterBytes = jInt(lfd, "a", 0)
+        r.limitFallbackDownload.bytesPerSec = jInt(lfd, "b", 0)
+        r.limitFallbackDownload.burstBytesPerSec = jInt(lfd, "bu", 0)
+    }
+    return r
+}
+
+func decodeListenerSpecJson(m: HashMap<String, Any>): ListenerSpec {
+    let l = ListenerSpec()
+    l.listenerType = jStr(m, "type", "")
+    l.name = jStr(m, "name", "")
+    l.listen = jStr(m, "listen", "")
+    l.port = jStr(m, "port", "")
+    l.rule = jStr(m, "rule", "")
+    l.proxy = jStr(m, "proxy", "")
+    l.routingMark = jInt(m, "mark", 0)
+    l.udp = jBool(m, "udp", false)
+    l.hasUdp = jBool(m, "hudp", false)
+    if (let Some(auAny) <- m.get("au")) {
+        if (auAny is ArrayList<Any>) {
+            for (item in (auAny as ArrayList<Any>).getOrThrow()) {
+                if (item is HashMap<String, Any>) {
+                    let um = (item as HashMap<String, Any>).getOrThrow()
+                    l.authUsers.add(AuthUserSpec(jStr(um, "u", ""), jStr(um, "pw", "")))
+                }
+            }
+        }
+    }
+    if (let Some(tuAny) <- m.get("tu")) {
+        if (tuAny is ArrayList<Any>) {
+            for (item in (tuAny as ArrayList<Any>).getOrThrow()) {
+                if (item is HashMap<String, Any>) {
+                    let um = (item as HashMap<String, Any>).getOrThrow()
+                    let u = ListenerUserSpec()
+                    u.username = jStr(um, "u", "")
+                    u.password = jStr(um, "pw", "")
+                    u.uuid = jStr(um, "id", "")
+                    u.flow = jStr(um, "fl", "")
+                    u.alterId = jInt(um, "aid", 0)
+                    l.typedUsers.add(u)
+                }
+            }
+        }
+    }
+    l.userMap = jStrMap(m, "um")
+    l.certificate = jStr(m, "cert", "")
+    l.privateKey = jStr(m, "key", "")
+    l.allowInsecure = jBool(m, "ai", false)
+    l.clientAuthType = jStr(m, "cat", "")
+    l.clientAuthCert = jStr(m, "cac", "")
+    l.alpn = jStrList(m, "alpn")
+    if (let Some(rc) <- jMap(m, "rc")) { l.realityConfig = decodeRealityConfigJson(rc) }
+    if (let Some(stls) <- jMap(m, "stls")) { l.shadowTls = decodeShadowTLSJson(stls) }
+    l.wsPath = jStr(m, "wp", "")
+    l.grpcServiceName = jStr(m, "gsn", "")
+    l.network = jStrList(m, "net")
+    l.target = jStr(m, "tgt", "")
+    if (let Some(sso) <- jMap(m, "sso")) {
+        l.ssOption.enabled = jBool(sso, "en", false)
+        l.ssOption.method = jStr(sso, "m", "")
+        l.ssOption.password = jStr(sso, "pw", "")
+    }
+    l.password = jStr(m, "pw", "")
+    l.cipher = jStr(m, "ci", "")
+    if (let Some(so) <- jMap(m, "so")) {
+        l.simpleObfs.enable = jBool(so, "en", false)
+        l.simpleObfs.mode = jStr(so, "m", "")
+    }
+    l.paddingScheme = jStr(m, "ps", "")
+    l.psk = jStr(m, "psk", "")
+    l.version = jInt(m, "ver", 0)
+    l.mode = jStr(m, "mode", "")
+    if (let Some(obf) <- jMap(m, "obf")) {
+        l.obfs.mode = jStr(obf, "m", "")
+        l.obfs.host = jStr(obf, "h", "")
+    }
+    l.token = jStrList(m, "tok")
+    l.congestionController = jStr(m, "cc", "")
+    l.maxIdleTime = jInt(m, "mit", 0)
+    l.authenticationTimeout = jInt(m, "at", 0)
+    l.maxUdpRelayPacketSize = jInt(m, "mur", 0)
+    l.cwnd = jInt(m, "cwnd", 0)
+    l.bbrProfile = jStr(m, "bbr", "")
+    l.obfsName = jStr(m, "on", "")
+    l.obfsPassword = jStr(m, "opw", "")
+    l.obfsMinPacketSize = jInt(m, "omin", 0)
+    l.obfsMaxPacketSize = jInt(m, "omax", 0)
+    l.up = jStr(m, "up", "")
+    l.down = jStr(m, "dn", "")
+    l.ignoreClientBandwidth = jBool(m, "icb", false)
+    l.masquerade = jStr(m, "masq", "")
+    l.udpMtu = jInt(m, "umtu", 0)
+    return l
+}
+
 public func deserializeClashConfigIR(text: String, expectedSha256: String): Option<(ClashConfigIR, TranslationReport)> {
     try {
         let rootAny = json.Parse(text)
@@ -616,6 +1091,9 @@ public func deserializeClashConfigIR(text: String, expectedSha256: String): Opti
             cfg.RedirPort = jInt(g, "redir_port", 0)
             cfg.TProxyPort = jInt(g, "tproxy_port", 0)
             cfg.MixedPort = jInt(g, "mixed_port", 0)
+            cfg.ShadowSocksConfig = jStr(g, "ss_cfg", "")
+            cfg.ShadowSocksSpec = parseShadowsocksConfigSpec(cfg.ShadowSocksConfig)
+            cfg.VmessConfig = jStr(g, "vm_cfg", "")
             cfg.AllowLan = jBool(g, "allow_lan", false)
             cfg.BindAddress = jStr(g, "bind_address", "*")
             cfg.Mode = jStr(g, "mode", "rule")
@@ -685,6 +1163,29 @@ public func deserializeClashConfigIR(text: String, expectedSha256: String): Opti
                 for (item in (pgAny as ArrayList<Any>).getOrThrow()) {
                     if (item is HashMap<String, Any>) {
                         cfg.ProxyGroup.add(decodeProxyGroupSpecJson((item as HashMap<String, Any>).getOrThrow()))
+                    }
+                }
+            }
+        }
+        if (let Some(ppMap) <- jMap(root, "proxy_providers")) {
+            for ((pk, pv) in ppMap) {
+                if (pv is HashMap<String, Any>) {
+                    cfg.ProxyProvider.add(pk, decodeProxyProviderSpecJson((pv as HashMap<String, Any>).getOrThrow()))
+                }
+            }
+        }
+        if (let Some(rpMap) <- jMap(root, "rule_providers")) {
+            for ((rk, rv) in rpMap) {
+                if (rv is HashMap<String, Any>) {
+                    cfg.RuleProvider.add(rk, decodeRuleProviderSpecJson((rv as HashMap<String, Any>).getOrThrow()))
+                }
+            }
+        }
+        if (let Some(lsAny) <- root.get("listeners")) {
+            if (lsAny is ArrayList<Any>) {
+                for (item in (lsAny as ArrayList<Any>).getOrThrow()) {
+                    if (item is HashMap<String, Any>) {
+                        cfg.Listeners.add(decodeListenerSpecJson((item as HashMap<String, Any>).getOrThrow()))
                     }
                 }
             }

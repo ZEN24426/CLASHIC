@@ -150,13 +150,13 @@ func parseProxies(cfg: raana_clash.ClashConfigIR): (HashMap<String, constant.Pro
 
     let allProviders = ArrayList<String>()
     // parse and initial providers
-    for ((name, mapping) in providersConfig) {
+    for ((name, spec) in providersConfig) {
         if (name == provider.ReservedName) {
             throw IllegalArgumentException("can not defined a provider called `${provider.ReservedName}`")
         }
 
         let pd = try {
-            provider.ParseProxyProvider(name, mapping, None)
+            provider.ParseProxyProviderSpec(name, spec, None)
         } catch (e: Exception) {
             throw IllegalArgumentException("parse proxy provider ${name} error: ${e.message}")
         }

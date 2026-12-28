@@ -3,7 +3,14 @@ package raana_clash
 import std.collection.{ArrayList, HashMap}
 import mutsumi_base.common.netip
 import mutsumi_base.common.orderedmap.OrderedMap
-import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
+import mutsumi_contract.{
+    ListenerSpec,
+    ProxyGroupSpec,
+    ProxyProviderSpec,
+    ProxySpec,
+    RuleProviderSpec,
+    ShadowsocksServerSpec
+}
 import mutsumi_schema.common.structure
 
 public class CorsIR {
@@ -264,13 +271,14 @@ public class ClashConfigIR {
     public var KeepAliveIdle: Int64 = 0
     public var KeepAliveInterval: Int64 = 0
     public var DisableKeepAlive: Bool = false
-    public var ProxyProvider: HashMap<String, HashMap<String, Any>> = HashMap<String, HashMap<String, Any>>()
-    public var RuleProvider: HashMap<String, HashMap<String, Any>> = HashMap<String, HashMap<String, Any>>()
+    public var ProxyProvider: HashMap<String, ProxyProviderSpec> = HashMap<String, ProxyProviderSpec>()
+    public var RuleProvider: HashMap<String, RuleProviderSpec> = HashMap<String, RuleProviderSpec>()
     public var Proxy: ArrayList<ProxySpec> = ArrayList<ProxySpec>()
     public var ProxyGroup: ArrayList<ProxyGroupSpec> = ArrayList<ProxyGroupSpec>()
     public var Rule: ArrayList<String> = ArrayList<String>()
     public var SubRules: HashMap<String, ArrayList<String>> = HashMap<String, ArrayList<String>>()
-    public var Listeners: ArrayList<HashMap<String, Any>> = ArrayList<HashMap<String, Any>>()
+    public var Listeners: ArrayList<ListenerSpec> = ArrayList<ListenerSpec>()
+    public var ShadowSocksSpec: Option<ShadowsocksServerSpec> = None
     public var Hosts: HashMap<String, Any> = HashMap<String, Any>()
     public var DNS: DnsConfigIR = DnsConfigIR()
     public var NTP: NtpIR = NtpIR()
@@ -303,6 +311,8 @@ public func UnmarshalClashConfig(buf: Array<Byte>, defaultGeodataMode!: Bool = f
     cfg.RedirPort = g.redirPort
     cfg.TProxyPort = g.tproxyPort
     cfg.MixedPort = g.mixedPort
+    cfg.ShadowSocksConfig = g.shadowSocksConfig
+    cfg.VmessConfig = g.vmessConfig
     cfg.AllowLan = g.allowLan
     cfg.BindAddress = g.bindAddress
     cfg.Mode = g.mode
@@ -319,9 +329,12 @@ public func UnmarshalClashConfig(buf: Array<Byte>, defaultGeodataMode!: Bool = f
     cfg.RoutingMark = g.routingMark
 
     cfg.Rule = ir.rules
-
     cfg.ProxyGroup = ir.proxyGroups
     cfg.Proxy = ir.proxies
+    cfg.ProxyProvider = ir.proxyProviders
+    cfg.RuleProvider = ir.ruleProviders
+    cfg.Listeners = ir.listeners
+    cfg.ShadowSocksSpec = ir.shadowSocksSpec
 
     let d = ir.dns
     cfg.DNS.Enable = d.enable

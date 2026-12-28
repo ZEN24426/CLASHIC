@@ -15,7 +15,7 @@ import std.time.DateTime
 import mutsumi_base.common.io
 import mutsumi_base.common.mmap.MMapRegion
 import mutsumi_schema.common.json
-import mutsumi_contract.decodeYamlPayload
+import mutsumi_contract.decodeYamlRulePayload
 import mutsumi_core.component.resource.Fetcher
 import mutsumi_core.rules.mrule.{RegionBacked, TryLoadOrBuildImage}
 import mutsumi_contract.constant
@@ -558,61 +558,21 @@ func throwParse(_: String, _: String, _: String, _: Array<String>,
 // hasYamlPayloadHead：测试文本可解析且含非空 rules/payload 列表。
 func hasYamlPayloadHead(test: String): Bool {
     try {
-        let v = decodeYamlPayload(test)
-        if (v is HashMap<String, Any>) {
-            let m = (v as HashMap<String, Any>).getOrThrow()
-            if (nonEmptyList(m.get("rules")) || nonEmptyList(m.get("payload"))) {
-                return true
-            }
-        }
-        return false
-    } catch (e: Exception) {
+        return decodeYamlRulePayload(test).size > 0
+    } catch (_: Exception) {
         return false
     }
 }
 
-func nonEmptyList(v: Option<Any>): Bool {
-    if (let Some(x) <- v) {
-        if (x is ArrayList<Any>) {
-            return (x as ArrayList<Any>).getOrThrow().size > 0
-        }
-    }
-    return false
-}
-
-// extractYamlRule：提取 rules[0]/payload[0]（payload 优先），无则返回 ""。
+// extractYamlRule：提取 payload[0]（或 rules[0]），无则返回 ""。
 func extractYamlRule(text: String): String {
     try {
-        let v = decodeYamlPayload(text)
-        if (!(v is HashMap<String, Any>)) {
-            return ""
+        let items = decodeYamlRulePayload(text)
+        if (items.size > 0) {
+            return items[0]
         }
-        let m = (v as HashMap<String, Any>).getOrThrow()
-        var str = ""
-        if (let Some(rules) <- m.get("rules")) {
-            if (rules is ArrayList<Any>) {
-                let a = (rules as ArrayList<Any>).getOrThrow()
-                if (a.size > 0) {
-                    let e0 = (a.get(0)).getOrThrow()
-                    if (e0 is String) {
-                        str = (e0 as String).getOrThrow()
-                    }
-                }
-            }
-        }
-        if (let Some(payload) <- m.get("payload")) {
-            if (payload is ArrayList<Any>) {
-                let a = (payload as ArrayList<Any>).getOrThrow()
-                if (a.size > 0) {
-                    let e0 = (a.get(0)).getOrThrow()
-                    if (e0 is String) {
-                        str = (e0 as String).getOrThrow()
-                    }
-                }
-            }
-        }
-        return str
-    } catch (e: Exception) {
+        return ""
+    } catch (_: Exception) {
         return ""
     }
 }

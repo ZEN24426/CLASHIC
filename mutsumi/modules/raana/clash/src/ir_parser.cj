@@ -665,6 +665,39 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
                     }
                 }
             }
+        } else if (key == "proxy-providers") {
+            if (val is HashMap<String, Any>) {
+                for ((pn, pv) in (val as HashMap<String, Any>).getOrThrow()) {
+                    if (pv is HashMap<String, Any>) {
+                        ir.proxyProviders.add(pn, parseProxyProviderNode(pn, (pv as HashMap<String, Any>).getOrThrow()))
+                    }
+                }
+            }
+        } else if (key == "rule-providers") {
+            if (val is HashMap<String, Any>) {
+                for ((rn, rv) in (val as HashMap<String, Any>).getOrThrow()) {
+                    if (rv is HashMap<String, Any>) {
+                        ir.ruleProviders.add(rn, parseRuleProviderNode(rn, (rv as HashMap<String, Any>).getOrThrow()))
+                    }
+                }
+            }
+        } else if (key == "listeners") {
+            if (val is ArrayList<Any>) {
+                for (item in (val as ArrayList<Any>).getOrThrow()) {
+                    if (item is HashMap<String, Any>) {
+                        ir.listeners.add(parseListenerNode((item as HashMap<String, Any>).getOrThrow()))
+                    }
+                }
+            }
+        } else if (key == "ss-config") {
+            if (let Some(s) <- asString(val)) {
+                ir.general.shadowSocksConfig = s
+                ir.shadowSocksSpec = parseShadowsocksConfigSpec(s)
+            }
+        } else if (key == "vmess-config") {
+            if (let Some(s) <- asString(val)) {
+                ir.general.vmessConfig = s
+            }
         } else if (key == "dns") {
             if (val is HashMap<String, Any>) {
                 applyDnsMap(ir.dns, (val as HashMap<String, Any>).getOrThrow())

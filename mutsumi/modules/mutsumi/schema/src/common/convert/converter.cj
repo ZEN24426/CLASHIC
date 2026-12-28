@@ -3,6 +3,7 @@ package mutsumi_schema.common.convert
 import mutsumi_base.common.base64.RawStdEncoding
 import mutsumi_base.common.base64.RawURLEncoding
 import mutsumi_base.common.base64.StdEncoding
+import mutsumi_contract.ProxySpec
 import mutsumi_schema.common.json
 import mutsumi_log.log
 import mutsumi_base.common.url
@@ -13,7 +14,7 @@ import std.collection.HashMap
 func parseURLOrNull(s: String): Option<url.URL> {
     try {
         return Some(url.Parse(s))
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         return None
     }
 }
@@ -21,7 +22,7 @@ func parseURLOrNull(s: String): Option<url.URL> {
 func parseQueryOrNull(s: String): Option<url.Values> {
     try {
         return Some(url.ParseQuery(s))
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         return None
     }
 }
@@ -29,25 +30,51 @@ func parseQueryOrNull(s: String): Option<url.Values> {
 func tryDecodeBase64OrNull(buf: Array<Byte>): Option<Array<Byte>> {
     try {
         return Some(tryDecodeBase64(buf))
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         return None
     }
 }
 
 func anyIsStr(m: HashMap<String, Any>, k: String, expect: String): Bool {
-    let v = m.get(k)
-    if (let Some(x) <- v) {
-        let s = x as String
-        if (let Some(ss) <- s) {
+    if (let Some(x) <- m.get(k)) {
+        if (let Some(ss) <- (x as String)) {
             return ss == expect
         }
     }
     return false
 }
 
+func setSpecPort(spec: ProxySpec, portStr: String, fallback: Int64): Unit {
+    if (portStr != "") {
+        if (let Some(pn) <- atoi(portStr)) {
+            spec.port = pn
+            spec.hasPort = true
+            return
+        }
+    }
+    if (fallback > 0) {
+        spec.port = fallback
+        spec.hasPort = true
+    }
+}
+
+func getIntOrStr(m: HashMap<String, Any>, k: String): Option<Int64> {
+    if (let Some(x) <- m.get(k)) {
+        if (let Some(n) <- (x as Int64)) {
+            return Some(n)
+        }
+        if (let Some(f) <- (x as Float64)) {
+            return Some(Int64(f))
+        }
+        if (let Some(s) <- (x as String)) {
+            return atoi(s)
+        }
+    }
+    return None
+}
+
 func uniqueName(names: HashMap<String, Int64>, name: String): String {
-    let idx = names.get(name)
-    if (let Some(index) <- idx) {
+    if (let Some(index) <- names.get(name)) {
         let newIndex = index + 1
         names.add(name, newIndex)
         var suffix = newIndex.toString()
@@ -60,11 +87,11 @@ func uniqueName(names: HashMap<String, Int64>, name: String): String {
     return name
 }
 
-public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
+public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<ProxySpec> {
     let data = DecodeBase64(buf)
     let dataStr = utils.SafeFromUtf8(data)
     let rawLines = dataStr.split("\n")
-    let proxies = ArrayList<HashMap<String, Any>>()
+    let proxies = ArrayList<ProxySpec>()
     let names = HashMap<String, Int64>()
     for (raw in rawLines) {
         let line = trimRightSpaceCr(raw)
@@ -80,89 +107,75 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
             case "hysteria" =>
                 if (let Some(urlHysteria) <- parseURLOrNull(line)) {
                     let query = urlHysteria.Query()
-                    let name = uniqueName(names, urlHysteria.fragment)
-                    let hysteria = HashMap<String, Any>()
-                    hysteria.add("name", name)
-                    hysteria.add("type", scheme)
-                    hysteria.add("server", urlHysteria.Hostname())
-                    hysteria.add("port", urlHysteria.Port())
-                    hysteria.add("sni", query.Get("peer"))
-                    hysteria.add("obfs", query.Get("obfs"))
+                    let spec = ProxySpec()
+                    spec.name = uniqueName(names, urlHysteria.fragment)
+                    spec.proxyType = scheme
+                    spec.server = urlHysteria.Hostname()
+                    setSpecPort(spec, urlHysteria.Port(), 0)
+                    spec.tls.sni = query.Get("peer")
+                    spec.hysteria2.obfs = query.Get("obfs")
                     let alpn = query.Get("alpn")
                     if (alpn != "") {
-                        hysteria.add("alpn", alpn.split(","))
+                        spec.tls.alpn = ArrayList<String>(alpn.split(","))
                     }
-                    hysteria.add("auth_str", query.Get("auth"))
-                    hysteria.add("protocol", query.Get("protocol"))
+                    spec.password = query.Get("auth")
+                    spec.ssr.protocol = query.Get("protocol")
                     var up = query.Get("up")
                     var down = query.Get("down")
-                    if (up == "") {
-                        up = query.Get("upmbps")
-                    }
-                    if (down == "") {
-                        down = query.Get("downmbps")
-                    }
-                    hysteria.add("down", down)
-                    hysteria.add("up", up)
-                    hysteria.add("skip-cert-verify", parseBoolLoose(query.Get("insecure")))
-                    proxies.add(hysteria)
+                    if (up == "") { up = query.Get("upmbps") }
+                    if (down == "") { down = query.Get("downmbps") }
+                    spec.hysteria2.down = down
+                    spec.hysteria2.up = up
+                    spec.tls.skipCertVerify = parseBoolLoose(query.Get("insecure"))
+                    proxies.add(spec)
                 }
             case "hysteria2" | "hy2" | "hysteria2+realm" | "hy2+realm" =>
                 let realmMode = scheme.endsWith("+realm")
                 let (hopLine, ports) = splitHysteria2Ports(line)
                 if (let Some(urlHysteria2) <- parseURLOrNull(hopLine)) {
                     let query = urlHysteria2.Query()
-                    let name = uniqueName(names, urlHysteria2.fragment)
-                    let hysteria2 = HashMap<String, Any>()
-                    hysteria2.add("name", name)
-                    hysteria2.add("type", "hysteria2")
-                    hysteria2.add("server", urlHysteria2.Hostname())
-                    let port = urlHysteria2.Port()
-                    if (port != "") {
-                        hysteria2.add("port", port)
-                    } else {
-                        hysteria2.add("port", "443")
-                    }
+                    let spec = ProxySpec()
+                    spec.name = uniqueName(names, urlHysteria2.fragment)
+                    spec.proxyType = "hysteria2"
+                    spec.server = urlHysteria2.Hostname()
+                    setSpecPort(spec, urlHysteria2.Port(), 443)
                     if (ports != "") {
-                        hysteria2.add("ports", ports)
+                        spec.hysteria2.ports = ports
                     }
-                    hysteria2.add("obfs", query.Get("obfs"))
-                    hysteria2.add("obfs-password", query.Get("obfs-password"))
-                    hysteria2.add("sni", query.Get("sni"))
-                    hysteria2.add("skip-cert-verify", parseBoolLoose(query.Get("insecure")))
+                    spec.hysteria2.obfs = query.Get("obfs")
+                    spec.hysteria2.obfsPassword = query.Get("obfs-password")
+                    spec.tls.sni = query.Get("sni")
+                    spec.tls.skipCertVerify = parseBoolLoose(query.Get("insecure"))
                     let alpn = query.Get("alpn")
                     if (alpn != "") {
-                        hysteria2.add("alpn", alpn.split(","))
+                        spec.tls.alpn = ArrayList<String>(alpn.split(","))
                     }
-                    hysteria2.add("fingerprint", query.Get("pinSHA256"))
-                    hysteria2.add("down", query.Get("down"))
-                    hysteria2.add("up", query.Get("up"))
+                    spec.tls.fingerprint = query.Get("pinSHA256")
+                    spec.hysteria2.down = query.Get("down")
+                    spec.hysteria2.up = query.Get("up")
                     if (realmMode) {
-                        let token = pathUnescapeOrEmpty(userInfoString(urlHysteria2))
-                        let realmID = pathUnescapeOrEmpty(trimPrefix(urlHysteria2.EscapedPath(), "/"))
-                        hysteria2.add("realm-opts", buildRealmOpts("https://" + urlHysteria2.host,
-                            token, realmID, query.Values("stun")))
                         let auth = query.Get("auth")
                         if (auth != "") {
-                            hysteria2.add("password", auth)
+                            spec.password = auth
                         }
                     } else {
                         let auth = userInfoString(urlHysteria2)
                         if (auth != "") {
-                            hysteria2.add("password", pathUnescapeOrEmpty(auth))
+                            spec.password = pathUnescapeOrEmpty(auth)
                         }
                     }
-                    proxies.add(hysteria2)
+                    proxies.add(spec)
                 }
             case "tuic" =>
                 if (let Some(urlTUIC) <- parseURLOrNull(line)) {
                     let query = urlTUIC.Query()
-                    let tuic = HashMap<String, Any>()
-                    tuic.add("name", uniqueName(names, urlTUIC.fragment))
-                    tuic.add("type", scheme)
-                    tuic.add("server", urlTUIC.Hostname())
-                    tuic.add("port", urlTUIC.Port())
-                    tuic.add("udp", true)
+                    let spec = ProxySpec()
+                    spec.name = uniqueName(names, urlTUIC.fragment)
+                    spec.proxyType = scheme
+                    spec.server = urlTUIC.Hostname()
+                    setSpecPort(spec, urlTUIC.Port(), 0)
+                    spec.udp = true
+                    spec.hasUdp = true
                     var userStr = ""
                     var password = ""
                     var hasPassword = false
@@ -173,101 +186,83 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                         hasPassword = ok
                     }
                     if (hasPassword) {
-                        tuic.add("uuid", userStr)
-                        tuic.add("password", password)
+                        spec.uuid = userStr
+                        spec.password = password
                     } else {
-                        tuic.add("token", userStr)
-                    }
-                    let cc = query.Get("congestion_control")
-                    if (cc != "") {
-                        tuic.add("congestion-controller", cc)
+                        spec.password = userStr
                     }
                     let alpn = query.Get("alpn")
                     if (alpn != "") {
-                        tuic.add("alpn", alpn.split(","))
+                        spec.tls.alpn = ArrayList<String>(alpn.split(","))
                     }
                     let sni = query.Get("sni")
                     if (sni != "") {
-                        tuic.add("sni", sni)
-                    }
-                    if (query.Get("disable_sni") == "1") {
-                        tuic.add("disable-sni", true)
+                        spec.tls.sni = sni
                     }
                     let udpRelayMode = query.Get("udp_relay_mode")
                     if (udpRelayMode != "") {
-                        tuic.add("udp-relay-mode", udpRelayMode)
+                        spec.tuic.udpRelayMode = udpRelayMode
                     }
-                    proxies.add(tuic)
+                    proxies.add(spec)
                 }
             case "trojan" =>
                 if (let Some(urlTrojan) <- parseURLOrNull(line)) {
                     let query = urlTrojan.Query()
-                    let name = uniqueName(names, urlTrojan.fragment)
-                    let trojan = HashMap<String, Any>()
-                    trojan.add("name", name)
-                    trojan.add("type", scheme)
-                    trojan.add("server", urlTrojan.Hostname())
-                    trojan.add("port", urlTrojan.Port())
-                    var trojanPass = ""
+                    let spec = ProxySpec()
+                    spec.name = uniqueName(names, urlTrojan.fragment)
+                    spec.proxyType = scheme
+                    spec.server = urlTrojan.Hostname()
+                    setSpecPort(spec, urlTrojan.Port(), 0)
                     if (let Some(ui) <- urlTrojan.user) {
-                        trojanPass = ui.Username()
+                        spec.password = ui.Username()
                     }
-                    trojan.add("password", trojanPass)
-                    trojan.add("udp", true)
-                    trojan.add("skip-cert-verify", parseBoolLoose(query.Get("allowInsecure")))
+                    spec.udp = true
+                    spec.hasUdp = true
+                    spec.tls.skipCertVerify = parseBoolLoose(query.Get("allowInsecure"))
                     let sni = query.Get("sni")
                     if (sni != "") {
-                        trojan.add("sni", sni)
+                        spec.tls.sni = sni
                     }
                     let alpn = query.Get("alpn")
                     if (alpn != "") {
-                        trojan.add("alpn", alpn.split(","))
+                        spec.tls.alpn = ArrayList<String>(alpn.split(","))
                     }
                     let network = utils.ToLower(query.Get("type"))
                     if (network != "") {
-                        trojan.add("network", network)
+                        spec.network = network
                     }
                     match (network) {
                         case "ws" | "httpupgrade" =>
-                            let headers = HashMap<String, Any>()
-                            let wsOpts = HashMap<String, Any>()
-                            headers.add("User-Agent", RandUserAgent())
-                            wsOpts.add("path", query.Get("path"))
-                            wsOpts.add("headers", headers)
+                            spec.ws.present = true
+                            spec.ws.headers.add("User-Agent", RandUserAgent())
+                            spec.ws.path = query.Get("path")
                             if (network == "httpupgrade") {
-                                trojan.add("network", "ws")
-                                wsOpts.add("v2ray-http-upgrade", true)
+                                spec.network = "ws"
+                                spec.ws.v2rayHttpUpgrade = true
                             }
-                            trojan.add("ws-opts", wsOpts)
                         case "grpc" =>
-                            let grpcOpts = HashMap<String, Any>()
-                            grpcOpts.add("grpc-service-name", query.Get("serviceName"))
-                            trojan.add("grpc-opts", grpcOpts)
+                            spec.grpc.present = true
+                            spec.grpc.grpcServiceName = query.Get("serviceName")
                         case _ => ()
                     }
                     let fingerprint = query.Get("fp")
-                    if (fingerprint == "") {
-                        trojan.add("client-fingerprint", "chrome")
-                    } else {
-                        trojan.add("client-fingerprint", fingerprint)
-                    }
+                    spec.tls.clientFingerprint = if (fingerprint == "") { "chrome" } else { fingerprint }
                     let pcs = query.Get("pcs")
                     if (pcs != "") {
-                        trojan.add("fingerprint", pcs)
+                        spec.tls.fingerprint = pcs
                     }
-                    proxies.add(trojan)
+                    proxies.add(spec)
                 }
             case "vless" =>
                 if (let Some(urlVLess) <- parseURLOrNull(line)) {
-                    let decodedHost = tryDecodeBase64OrNull(urlVLess.host.toArray())
-                    if (let Some(dh) <- decodedHost) {
+                    if (let Some(dh) <- tryDecodeBase64OrNull(urlVLess.host.toArray())) {
                         urlVLess.host = utils.SafeFromUtf8(dh)
                     }
                     let query = urlVLess.Query()
-                    let vless = HashMap<String, Any>()
+                    let spec = ProxySpec()
                     var handleOK = true
                     try {
-                        handleVShareLink(names, urlVLess, scheme, vless)
+                        handleVShareLink(names, urlVLess, scheme, spec)
                     } catch (e: Exception) {
                         log.Warnln("error:" + e.message + " line:" + line)
                         handleOK = false
@@ -275,170 +270,116 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                     if (handleOK) {
                         let flow = query.Get("flow")
                         if (flow != "") {
-                            vless.add("flow", utils.ToLower(flow))
+                            spec.flow = utils.ToLower(flow)
                         }
                         let encryption = query.Get("encryption")
                         if (encryption != "") {
-                            vless.add("encryption", encryption)
+                            spec.encryption = encryption
                         }
-                        proxies.add(vless)
+                        proxies.add(spec)
                     }
                 }
             case "vmess" =>
                 var dcOpt: Option<Array<Byte>> = None
                 try {
                     dcOpt = Some(tryDecodeBase64(body.toArray()))
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     dcOpt = None
                 }
                 if (let Some(dc) <- dcOpt) {
                     var valuesOpt: Option<HashMap<String, Any>> = None
                     try {
                         let parsed = json.ParseFirst(utils.SafeFromUtf8(dc))
-                        let m = parsed as HashMap<String, Any>
-                        if (let Some(mm) <- m) {
+                        if (let Some(mm) <- (parsed as HashMap<String, Any>)) {
                             valuesOpt = Some(mm)
                         }
-                    } catch (e: Exception) {
+                    } catch (_: Exception) {
                         valuesOpt = None
                     }
                     if (let Some(values) <- valuesOpt) {
-                        let psOpt = getStr(values, "ps")
-                        if (let Some(tempName) <- psOpt) {
-                            let name = uniqueName(names, tempName)
-                            let vmess = HashMap<String, Any>()
-                            vmess.add("name", name)
-                            vmess.add("type", scheme)
-                            let addV = values.get("add")
-                            if (let Some(a) <- addV) {
-                                vmess.add("server", a)
-                            } else {
-                                vmess.add("server", json.Null)
+                        if (let Some(tempName) <- getStr(values, "ps")) {
+                            let spec = ProxySpec()
+                            spec.name = uniqueName(names, tempName)
+                            spec.proxyType = scheme
+                            if (let Some(s) <- getStr(values, "add")) {
+                                spec.server = s
                             }
-                            let portV = values.get("port")
-                            if (let Some(p) <- portV) {
-                                vmess.add("port", p)
-                            } else {
-                                vmess.add("port", json.Null)
+                            if (let Some(p) <- getIntOrStr(values, "port")) {
+                                spec.port = p
+                                spec.hasPort = true
                             }
-                            let idV = values.get("id")
-                            if (let Some(i) <- idV) {
-                                vmess.add("uuid", i)
-                            } else {
-                                vmess.add("uuid", json.Null)
+                            if (let Some(i) <- getStr(values, "id")) {
+                                spec.uuid = i
                             }
-                            if (values.contains("aid")) {
-                                vmess.add("alterId", values.get("aid").getOrThrow())
-                            } else {
-                                vmess.add("alterId", 0)
+                            if (let Some(aid) <- getIntOrStr(values, "aid")) {
+                                spec.alterId = aid
                             }
-                            vmess.add("udp", true)
-                            vmess.add("xudp", true)
-                            vmess.add("tls", false)
-                            vmess.add("skip-cert-verify", false)
-                            vmess.add("cipher", "auto")
-                            let scyOpt = getStr(values, "scy")
-                            if (let Some(cipher) <- scyOpt) {
-                                if (cipher != "") {
-                                    vmess.add("cipher", cipher)
-                                }
+                            spec.udp = true
+                            spec.hasUdp = true
+                            spec.xudp = true
+                            spec.tls.enabled = false
+                            spec.tls.skipCertVerify = false
+                            spec.cipher = "auto"
+                            if (let Some(cipher) <- getStr(values, "scy")) {
+                                if (cipher != "") { spec.cipher = cipher }
                             }
-                            let sniOpt = getStr(values, "sni")
-                            if (let Some(sniStr) <- sniOpt) {
-                                if (sniStr != "") {
-                                    vmess.add("servername", sniStr)
-                                }
+                            if (let Some(sniStr) <- getStr(values, "sni")) {
+                                if (sniStr != "") { spec.tls.sni = sniStr }
                             }
                             var network = ""
-                            let netOpt = getStr(values, "net")
-                            if (let Some(net) <- netOpt) {
+                            if (let Some(net) <- getStr(values, "net")) {
                                 network = utils.ToLower(net)
                                 if (anyIsStr(values, "type", "http")) {
                                     network = "http"
                                 } else if (network == "http") {
                                     network = "h2"
                                 }
-                                vmess.add("network", network)
+                                spec.network = network
                             }
-                            let tlsOpt = getStr(values, "tls")
-                            if (let Some(tlsRaw) <- tlsOpt) {
-                                let tlsVal = utils.ToLower(tlsRaw)
-                                if (tlsVal.endsWith("tls")) {
-                                    vmess.add("tls", true)
+                            if (let Some(tlsRaw) <- getStr(values, "tls")) {
+                                if (utils.ToLower(tlsRaw).endsWith("tls")) {
+                                    spec.tls.enabled = true
                                 }
-                                let alpnOpt = getStr(values, "alpn")
-                                if (let Some(alpn) <- alpnOpt) {
-                                    vmess.add("alpn", alpn.split(","))
+                                if (let Some(alpn) <- getStr(values, "alpn")) {
+                                    spec.tls.alpn = ArrayList<String>(alpn.split(","))
                                 }
                             }
                             match (network) {
-                                case "http" =>
-                                    let headers = HashMap<String, Any>()
-                                    let httpOpts = HashMap<String, Any>()
-                                    let hostOpt = getStr(values, "host")
-                                    if (let Some(host) <- hostOpt) {
-                                        if (host != "") {
-                                            headers.add("Host", Array<String>(1, repeat: host))
-                                        }
-                                    }
-                                    httpOpts.add("path", Array<String>(1, repeat: "/"))
-                                    let pathOpt = getStr(values, "path")
-                                    if (let Some(pathStr) <- pathOpt) {
-                                        if (pathStr != "") {
-                                            httpOpts.add("path", Array<String>(1, repeat: pathStr))
-                                        }
-                                    }
-                                    httpOpts.add("headers", headers)
-                                    vmess.add("http-opts", httpOpts)
                                 case "h2" =>
-                                    let h2Opts = HashMap<String, Any>()
-                                    h2Opts.add("path", "/")
-                                    let pathOpt = getStr(values, "path")
-                                    if (let Some(pathStr) <- pathOpt) {
-                                        if (pathStr != "") {
-                                            h2Opts.add("path", pathStr)
-                                        }
+                                    spec.h2.present = true
+                                    spec.h2.path = "/"
+                                    if (let Some(pathStr) <- getStr(values, "path")) {
+                                        if (pathStr != "") { spec.h2.path = pathStr }
                                     }
-                                    let hostOpt = getStr(values, "host")
-                                    if (let Some(host) <- hostOpt) {
-                                        if (host != "") {
-                                            h2Opts.add("host", Array<String>(1, repeat: host))
-                                        }
+                                    if (let Some(host) <- getStr(values, "host")) {
+                                        if (host != "") { spec.h2.host = ArrayList<String>([host]) }
                                     }
-                                    vmess.add("h2-opts", h2Opts)
                                 case "ws" | "httpupgrade" =>
-                                    let headers = HashMap<String, Any>()
-                                    let wsOpts = HashMap<String, Any>()
-                                    wsOpts.add("path", "/")
+                                    spec.ws.present = true
+                                    spec.ws.path = "/"
                                     if (network == "httpupgrade") {
-                                        vmess.add("network", "ws")
-                                        wsOpts.add("v2ray-http-upgrade", true)
+                                        spec.network = "ws"
+                                        spec.ws.v2rayHttpUpgrade = true
                                     }
-                                    let hostOpt = getStr(values, "host")
-                                    if (let Some(host) <- hostOpt) {
-                                        if (host != "") {
-                                            headers.add("Host", host)
-                                        }
+                                    if (let Some(host) <- getStr(values, "host")) {
+                                        if (host != "") { spec.ws.headers.add("Host", host) }
                                     }
                                     var wsPath = ""
-                                    let pathOpt = getStr(values, "path")
-                                    if (let Some(pathStr) <- pathOpt) {
+                                    if (let Some(pathStr) <- getStr(values, "path")) {
                                         wsPath = pathStr
                                     }
                                     if (wsPath != "") {
                                         var path = wsPath
-                                        let pathURLOpt = parseURLOrNull(path)
-                                        if (let Some(pathURL) <- pathURLOpt) {
+                                        if (let Some(pathURL) <- parseURLOrNull(path)) {
                                             let query = pathURL.Query()
                                             let earlyData = query.Get("ed")
                                             if (earlyData != "") {
-                                                let medOpt = atoi(earlyData)
-                                                if (let Some(med) <- medOpt) {
+                                                if (let Some(med) <- atoi(earlyData)) {
                                                     if (network == "ws") {
-                                                        wsOpts.add("max-early-data", med)
-                                                        wsOpts.add("early-data-header-name", "Sec-WebSocket-Protocol")
+                                                        spec.ws.maxEarlyData = med
+                                                        spec.ws.earlyDataHeaderName = "Sec-WebSocket-Protocol"
                                                     } else if (network == "httpupgrade") {
-                                                        wsOpts.add("v2ray-http-upgrade-fast-open", true)
+                                                        spec.ws.v2rayHttpUpgradeFastOpen = true
                                                     }
                                                     query.Del("ed")
                                                     pathURL.rawQuery = query.Encode()
@@ -447,52 +388,42 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                                             }
                                             let earlyDataHeader = query.Get("eh")
                                             if (earlyDataHeader != "") {
-                                                wsOpts.add("early-data-header-name", earlyDataHeader)
+                                                spec.ws.earlyDataHeaderName = earlyDataHeader
                                             }
                                         }
-                                        wsOpts.add("path", path)
+                                        spec.ws.path = path
                                     }
-                                    wsOpts.add("headers", headers)
-                                    vmess.add("ws-opts", wsOpts)
                                 case "grpc" =>
-                                    let grpcOpts = HashMap<String, Any>()
-                                    let pathV = values.get("path")
-                                    if (let Some(p) <- pathV) {
-                                        grpcOpts.add("grpc-service-name", p)
-                                    } else {
-                                        grpcOpts.add("grpc-service-name", json.Null)
+                                    spec.grpc.present = true
+                                    if (let Some(p) <- getStr(values, "path")) {
+                                        spec.grpc.grpcServiceName = p
                                     }
-                                    vmess.add("grpc-opts", grpcOpts)
                                 case _ => ()
                             }
-                            proxies.add(vmess)
+                            proxies.add(spec)
                         }
                     }
                 } else {
                     if (let Some(urlVMess) <- parseURLOrNull(line)) {
                         let query = urlVMess.Query()
-                        let vmess = HashMap<String, Any>()
+                        let spec = ProxySpec()
                         var handleOK = true
                         try {
-                            handleVShareLink(names, urlVMess, scheme, vmess)
+                            handleVShareLink(names, urlVMess, scheme, spec)
                         } catch (e: Exception) {
                             log.Warnln("error:" + e.message + " line:" + line)
                             handleOK = false
                         }
                         if (handleOK) {
-                            vmess.add("alterId", 0)
-                            vmess.add("cipher", "auto")
+                            spec.alterId = 0
                             let encryption = query.Get("encryption")
-                            if (encryption != "") {
-                                vmess.add("cipher", encryption)
-                            }
-                            proxies.add(vmess)
+                            spec.cipher = if (encryption != "") { encryption } else { "auto" }
+                            proxies.add(spec)
                         }
                     }
                 }
             case "ss" =>
-                let parsedOpt = parseURLOrNull(line)
-                if (let Some(urlSS0) <- parsedOpt) {
+                if (let Some(urlSS0) <- parseURLOrNull(line)) {
                     var urlSS = urlSS0
                     var ok = true
                     let name = uniqueName(names, urlSS0.fragment)
@@ -501,12 +432,11 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                         var dcOpt: Option<Array<Byte>> = None
                         try {
                             dcOpt = Some(RawStdEncoding.decode(urlSS.host))
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             dcOpt = None
                         }
                         if (let Some(dc) <- dcOpt) {
-                            let reOpt = parseURLOrNull("ss://" + utils.SafeFromUtf8(dc))
-                            if (let Some(u2) <- reOpt) {
+                            if (let Some(u2) <- parseURLOrNull("ss://" + utils.SafeFromUtf8(dc))) {
                                 urlSS = u2
                                 ok = true
                             }
@@ -515,22 +445,22 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                     if (ok) {
                         var cipherRaw = ""
                         var password = ""
-                        var found = false
+                        var foundPass = false
                         if (let Some(ui) <- urlSS.user) {
                             cipherRaw = ui.Username()
                             let (p, f) = ui.Password()
                             password = p
-                            found = f
+                            foundPass = f
                         }
                         var cipher = cipherRaw
-                        if (!found) {
+                        if (!foundPass) {
                             var dcBuf = Array<Byte>(0, repeat: 0)
                             try {
                                 dcBuf = RawURLEncoding.decode(cipherRaw)
-                            } catch (e: Exception) {
+                            } catch (_: Exception) {
                                 try {
                                     dcBuf = StdEncoding.decode(cipherRaw)
-                                } catch (e2: Exception) {
+                                } catch (_: Exception) {
                                     dcBuf = Array<Byte>(0, repeat: 0)
                                 }
                             }
@@ -540,11 +470,11 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                             if (f2) {
                                 try {
                                     VerifyMethod(cipher, password)
-                                } catch (e: Exception) {
+                                } catch (_: Exception) {
                                     var dcBuf2 = Array<Byte>(0, repeat: 0)
                                     try {
                                         dcBuf2 = RawStdEncoding.decode(cipherRaw)
-                                    } catch (e2: Exception) {
+                                    } catch (_: Exception) {
                                         dcBuf2 = Array<Byte>(0, repeat: 0)
                                     }
                                     let (c3, p3, _) = cutStr(utils.SafeFromUtf8(dcBuf2), ":")
@@ -556,52 +486,45 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                             }
                         }
                         if (ok) {
-                            let ss = HashMap<String, Any>()
-                            ss.add("name", name)
-                            ss.add("type", scheme)
-                            ss.add("server", urlSS.Hostname())
-                            ss.add("port", urlSS.Port())
-                            ss.add("cipher", cipher)
-                            ss.add("password", password)
+                            let spec = ProxySpec()
+                            spec.name = name
+                            spec.proxyType = scheme
+                            spec.server = urlSS.Hostname()
+                            setSpecPort(spec, urlSS.Port(), 0)
+                            spec.cipher = cipher
+                            spec.password = password
                             let query = urlSS.Query()
-                            ss.add("udp", true)
+                            spec.udp = true
+                            spec.hasUdp = true
                             if (query.Get("udp-over-tcp") == "true" || query.Get("uot") == "1") {
-                                ss.add("udp-over-tcp", true)
+                                spec.udpOverTcp = true
                             }
                             let plugin = query.Get("plugin")
                             if (plugin.contains(";")) {
                                 var pluginInfo = url.Values()
                                 try {
                                     pluginInfo = url.ParseQuery("pluginName=" + plugin.replace(";", "&"))
-                                } catch (e: Exception) {
+                                } catch (_: Exception) {
                                     pluginInfo = url.Values()
                                 }
                                 let pluginName = pluginInfo.Get("pluginName")
                                 if (pluginName.contains("obfs")) {
-                                    ss.add("plugin", "obfs")
-                                    let pluginOpts = HashMap<String, Any>()
-                                    pluginOpts.add("mode", pluginInfo.Get("obfs"))
-                                    pluginOpts.add("host", pluginInfo.Get("obfs-host"))
-                                    ss.add("plugin-opts", pluginOpts)
+                                    spec.plugin = "obfs"
+                                    spec.ssPlugin.mode = pluginInfo.Get("obfs")
+                                    spec.ssPlugin.host = pluginInfo.Get("obfs-host")
                                 } else if (pluginName.contains("v2ray-plugin")) {
                                     var mode = pluginInfo.Get("mode")
-                                    if (mode == "") {
-                                        mode = pluginInfo.Get("obfs")
-                                    }
+                                    if (mode == "") { mode = pluginInfo.Get("obfs") }
                                     var pluginHost = pluginInfo.Get("host")
-                                    if (pluginHost == "") {
-                                        pluginHost = pluginInfo.Get("obfs-host")
-                                    }
-                                    ss.add("plugin", "v2ray-plugin")
-                                    let pluginOpts = HashMap<String, Any>()
-                                    pluginOpts.add("mode", mode)
-                                    pluginOpts.add("host", pluginHost)
-                                    pluginOpts.add("path", pluginInfo.Get("path"))
-                                    pluginOpts.add("tls", plugin.contains("tls"))
-                                    ss.add("plugin-opts", pluginOpts)
+                                    if (pluginHost == "") { pluginHost = pluginInfo.Get("obfs-host") }
+                                    spec.plugin = "v2ray-plugin"
+                                    spec.ssPlugin.mode = mode
+                                    spec.ssPlugin.host = pluginHost
+                                    spec.ssPlugin.path = pluginInfo.Get("path")
+                                    spec.ssPlugin.tls = plugin.contains("tls")
                                 }
                             }
-                            proxies.add(ss)
+                            proxies.add(spec)
                         }
                     }
                 }
@@ -609,7 +532,7 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                 var dcOpt: Option<Array<Byte>> = None
                 try {
                     dcOpt = Some(TryDecodeBase64(body))
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     dcOpt = None
                 }
                 if (let Some(dc) <- dcOpt) {
@@ -623,29 +546,24 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                             let method = beforeArr[3]
                             let obfs = beforeArr[4]
                             let password = decodeUrlSafe(urlSafe(beforeArr[5]))
-                            let queryOpt = parseQueryOrNull(urlSafe(after))
-                            if (let Some(query) <- queryOpt) {
+                            if (let Some(query) <- parseQueryOrNull(urlSafe(after))) {
                                 let remarks = decodeUrlSafe(query.Get("remarks"))
-                                let name = uniqueName(names, remarks)
+                                let spec = ProxySpec()
+                                spec.name = uniqueName(names, remarks)
+                                spec.proxyType = scheme
+                                spec.server = host
+                                setSpecPort(spec, port, 0)
+                                spec.cipher = method
+                                spec.password = password
+                                spec.ssr.obfs = obfs
+                                spec.ssr.protocol = protocol
+                                spec.udp = true
+                                spec.hasUdp = true
                                 let obfsParam = decodeUrlSafe(query.Get("obfsparam"))
+                                if (obfsParam != "") { spec.ssr.obfsParam = obfsParam }
                                 let protocolParam = decodeUrlSafe(query.Get("protoparam"))
-                                let ssr = HashMap<String, Any>()
-                                ssr.add("name", name)
-                                ssr.add("type", scheme)
-                                ssr.add("server", host)
-                                ssr.add("port", port)
-                                ssr.add("cipher", method)
-                                ssr.add("password", password)
-                                ssr.add("obfs", obfs)
-                                ssr.add("protocol", protocol)
-                                ssr.add("udp", true)
-                                if (obfsParam != "") {
-                                    ssr.add("obfs-param", obfsParam)
-                                }
-                                if (protocolParam != "") {
-                                    ssr.add("protocol-param", protocolParam)
-                                }
-                                proxies.add(ssr)
+                                if (protocolParam != "") { spec.ssr.protocolParam = protocolParam }
+                                proxies.add(spec)
                             }
                         }
                     }
@@ -653,44 +571,33 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
             case "socks" | "socks5" | "socks5h" | "http" | "https" =>
                 if (let Some(link) <- parseURLOrNull(line)) {
                     let server = link.Hostname()
-                    if (server != "") {
-                        let portStr = link.Port()
-                        if (portStr != "") {
-                            var remarks = link.fragment
-                            if (remarks == "") {
-                                remarks = server + ":" + portStr
-                            }
-                            let name = uniqueName(names, remarks)
-                            var username = ""
-                            var password = ""
-                            let encodeStr = userInfoString(link)
-                            if (encodeStr != "") {
-                                let decodeStr = utils.SafeFromUtf8(DecodeBase64(encodeStr.toArray()))
-                                let splitStr = decodeStr.split(":")
-                                username = splitStr[0]
-                                if (splitStr.size == 2) {
-                                    password = splitStr[1]
-                                }
-                            }
-                            let socks = HashMap<String, Any>()
-                            socks.add("name", name)
-                            var mappedType = scheme
-                            if (scheme == "socks" || scheme == "socks5" || scheme == "socks5h") {
-                                mappedType = "socks5"
-                            } else if (scheme == "http" || scheme == "https") {
-                                mappedType = "http"
-                            }
-                            socks.add("type", mappedType)
-                            socks.add("server", server)
-                            socks.add("port", portStr)
-                            socks.add("username", username)
-                            socks.add("password", password)
-                            socks.add("skip-cert-verify", true)
-                            if (scheme == "https") {
-                                socks.add("tls", true)
-                            }
-                            proxies.add(socks)
+                    let portStr = link.Port()
+                    if (server != "" && portStr != "") {
+                        var remarks = link.fragment
+                        if (remarks == "") { remarks = server + ":" + portStr }
+                        let spec = ProxySpec()
+                        spec.name = uniqueName(names, remarks)
+                        spec.proxyType = if (scheme == "socks" || scheme == "socks5" || scheme == "socks5h") {
+                            "socks5"
+                        } else {
+                            "http"
                         }
+                        spec.server = server
+                        setSpecPort(spec, portStr, 0)
+                        let encodeStr = userInfoString(link)
+                        if (encodeStr != "") {
+                            let decodeStr = utils.SafeFromUtf8(DecodeBase64(encodeStr.toArray()))
+                            let splitStr = decodeStr.split(":")
+                            spec.username = splitStr[0]
+                            if (splitStr.size == 2) {
+                                spec.password = splitStr[1]
+                            }
+                        }
+                        spec.tls.skipCertVerify = true
+                        if (scheme == "https") {
+                            spec.tls.enabled = true
+                        }
+                        proxies.add(spec)
                     }
                 }
             case "anytls" =>
@@ -707,35 +614,25 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                             hasPassword = true
                         }
                     }
-                    if (!hasPassword) {
-                        password = username
-                    }
+                    if (!hasPassword) { password = username }
                     let server = link.Hostname()
-                    if (server != "") {
-                        let portStr = link.Port()
-                        if (portStr != "") {
-                            let insecure = query.Get("insecure")
-                            let sni = query.Get("sni")
-                            let insecureBool = insecure == "1"
-                            let fingerprint = query.Get("hpkp")
-                            var remarks = link.fragment
-                            if (remarks == "") {
-                                remarks = server + ":" + portStr
-                            }
-                            let name = uniqueName(names, remarks)
-                            let anytls = HashMap<String, Any>()
-                            anytls.add("name", name)
-                            anytls.add("type", "anytls")
-                            anytls.add("server", server)
-                            anytls.add("port", portStr)
-                            anytls.add("username", username)
-                            anytls.add("password", password)
-                            anytls.add("sni", sni)
-                            anytls.add("fingerprint", fingerprint)
-                            anytls.add("skip-cert-verify", insecureBool)
-                            anytls.add("udp", true)
-                            proxies.add(anytls)
-                        }
+                    let portStr = link.Port()
+                    if (server != "" && portStr != "") {
+                        var remarks = link.fragment
+                        if (remarks == "") { remarks = server + ":" + portStr }
+                        let spec = ProxySpec()
+                        spec.name = uniqueName(names, remarks)
+                        spec.proxyType = "anytls"
+                        spec.server = server
+                        setSpecPort(spec, portStr, 0)
+                        spec.username = username
+                        spec.password = password
+                        spec.tls.sni = query.Get("sni")
+                        spec.tls.fingerprint = query.Get("hpkp")
+                        spec.tls.skipCertVerify = (query.Get("insecure") == "1")
+                        spec.udp = true
+                        spec.hasUdp = true
+                        proxies.add(spec)
                     }
                 }
             case "mierus" =>
@@ -751,52 +648,28 @@ public func ConvertsV2Ray(buf: Array<Byte>): ArrayList<HashMap<String, Any>> {
                             password = p
                         }
                         var baseName = urlMieru.fragment
-                        if (baseName == "") {
-                            baseName = query.Get("profile")
-                        }
-                        if (baseName == "") {
-                            baseName = server
-                        }
-                        let multiplexing = query.Get("multiplexing")
-                        let handshakeMode = query.Get("handshake-mode")
-                        let trafficPattern = query.Get("traffic-pattern")
+                        if (baseName == "") { baseName = query.Get("profile") }
+                        if (baseName == "") { baseName = server }
                         let portList = query.Values("port")
                         let protocolList = query.Values("protocol")
                         if (portList.size != 0 && portList.size == protocolList.size) {
                             for (i in 0..portList.size) {
                                 let port = portList[i]
                                 let protocol = protocolList[i]
-                                let name = uniqueName(names, baseName + ":" + port + "/" + protocol)
-                                let mieru = HashMap<String, Any>()
-                                mieru.add("name", name)
-                                mieru.add("type", "mieru")
-                                mieru.add("server", server)
-                                mieru.add("transport", protocol)
-                                mieru.add("udp", true)
-                                mieru.add("username", username)
-                                mieru.add("password", password)
-                                var skipPort = false
-                                if (port.contains("-")) {
-                                    mieru.add("port-range", port)
-                                } else {
-                                    let portNum = atoi(port)
-                                    if (let Some(pn) <- portNum) {
-                                        mieru.add("port", pn)
-                                    } else {
-                                        skipPort = true
+                                if (!port.contains("-")) {
+                                    if (let Some(pn) <- atoi(port)) {
+                                        let spec = ProxySpec()
+                                        spec.name = uniqueName(names, baseName + ":" + port + "/" + protocol)
+                                        spec.proxyType = "mieru"
+                                        spec.server = server
+                                        spec.port = pn
+                                        spec.hasPort = true
+                                        spec.udp = true
+                                        spec.hasUdp = true
+                                        spec.username = username
+                                        spec.password = password
+                                        proxies.add(spec)
                                     }
-                                }
-                                if (!skipPort) {
-                                    if (multiplexing != "") {
-                                        mieru.add("multiplexing", multiplexing)
-                                    }
-                                    if (handshakeMode != "") {
-                                        mieru.add("handshake-mode", handshakeMode)
-                                    }
-                                    if (trafficPattern != "") {
-                                        mieru.add("traffic-pattern", trafficPattern)
-                                    }
-                                    proxies.add(mieru)
                                 }
                             }
                         }

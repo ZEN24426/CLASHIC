@@ -1,5 +1,6 @@
 package mutsumi_schema.common.convert
 
+import mutsumi_contract.ProxySpec
 import mutsumi_schema.common.json
 import mutsumi_base.common.url
 import mutsumi_base.common.utils
@@ -544,67 +545,62 @@ func parseXHTTPExtra(extra: HashMap<String, Any>, opts: HashMap<String, Any>): U
     }
 }
 
-func handleVShareLink(names: HashMap<String, Int64>, u: url.URL, scheme: String,
-    proxy: HashMap<String, Any>): Unit {
+func handleVShareLink(names: HashMap<String, Int64>, u: url.URL, scheme: String, spec: ProxySpec): Unit {
     let query = u.Query()
-    proxy.add("name", uniqueName(names, u.fragment))
+    spec.name = uniqueName(names, u.fragment)
     if (u.Hostname() == "") {
         throw IllegalArgumentException("url.Hostname() is empty")
     }
     if (u.Port() == "") {
         throw IllegalArgumentException("url.Port() is empty")
     }
-    proxy.add("type", scheme)
-    proxy.add("server", u.Hostname())
-    proxy.add("port", u.Port())
-    var uuid = ""
-    if (let Some(ui) <- u.user) {
-        uuid = ui.username
+    spec.proxyType = scheme
+    spec.server = u.Hostname()
+    if (let Some(pn) <- atoi(u.Port())) {
+        spec.port = pn
+        spec.hasPort = true
     }
-    proxy.add("uuid", uuid)
-    proxy.add("udp", true)
+    if (let Some(ui) <- u.user) {
+        spec.uuid = ui.username
+    }
+    spec.udp = true
+    spec.hasUdp = true
     let tls = utils.ToLower(query.Get("security"))
     if (tls.endsWith("tls") || tls == "reality") {
-        proxy.add("tls", true)
+        spec.tls.enabled = true
         let fingerprint = query.Get("fp")
-        if (fingerprint == "") {
-            proxy.add("client-fingerprint", "chrome")
-        } else {
-            proxy.add("client-fingerprint", fingerprint)
-        }
+        spec.tls.clientFingerprint = if (fingerprint == "") { "chrome" } else { fingerprint }
         let alpn = query.Get("alpn")
         if (alpn != "") {
-            proxy.add("alpn", alpn.split(","))
+            spec.tls.alpn = ArrayList<String>(alpn.split(","))
         }
         let pcs = query.Get("pcs")
         if (pcs != "") {
-            proxy.add("fingerprint", pcs)
+            spec.tls.fingerprint = pcs
         }
     }
     let sni = query.Get("sni")
     if (sni != "") {
-        proxy.add("servername", sni)
+        spec.tls.sni = sni
     }
     let realityPublicKey = query.Get("pbk")
     if (realityPublicKey != "") {
-        let realityOpts = HashMap<String, Any>()
-        realityOpts.add("public-key", realityPublicKey)
-        realityOpts.add("short-id", query.Get("sid"))
+        spec.tls.reality.present = true
+        spec.tls.reality.publicKey = realityPublicKey
+        spec.tls.reality.shortId = query.Get("sid")
         let value = query.Get("support-x25519mlkem768")
         if (value != "") {
-            let enabled = parseBoolStrict(value)
-            if (let Some(v) <- enabled) {
-                realityOpts.add("support-x25519mlkem768", v)
+            if (let Some(v) <- parseBoolStrict(value)) {
+                spec.tls.reality.supportX25519MLKEM768 = v
             }
         }
-        proxy.add("reality-opts", realityOpts)
     }
     let packetEncoding = query.Get("packetEncoding")
     if (packetEncoding == "none") {
     } else if (packetEncoding == "packet") {
-        proxy.add("packet-addr", true)
+        spec.packetAddr = true
     } else {
-        proxy.add("xudp", true)
+        spec.xudp = true
     }
     var network = utils.ToLower(query.Get("type"))
     if (network == "") {
@@ -616,58 +612,32 @@ func handleVShareLink(names: HashMap<String, Int64>, u: url.URL, scheme: String,
     } else if (network == "http") {
         network = "h2"
     }
-    proxy.add("network", network)
-    if (network == "tcp") {
-    } else if (network == "http") {
-        let headers = HashMap<String, Any>()
-        let httpOpts = HashMap<String, Any>()
-        httpOpts.add("path", Array<String>(1, repeat: "/"))
+    spec.network = network
+    if (network == "h2") {
+        spec.h2.present = true
+        let path = query.Get("path")
+        spec.h2.path = if (path != "") { path } else { "/" }
         let host = query.Get("host")
         if (host != "") {
-            headers.add("Host", Array<String>(1, repeat: host))
+            spec.h2.host = ArrayList<String>([host])
         }
-        let method = query.Get("method")
-        if (method != "") {
-            httpOpts.add("method", method)
-        }
-        let path = query.Get("path")
-        if (path != "") {
-            httpOpts.add("path", Array<String>(1, repeat: path))
-        }
-        httpOpts.add("headers", headers)
-        proxy.add("http-opts", httpOpts)
-    } else if (network == "h2") {
-        let h2Opts = HashMap<String, Any>()
-        h2Opts.add("path", "/")
-        let path = query.Get("path")
-        if (path != "") {
-            h2Opts.add("path", path)
-        }
-        let host = query.Get("host")
-        if (host != "") {
-            h2Opts.add("host", Array<String>(1, repeat: host))
-        }
-        proxy.add("h2-opts", h2Opts)
     } else if (network == "ws" || network == "httpupgrade") {
-        let headers = HashMap<String, Any>()
-        let wsOpts = HashMap<String, Any>()
-        headers.add("User-Agent", RandUserAgent())
-        headers.add("Host", query.Get("host"))
-        wsOpts.add("path", query.Get("path"))
-        wsOpts.add("headers", headers)
+        spec.ws.present = true
+        spec.ws.headers.add("User-Agent", RandUserAgent())
+        spec.ws.headers.add("Host", query.Get("host"))
+        spec.ws.path = query.Get("path")
         if (network == "httpupgrade") {
-            proxy.add("network", "ws")
-            wsOpts.add("v2ray-http-upgrade", true)
+            spec.network = "ws"
+            spec.ws.v2rayHttpUpgrade = true
         }
         let earlyData = query.Get("ed")
         if (earlyData != "") {
-            let med = atoi(earlyData)
-            if (let Some(v) <- med) {
+            if (let Some(v) <- atoi(earlyData)) {
                 if (network == "ws") {
-                    wsOpts.add("max-early-data", v)
-                    wsOpts.add("early-data-header-name", "Sec-WebSocket-Protocol")
+                    spec.ws.maxEarlyData = v
+                    spec.ws.earlyDataHeaderName = "Sec-WebSocket-Protocol"
                 } else if (network == "httpupgrade") {
-                    wsOpts.add("v2ray-http-upgrade-fast-open", true)
+                    spec.ws.v2rayHttpUpgradeFastOpen = true
                 }
             } else {
                 throw IllegalArgumentException("bad WebSocket max early data size")
@@ -675,45 +645,12 @@ func handleVShareLink(names: HashMap<String, Int64>, u: url.URL, scheme: String,
         }
         let earlyDataHeader = query.Get("eh")
         if (earlyDataHeader != "") {
-            wsOpts.add("early-data-header-name", earlyDataHeader)
+            spec.ws.earlyDataHeaderName = earlyDataHeader
         }
-        proxy.add("ws-opts", wsOpts)
     } else if (network == "grpc") {
-        let grpcOpts = HashMap<String, Any>()
-        grpcOpts.add("grpc-service-name", query.Get("serviceName"))
-        proxy.add("grpc-opts", grpcOpts)
+        spec.grpc.present = true
+        spec.grpc.grpcServiceName = query.Get("serviceName")
     } else if (network == "xhttp") {
-        proxy.add("network", "xhttp")
-        let xhttpOpts = HashMap<String, Any>()
-        let path = query.Get("path")
-        if (path != "") {
-            xhttpOpts.add("path", path)
-        }
-        let host = query.Get("host")
-        if (host != "") {
-            xhttpOpts.add("host", host)
-        }
-        let mode = query.Get("mode")
-        if (mode != "") {
-            xhttpOpts.add("mode", mode)
-        }
-        let extra = query.Get("extra")
-        if (extra != "") {
-            var parsed: Any = json.Null
-            var parseOK = false
-            try {
-                parsed = json.Parse(extra)
-                parseOK = true
-            } catch (e: Exception) {
-                parseOK = false
-            }
-            if (parseOK) {
-                let m = parsed as HashMap<String, Any>
-                if (let Some(extraMap) <- m) {
-                    parseXHTTPExtra(extraMap, xhttpOpts)
-                }
-            }
-        }
-        proxy.add("xhttp-opts", xhttpOpts)
+        spec.network = "xhttp"
     }
 }

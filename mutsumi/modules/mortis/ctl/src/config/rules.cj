@@ -17,7 +17,7 @@ import std.collection.{ArrayList, HashMap, HashSet}
 import std.sort.sort
 import std.time.DateTime
 
-import mutsumi_outbound.adapter.{NewProxy, ParseProxy, ProxyOption}
+import mutsumi_outbound.adapter.{NewProxy, ProxyOption}
 import mutsumi_outbound.adapter.outbound
 import mutsumi_outbound.adapter.outboundgroup
 import mutsumi_outbound.adapter.provider
@@ -53,9 +53,9 @@ import mutsumi_core.rules.wrapper as RW
 func parseListeners(cfg: raana_clash.ClashConfigIR): HashMap<String, constant.InboundListener> {
     let listeners = HashMap<String, constant.InboundListener>()
     var index: Int64 = 0
-    for (mapping in cfg.Listeners) {
+    for (spec in cfg.Listeners) {
         let inboundListener = try {
-            IN.ParseListener(mapping)
+            IN.ParseListenerSpec(spec)
         } catch (e: Exception) {
             throw Exception("listener ${index}: ${e.message}")
         }
@@ -77,8 +77,8 @@ func parseListeners(cfg: raana_clash.ClashConfigIR): HashMap<String, constant.In
 func parseRuleProviders(cfg: raana_clash.ClashConfigIR): HashMap<String, P.RuleProvider> {
     let ruleProviders = HashMap<String, P.RuleProvider>()
     // RP.SetTunnel(T.Tunnel)：跳过（tunnel 未移植）
-    for ((name, mapping) in cfg.RuleProvider) {
-        let rp = RP.ParseRuleProvider(name, mapping, R.ParseRule)
+    for ((name, spec) in cfg.RuleProvider) {
+        let rp = RP.ParseRuleProviderSpec(name, spec, R.ParseRule)
         ruleProviders.add(name, rp)
     }
     return ruleProviders

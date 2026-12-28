@@ -17,7 +17,7 @@ import std.collection.{ArrayList, HashMap, HashSet}
 import std.sort.sort
 import std.time.DateTime
 
-import mutsumi_outbound.adapter.{NewProxy, ParseProxy, ProxyOption}
+import mutsumi_outbound.adapter.{NewProxy, ProxyOption}
 import mutsumi_outbound.adapter.outbound
 import mutsumi_outbound.adapter.outboundgroup
 import mutsumi_outbound.adapter.provider

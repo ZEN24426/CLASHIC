@@ -15,8 +15,8 @@ import std.sync.Mutex
 
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.net
-import mutsumi_schema.common.structure
-import mutsumi_contract.constant
+import mutsumi_schema.common.json
+import mutsumi_contract.{ShadowsocksServerSpec, constant}
 import mutsumi_inbound.listener.config as LC
 import mutsumi_inbound.listener.http
 import mutsumi_inbound.listener.mixed
@@ -477,7 +477,127 @@ var lastVmessConfig = ""
 var ssListener: Option<shadowsocks.Listener> = None
 let ssMux = Mutex()
 
-// ReCreateShadowSocks 重建 legacy ss-config 入站监听器（上游 listener.go 同名函数）。
+func jsonStr(m: HashMap<String, Any>, k: String): String {
+    if (let Some(v) <- m.get(k)) {
+        if (let Some(s) <- (v as String)) { return s }
+    }
+    return ""
+}
+
+func jsonBool(m: HashMap<String, Any>, k: String): Bool {
+    if (let Some(v) <- m.get(k)) {
+        if (let Some(b) <- (v as Bool)) { return b }
+    }
+    return false
+}
+
+func jsonInt(m: HashMap<String, Any>, k: String): Int64 {
+    if (let Some(v) <- m.get(k)) {
+        if (let Some(n) <- (v as Int64)) { return n }
+        if (let Some(f) <- (v as Float64)) { return Int64(f) }
+    }
+    return 0
+}
+
+func jsonMap(m: HashMap<String, Any>, k: String): Option<HashMap<String, Any>> {
+    if (let Some(v) <- m.get(k)) {
+        if (let Some(sub) <- (v as HashMap<String, Any>)) { return Some(sub) }
+    }
+    return None
+}
+
+public func decodeShadowsocksServerJson(text: String): LC.ShadowsocksServer {
+    let parsed = json.Parse(text)
+    if (!(parsed is HashMap<String, Any>)) {
+        throw Exception("shadowsocks config must be a JSON object")
+    }
+    let m = (parsed as HashMap<String, Any>).getOrThrow()
+    let cfg = LC.ShadowsocksServer()
+    cfg.Enable = jsonBool(m, "enable")
+    cfg.Listen = jsonStr(m, "listen")
+    cfg.Password = jsonStr(m, "password")
+    cfg.Cipher = jsonStr(m, "cipher")
+    cfg.Udp = jsonBool(m, "udp")
+    if (let Some(users) <- jsonMap(m, "users")) {
+        for ((uk, uv) in users) {
+            if (let Some(s) <- (uv as String)) {
+                cfg.Users.add(uk, s)
+            }
+        }
+    }
+    if (let Some(obfs) <- jsonMap(m, "simple-obfs")) {
+        cfg.SimpleObfs.Enable = jsonBool(obfs, "enable")
+        cfg.SimpleObfs.Mode = jsonStr(obfs, "mode")
+    }
+    if (let Some(stls) <- jsonMap(m, "shadow-tls")) {
+        cfg.ShadowTLS.Enable = jsonBool(stls, "enable")
+        cfg.ShadowTLS.Version = jsonInt(stls, "version")
+        cfg.ShadowTLS.Password = jsonStr(stls, "password")
+        cfg.ShadowTLS.StrictMode = jsonBool(stls, "strict-mode")
+        cfg.ShadowTLS.WildcardSNI = jsonStr(stls, "wildcard-sni")
+        if (let Some(usersAny) <- stls.get("users")) {
+            if (let Some(usersArr) <- (usersAny as ArrayList<Any>)) {
+                for (item in usersArr) {
+                    if (let Some(um) <- (item as HashMap<String, Any>)) {
+                        let u = LC.ShadowTLSUser()
+                        u.Name = jsonStr(um, "name")
+                        u.Password = jsonStr(um, "password")
+                        cfg.ShadowTLS.Users.add(u)
+                    }
+                }
+            }
+        }
+        if (let Some(hs) <- jsonMap(stls, "handshake")) {
+            cfg.ShadowTLS.Handshake.Dest = jsonStr(hs, "dest")
+            cfg.ShadowTLS.Handshake.Proxy = jsonStr(hs, "proxy")
+        }
+        if (let Some(hsMap) <- jsonMap(stls, "handshake-for-server-name")) {
+            for ((host, hv) in hsMap) {
+                if (let Some(hm) <- (hv as HashMap<String, Any>)) {
+                    let h = LC.ShadowTLSHandshakeOptions()
+                    h.Dest = jsonStr(hm, "dest")
+                    h.Proxy = jsonStr(hm, "proxy")
+                    cfg.ShadowTLS.HandshakeForServerName.add(host, h)
+                }
+            }
+        }
+    }
+    return cfg
+}
+
+public func shadowsocksServerFromSpec(spec: ShadowsocksServerSpec): LC.ShadowsocksServer {
+    let cfg = LC.ShadowsocksServer()
+    cfg.Enable = spec.enable
+    cfg.Listen = spec.listen
+    cfg.Password = spec.password
+    cfg.Users = spec.users
+    cfg.Cipher = spec.cipher
+    cfg.Udp = spec.udp
+    cfg.SimpleObfs.Enable = spec.simpleObfs.enable
+    cfg.SimpleObfs.Mode = spec.simpleObfs.mode
+    cfg.ShadowTLS.Enable = spec.shadowTls.enable
+    cfg.ShadowTLS.Version = spec.shadowTls.version
+    cfg.ShadowTLS.Password = spec.shadowTls.password
+    cfg.ShadowTLS.StrictMode = spec.shadowTls.strictMode
+    cfg.ShadowTLS.WildcardSNI = spec.shadowTls.wildcardSni
+    for (u in spec.shadowTls.users) {
+        let su = LC.ShadowTLSUser()
+        su.Name = u.name
+        su.Password = u.password
+        cfg.ShadowTLS.Users.add(su)
+    }
+    cfg.ShadowTLS.Handshake.Dest = spec.shadowTls.handshake.dest
+    cfg.ShadowTLS.Handshake.Proxy = spec.shadowTls.handshake.proxy
+    for ((host, hs) in spec.shadowTls.handshakeForServerName) {
+        let h = LC.ShadowTLSHandshakeOptions()
+        h.Dest = hs.dest
+        h.Proxy = hs.proxy
+        cfg.ShadowTLS.HandshakeForServerName.add(host, h)
+    }
+    return cfg
+}
+
+// ReCreateShadowSocks 重建 legacy ss-config 入站监听器（零反射 JSON 解析）。
 public func ReCreateShadowSocks(shadowSocksConfig: String, tunnel: constant.Tunnel): Unit {
     ssMux.lock()
     try {
@@ -493,7 +613,7 @@ public func ReCreateShadowSocks(shadowSocksConfig: String, tunnel: constant.Tunn
             return
         }
         let cfg = try {
-            structure.Unmarshal<LC.ShadowsocksServer>(shadowSocksConfig)
+            decodeShadowsocksServerJson(shadowSocksConfig)
         } catch (e: Exception) {
             log.Errorln("Parse ShadowSocks config error: ${e.message}")
             return

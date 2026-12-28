@@ -1,7 +1,14 @@
 package raana_clash
 
-import std.collection.{ArrayList, HashSet}
-import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
+import std.collection.{ArrayList, HashMap, HashSet}
+import mutsumi_contract.{
+    ListenerSpec,
+    ProxyGroupSpec,
+    ProxyProviderSpec,
+    ProxySpec,
+    RuleProviderSpec,
+    ShadowsocksServerSpec
+}
 
 public class GeneralIR {
     public var port: Int64 = 0
@@ -9,6 +16,8 @@ public class GeneralIR {
     public var redirPort: Int64 = 0
     public var tproxyPort: Int64 = 0
     public var mixedPort: Int64 = 0
+    public var shadowSocksConfig: String = ""
+    public var vmessConfig: String = ""
     public var allowLan: Bool = false
     public var bindAddress: String = "*"
     public var mode: String = "rule"
@@ -85,6 +94,10 @@ public class ClashIR {
     public var general: GeneralIR = GeneralIR()
     public var proxies: ArrayList<ProxySpec> = ArrayList<ProxySpec>()
     public var proxyGroups: ArrayList<ProxyGroupSpec> = ArrayList<ProxyGroupSpec>()
+    public var proxyProviders: HashMap<String, ProxyProviderSpec> = HashMap<String, ProxyProviderSpec>()
+    public var ruleProviders: HashMap<String, RuleProviderSpec> = HashMap<String, RuleProviderSpec>()
+    public var listeners: ArrayList<ListenerSpec> = ArrayList<ListenerSpec>()
+    public var shadowSocksSpec: Option<ShadowsocksServerSpec> = None
     public var rules: ArrayList<String> = ArrayList<String>()
     public var dns: DnsIR = DnsIR()
     public var tun: TunIR = TunIR()
