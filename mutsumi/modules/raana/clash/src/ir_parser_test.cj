@@ -70,6 +70,8 @@ Proxy:
     port: 443
     uuid: 00000000-0000-0000-0000-000000000000
     network: xhttp
+    xhttp-opts:
+      mode: stream-up
 Proxy Group:
   - name: "MAIN"
     type: select
@@ -222,21 +224,19 @@ Rule:
         let t0 = MonoTime.now()
         let (irOpt, errOpt) = parseClashIR(bytes)
         let elapsedMs = (MonoTime.now() - t0).toMilliseconds()
-        println("[raana bench] size=${bytes.size} bytes, proxies=200 (20 xhttp), groups=10, rules=3001 => parseClashIR elapsed=${elapsedMs}ms")
-
         @Expect(errOpt.isNone(), true)
         let ir = irOpt.getOrThrow()
-        @Expect(ir.proxies.size, 180)
-        @Expect(ir.skippedProxyNames.size, 20)
+        println("[raana bench] size=${bytes.size} bytes, proxies=200 (20 xhttp), groups=10, rules=3001, skipped=${ir.report.skippedProxies.size} => parseClashIR elapsed=${elapsedMs}ms")
+        @Expect(ir.proxies.size, 200)
+        @Expect(ir.skippedProxyNames.size, 0)
         @Expect(ir.proxyGroups.size, 10)
-        @Expect(ir.proxyGroups[9].proxies.size, 1)
-        @Expect(ir.proxyGroups[9].proxies[0], "DIRECT")
+        @Expect(ir.proxyGroups[9].proxies.size, 2)
+        @Expect(ir.proxyGroups[9].proxies[0], "xhttp-0")
         @Expect(ir.rules.size, 3001)
         @Expect(ir.report.totalProxies, 200)
-        @Expect(ir.report.acceptedProxies, 180)
-        @Expect(ir.report.skippedProxies.size, 20)
-        @Expect(ir.report.prunedGroups.size, 10)
-        @Expect(ir.report.prunedGroups[9].fallbackDirect, true)
+        @Expect(ir.report.acceptedProxies, 200)
+        @Expect(ir.report.skippedProxies.size, 0)
+        @Expect(ir.report.prunedGroups.size, 0)
     }
 
     @TestCase

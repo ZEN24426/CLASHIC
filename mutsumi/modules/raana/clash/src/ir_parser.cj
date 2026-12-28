@@ -3,7 +3,7 @@ package raana_clash
 import std.collection.{ArrayList, HashMap, HashSet}
 import std.time.MonoTime
 import mutsumi_schema.common.json.JsonNull
-import mutsumi_contract.{ProxySpec, ProxyGroupSpec}
+import mutsumi_contract.{ProxySpec, ProxyGroupSpec, XhttpHeaderSpec}
 import raana_clash.yaml
 import mutsumi_log.log
 
@@ -190,6 +190,93 @@ func applyH2Opts(p: ProxySpec, m: HashMap<String, Any>): Unit {
     }
 }
 
+func normalizeXhttpPath(raw: String): String {
+    let t = raw.trimAscii()
+    if (t == "") {
+        return "/"
+    }
+    if (t.startsWith("/")) {
+        return t
+    }
+    return "/${t}"
+}
+
+func applyXhttpOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
+    p.xhttp.present = true
+    for ((k, v) in m) {
+        let lk = lowerAscii(k)
+        if (lk == "download-settings" || lk == "downloadsettings") {
+            if (!isYamlNull(v)) {
+                p.xhttp.hasDownloadSettings = true
+            }
+            continue
+        }
+        if (isYamlNull(v)) { continue }
+        if (lk == "path") {
+            if (let Some(s) <- asString(v)) { p.xhttp.path = normalizeXhttpPath(s) }
+        } else if (lk == "host") {
+            if (let Some(s) <- asString(v)) { p.xhttp.host = s.trimAscii() }
+        } else if (lk == "mode") {
+            if (let Some(s) <- asString(v)) { p.xhttp.mode = lowerAscii(s.trimAscii()) }
+        } else if (lk == "headers") {
+            if (v is HashMap<String, Any>) {
+                for ((hk, hv) in (v as HashMap<String, Any>).getOrThrow()) {
+                    if (let Some(s) <- asString(hv)) {
+                        p.xhttp.headers.add(XhttpHeaderSpec(hk, s))
+                    }
+                }
+            }
+        } else if (lk == "no-grpc-header") {
+            p.xhttp.noGrpcHeader = asBool(v, p.xhttp.noGrpcHeader)
+        } else if (lk == "no-sse-header") {
+            p.xhttp.noSseHeader = asBool(v, p.xhttp.noSseHeader)
+        } else if (lk == "x-padding-bytes") {
+            if (let Some(s) <- asString(v)) { p.xhttp.xPaddingBytes = s.trimAscii() }
+        } else if (lk == "sc-max-each-post-bytes") {
+            p.xhttp.scMaxEachPostBytes = asInt64(v, p.xhttp.scMaxEachPostBytes)
+        } else if (lk == "sc-min-posts-interval-ms") {
+            p.xhttp.scMinPostsIntervalMs = asInt64(v, p.xhttp.scMinPostsIntervalMs)
+        } else if (lk == "sc-max-buffered-posts") {
+            p.xhttp.scMaxBufferedPosts = asInt64(v, p.xhttp.scMaxBufferedPosts)
+        } else if (lk == "extra") {
+            if (v is HashMap<String, Any>) {
+                for ((ek, ev) in (v as HashMap<String, Any>).getOrThrow()) {
+                    let elk = lowerAscii(ek)
+                    if ((elk == "downloadsettings" || elk == "download-settings") && !isYamlNull(ev)) {
+                        p.xhttp.hasDownloadSettings = true
+                    } else if (isYamlNull(ev)) {
+                        continue
+                    } else if (elk == "xpaddingbytes" || elk == "x-padding-bytes") {
+                        if (let Some(s) <- asString(ev)) { p.xhttp.xPaddingBytes = s.trimAscii() }
+                    } else if (elk == "nogrpcheader" || elk == "no-grpc-header") {
+                        p.xhttp.noGrpcHeader = asBool(ev, p.xhttp.noGrpcHeader)
+                    } else if (elk == "nosseheader" || elk == "no-sse-header") {
+                        p.xhttp.noSseHeader = asBool(ev, p.xhttp.noSseHeader)
+                    } else if (elk == "scmaxeachpostbytes" || elk == "sc-max-each-post-bytes") {
+                        p.xhttp.scMaxEachPostBytes = asInt64(ev, p.xhttp.scMaxEachPostBytes)
+                    } else if (elk == "scminpostsintervalms" || elk == "sc-min-posts-interval-ms") {
+                        p.xhttp.scMinPostsIntervalMs = asInt64(ev, p.xhttp.scMinPostsIntervalMs)
+                    } else if (elk == "scmaxbufferedposts" || elk == "sc-max-buffered-posts") {
+                        p.xhttp.scMaxBufferedPosts = asInt64(ev, p.xhttp.scMaxBufferedPosts)
+                    } else if (elk == "headers" && ev is HashMap<String, Any>) {
+                        for ((hk, hv) in (ev as HashMap<String, Any>).getOrThrow()) {
+                            if (let Some(s) <- asString(hv)) {
+                                p.xhttp.headers.add(XhttpHeaderSpec(hk, s))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (p.xhttp.mode == "") {
+        p.xhttp.mode = "auto"
+    }
+    if (p.xhttp.path == "") {
+        p.xhttp.path = "/"
+    }
+}
+
 func applyRealityOpts(p: ProxySpec, m: HashMap<String, Any>): Unit {
     p.tls.reality.present = true
     for ((k, v) in m) {
@@ -309,6 +396,7 @@ func parseProxyNode(m: HashMap<String, Any>): ProxySpec {
         else if (lk == "ws-opts") { if (v is HashMap<String, Any>) { applyWsOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
         else if (lk == "grpc-opts") { if (v is HashMap<String, Any>) { applyGrpcOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
         else if (lk == "h2-opts") { if (v is HashMap<String, Any>) { applyH2Opts(p, (v as HashMap<String, Any>).getOrThrow()) } }
+        else if (lk == "xhttp-opts" || lk == "splithttp-opts") { if (v is HashMap<String, Any>) { applyXhttpOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
         else if (lk == "reality-opts") { if (v is HashMap<String, Any>) { applyRealityOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
         else if (lk == "smux") { if (v is HashMap<String, Any>) { applySmuxOpts(p, (v as HashMap<String, Any>).getOrThrow()) } }
         else if (lk == "headers") {
@@ -557,17 +645,43 @@ func failWithReport(stage: String, location: String, reason: String, rawText: St
 func finalizeProxy(node: ProxySpec, ir: ClashIR, proxyIdx: Int64, rawText: String): Int64 {
     ir.report.totalProxies += 1
     let dispName = if (node.name == "") { "<unnamed>" } else { node.name }
-    if (node.proxyType == "vless" && (node.network == "xhttp" || node.network == "splithttp")) {
+    if (node.network == "splithttp") {
+        node.network = "xhttp"
+    }
+    var skipReason = ""
+    if (node.network == "xhttp") {
+        if (node.proxyType != "vless") {
+            skipReason = "${node.proxyType} outbound network xhttp is not supported"
+        } else if (node.xhttp.hasDownloadSettings) {
+            skipReason = "vless xhttp download-settings is not supported yet"
+        } else {
+            let effMode = if (node.xhttp.mode == "") { "auto" } else { lowerAscii(node.xhttp.mode) }
+            node.xhttp.mode = effMode
+            node.xhttp.present = true
+            node.xhttp.path = normalizeXhttpPath(node.xhttp.path)
+            if (effMode != "auto" && effMode != "stream-one" && effMode != "packet-up") {
+                skipReason = "vless xhttp mode ${effMode} is not supported yet"
+            } else if (node.flow != "") {
+                let lineNo = findProxyLine(rawText, node.name)
+                let locStr = if (lineNo > 0) { "proxies[${proxyIdx}] (line ${lineNo})" } else { "proxies[${proxyIdx}]" }
+                let w = "[raana_clash] ${locStr} (${dispName}): xhttp requires empty flow, cleared '${node.flow}'"
+                ir.warnings.add(w)
+                ir.report.warnings.add(w)
+                log.Warnln(w)
+                node.flow = ""
+            }
+        }
+    }
+    if (skipReason != "") {
         if (node.name != "") {
             ir.skippedProxyNames.add(node.name)
         }
         let lineNo = findProxyLine(rawText, node.name)
         let locStr = if (lineNo > 0) { "proxies[${proxyIdx}] (line ${lineNo})" } else { "proxies[${proxyIdx}]" }
-        let reason = "vless outbound network ${node.network} is not supported"
-        let w = "[raana_clash] skip unsupported ${locStr} (${dispName}): ${reason}"
+        let w = "[raana_clash] skip unsupported ${locStr} (${dispName}): ${skipReason}"
         ir.warnings.add(w)
         ir.report.warnings.add(w)
-        ir.report.skippedProxies.add(SkippedProxyReport(proxyIdx, dispName, node.proxyType, reason, line: lineNo))
+        ir.report.skippedProxies.add(SkippedProxyReport(proxyIdx, dispName, node.proxyType, skipReason, line: lineNo))
         log.Warnln(w)
     } else {
         ir.proxies.add(node)

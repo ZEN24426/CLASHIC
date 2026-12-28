@@ -19,7 +19,7 @@ public class RaanaReportHubTests {
         @Expect(emptyJson.contains("\"skipped_proxies\":[]"), true)
         @Expect(emptyJson.contains("\"pruned_groups\":[]"), true)
 
-        // Parse config with 1 valid ss node + 1 unsupported vless xhttp node + 1 all-dirty group
+        // Parse config with 1 valid ss node + 1 unsupported vless xhttp stream-up node + 1 all-dirty group
         let yaml = """
 mixed-port: 17891
 external-controller: 127.0.0.1:19091
@@ -36,6 +36,8 @@ proxies:
     port: 443
     uuid: 00000000-0000-0000-0000-000000000000
     network: xhttp
+    xhttp-opts:
+      mode: stream-up
 proxy-groups:
   - name: "ONLY-DIRTY"
     type: select

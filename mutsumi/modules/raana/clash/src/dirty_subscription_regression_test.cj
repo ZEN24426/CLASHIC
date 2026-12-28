@@ -32,12 +32,17 @@ public class DirtySubscriptionRegressionTests {
             "    port: 443\r\n" +
             "    uuid: 00000000-0000-0000-0000-000000000001\r\n" +
             "    network: XHTTP\r\n" +
+            "    xhttp-opts:\r\n" +
+            "      mode: stream-up\r\n" +
             "  - name: \"US-SPLIT\"\r\n" +
             "    type: vless\r\n" +
             "    server: us.example.test\r\n" +
             "    port: 443\r\n" +
             "    uuid: 00000000-0000-0000-0000-000000000002\r\n" +
             "    network: splithttp\r\n" +
+            "    xhttp-opts:\r\n" +
+            "      download-settings:\r\n" +
+            "        path: /dl\r\n" +
             "\r\n" +
             "Proxy Group:\r\n" +
             "  - name: \"AUTO\"\r\n" +
@@ -115,6 +120,8 @@ proxies:
     port: 443
     uuid: 00000000-0000-0000-0000-000000000003
     network: xhttp
+    xhttp-opts:
+      mode: stream-up
   - name: "normal-node"
     type: ss
     server: ok.example.test
@@ -200,7 +207,7 @@ proxies:
       public-key: pub123
       short-id: abcd
     client-fingerprint: null
-  - {name: "SG-XHTTP", type: vless, server: sg.example.com, port: 443, network: xhttp}
+  - {name: "SG-XHTTP", type: vless, server: sg.example.com, port: 443, network: xhttp, xhttp-opts: {mode: stream-up}}
 proxy-groups:
   - {name: "FLOW-GRP", type: select, proxies: ["🇭🇰 [HK] 1:1", "JP-JSON", "US-BLOCK", "SG-XHTTP"]}
 rules:
@@ -429,6 +436,7 @@ proxies:
     network: xhttp
     xhttp-opts:
       path: /xhttp
+      mode: stream-up
   -
     name: 'Node-HY2'
     type: hysteria2

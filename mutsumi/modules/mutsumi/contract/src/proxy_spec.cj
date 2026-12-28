@@ -72,6 +72,34 @@ public class H2Spec {
     public init() {}
 }
 
+public class XhttpHeaderSpec {
+    public var key: String = ""
+    public var value: String = ""
+
+    public init() {}
+    public init(key: String, value: String) {
+        this.key = key
+        this.value = value
+    }
+}
+
+public class XhttpSpec {
+    public var present: Bool = false
+    public var path: String = "/"
+    public var host: String = ""
+    public var mode: String = "auto"
+    public var headers: ArrayList<XhttpHeaderSpec> = ArrayList<XhttpHeaderSpec>()
+    public var noGrpcHeader: Bool = false
+    public var noSseHeader: Bool = false
+    public var xPaddingBytes: String = ""
+    public var scMaxEachPostBytes: Int64 = 0
+    public var scMinPostsIntervalMs: Int64 = 0
+    public var scMaxBufferedPosts: Int64 = 0
+    public var hasDownloadSettings: Bool = false
+
+    public init() {}
+}
+
 public class BrutalSpec {
     public var enabled: Bool = false
     public var up: String = ""
@@ -242,6 +270,7 @@ public class ProxySpec {
     public var ws: WsSpec = WsSpec()
     public var grpc: GrpcSpec = GrpcSpec()
     public var h2: H2Spec = H2Spec()
+    public var xhttp: XhttpSpec = XhttpSpec()
     public var smux: SmuxSpec = SmuxSpec()
     public var httpHeaders: Option<HashMap<String, String>> = None
 

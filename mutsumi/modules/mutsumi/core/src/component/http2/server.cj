@@ -266,6 +266,7 @@ public class H2RequestInfo {
     public var path: String = ""
     public var authorization: String = ""
     public var userAgent: String = ""
+    public var headers: HashMap<String, String> = HashMap<String, String>()
 
     public init() {
     }
@@ -359,6 +360,7 @@ public class H2Server {
         let cap = H2PathCapture()
         let info = H2RequestInfo()
         this.decoder.SetEmitFunc({ hf =>
+            info.headers.add(hf.name, hf.value)
             if (hf.name == ":path") {
                 cap.path = hf.value
                 info.path = hf.value

@@ -111,6 +111,9 @@ proxies:
     port: 443
     uuid: 00000000-0000-0000-0000-000000000001
     network: xhttp
+    xhttp-opts:
+      download-settings:
+        path: /dl
 proxy-groups:
   - name: "MAIN"
     type: select
@@ -154,16 +157,16 @@ rules:
             @Expect(hit3, false)
             @Expect(cfg3.MixedPort, 7891)
 
-            // 4. Legacy schema_version=1 -> safe fallback & atomic rewrite to schema_version=2
-            let legacyV1 = String.fromUtf8(fs.File.readFrom(cachePath))
-                .replace("\"schema_version\":2", "\"schema_version\":1")
-            fs.File.writeTo(cachePath, legacyV1.toArray())
+            // 4. Legacy schema_version=2 -> safe fallback & atomic rewrite to schema_version=3
+            let legacyV2 = String.fromUtf8(fs.File.readFrom(cachePath))
+                .replace("\"schema_version\":3", "\"schema_version\":2")
+            fs.File.writeTo(cachePath, legacyV2.toArray())
             let (cfg4, err4, hit4) = UnmarshalClashConfigWithCache(modified, cachePath)
             @Expect(err4.isNone(), true)
             @Expect(hit4, false)
             @Expect(cfg4.MixedPort, 7891)
             let rewritten = String.fromUtf8(fs.File.readFrom(cachePath))
-            @Expect(rewritten.contains("\"schema_version\":2"), true)
+            @Expect(rewritten.contains("\"schema_version\":3"), true)
 
             // 5. Corrupt JSON -> safe fallback without crashing
             fs.File.writeTo(cachePath, "{not-valid-json".toArray())
@@ -217,12 +220,13 @@ rules:
             let hitNs = (MonoTime.now() - tHit0).toNanoseconds()
 
             let snapBytes = fs.File.readFrom(cachePath).size
-            println("[ir cache bench] yaml=${bytes.size}B snap=${snapBytes}B | cold=${coldNs / 1000000}.${(coldNs % 1000000) / 100000}ms | hit=${hitNs / 1000000}.${(hitNs % 1000000) / 100000}ms")
+            println("[ir cache bench] yaml=${bytes.size}B snap=${snapBytes}B skipped=${GetLatestReport().skippedProxies.size} | cold=${coldNs / 1000000}.${(coldNs % 1000000) / 100000}ms | hit=${hitNs / 1000000}.${(hitNs % 1000000) / 100000}ms")
             @Expect(e1.isNone(), true)
             @Expect(h1, false)
             @Expect(e2.isNone(), true)
             @Expect(h2, true)
-            @Expect(c2.Proxy.size, c1.Proxy.size)
+            @Expect(c2.Proxy.size, 200)
+            @Expect(GetLatestReport().skippedProxies.size, 0)
             @Expect(c2.Rule.size, 3001)
         } finally {
             try { if (fs.exists(cachePath)) { fs.remove(cachePath) } } catch (_: Exception) {}

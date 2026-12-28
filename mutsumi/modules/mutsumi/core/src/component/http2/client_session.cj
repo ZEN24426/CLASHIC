@@ -28,7 +28,7 @@ public class ClientStream <: net.Conn {
     private var chunks = ArrayList<Array<Byte>>()
     private var chunkOff: Int64 = 0
     private var remoteDone = false
-    private var sendClosed = false
+    var sendClosed = false
     private var closed = false
     private var errMsg = ""
     private var sendWindow: Int64
@@ -369,10 +369,11 @@ public class H2Session {
             ArrayList<(String, String)>())
     }
 
-    // OpenStreamExtra：额外请求头（TrustTunnel CONNECT 的 Proxy-Authorization 等）。
+    // OpenStreamExtra：额外请求头（TrustTunnel CONNECT 的 Proxy-Authorization、xhttp 等）。
     public func OpenStreamExtra(authority: String, path: String, method: String,
         contentType: String, userAgent: String,
-        extra: ArrayList<(String, String)>): (Option<ClientStream>, Option<Exception>) {
+        extra: ArrayList<(String, String)>,
+        scheme!: String = "https", endStream!: Bool = false): (Option<ClientStream>, Option<Exception>) {
         this.mon.lock()
         if (this.closed) {
             this.mon.unlock()
@@ -381,6 +382,9 @@ public class H2Session {
         let sid = this.nextId
         this.nextId += 2
         let st = ClientStream(this, sid, this.initialSendWindow)
+        if (endStream) {
+            st.sendClosed = true
+        }
         this.streams.add(sid, st)
         this.mon.unlock()
 
@@ -393,7 +397,7 @@ public class H2Session {
                 hs.add((k, v))
             }
         } else {
-            hs.add((":scheme", "https"))
+            hs.add((":scheme", if (scheme != "") { scheme } else { "https" }))
             hs.add((":authority", authority))
             hs.add((":path", path))
             if (contentType != "") {
@@ -404,11 +408,16 @@ public class H2Session {
             }
             hs.add(("accept-encoding", "identity"))
             for ((k, v) in extra) {
-                hs.add((k, v))
+                let lk = k.toAsciiLower()
+                if (lk == "host" || lk.startsWith(":")) {
+                    continue
+                }
+                hs.add((lk, v))
             }
         }
         let headers = hpackEncode(hs.toArray())
-        let he = this.sendFrame(h2FrameHeaders, h2FlagEndHeaders, sid, headers)
+        let flags = if (endStream) { h2FlagEndHeaders | h2FlagEndStream } else { h2FlagEndHeaders }
+        let he = this.sendFrame(h2FrameHeaders, flags, sid, headers)
         if (he.isSome()) {
             this.mon.lock()
             this.streams.remove(sid)

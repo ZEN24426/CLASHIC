@@ -34,6 +34,7 @@ import mutsumi_contract.constant
 import mutsumi_proto.transport.gun
 import mutsumi_proto.transport.vless
 import mutsumi_proto.transport.vmess as vmws
+import mutsumi_proto.transport.xhttp
 
 public class Vless <: Base {
     private let option: VlessOption
@@ -131,6 +132,9 @@ public class Vless <: Base {
         if (option.Network == "h2" || option.Network == "grpc") {
             alpn = ArrayList<String>()
             alpn.add("h2")
+        } else if (option.Network == "xhttp" && alpn.size == 0) {
+            alpn = ArrayList<String>()
+            alpn.add("h2")
         }
         return wrapTLSClient(c, sni, option.SkipCertVerify, alpn,
             nameCertVerify: option.NameCertVerify,
@@ -138,11 +142,44 @@ public class Vless <: Base {
             fingerprint: option.Fingerprint)
     }
 
-    // transportWrap：TLS → 传输层（ws / h2 / grpc）。
+    // transportWrap：TLS → 传输层（ws / h2 / grpc / xhttp）。
     private func transportWrap(c: net.Conn): (net.Conn, Option<Exception>) {
         let (tconn, terr) = tlsWrap(c)
         if (terr.isSome()) {
             return (c, terr)
+        }
+        if (option.Network == "xhttp") {
+            if (let Some(tc) <- (tconn as tls.TlsConn)) {
+                let neg = tc.NegotiatedProtocol()
+                if (neg != "" && neg != "h2") {
+                    tc.Close()
+                    return (c, Some(Exception("xhttp: negotiated ALPN '${neg}', HTTP/2 (h2) is required")))
+                }
+            }
+            let xcfg = xhttp.XhttpConfig()
+            xcfg.Host = if (option.XhttpOpts.Host != "") {
+                option.XhttpOpts.Host
+            } else if (option.ServerName != "") {
+                option.ServerName
+            } else {
+                option.Server
+            }
+            xcfg.Path = option.XhttpOpts.Path
+            xcfg.Mode = option.XhttpOpts.Mode
+            xcfg.Headers = option.XhttpOpts.Headers
+            xcfg.NoGrpcHeader = option.XhttpOpts.NoGrpcHeader
+            xcfg.NoSseHeader = option.XhttpOpts.NoSseHeader
+            xcfg.XPaddingBytes = option.XhttpOpts.XPaddingBytes
+            xcfg.ScMaxEachPostBytes = option.XhttpOpts.ScMaxEachPostBytes
+            xcfg.ScMinPostsIntervalMs = option.XhttpOpts.ScMinPostsIntervalMs
+            xcfg.ScMaxBufferedPosts = option.XhttpOpts.ScMaxBufferedPosts
+            xcfg.HasDownloadSettings = option.XhttpOpts.HasDownloadSettings
+            xcfg.Scheme = if (option.TLS) { "https" } else { "http" }
+            let (xcOpt, xerr) = xhttp.StreamXhttpConn(tconn, xcfg, isReality: this.realityConfig.isSome())
+            if (xerr.isSome()) {
+                return (c, xerr)
+            }
+            return (xcOpt.getOrThrow(), None)
         }
         if (option.Network == "h2") {
             if (option.H2Opts.Host.size == 0) {
@@ -331,11 +368,29 @@ public class Vless <: Base {
 }
 
 public func NewVless(option: VlessOption): (Vless, Option<Exception>) {
-    // 传输：tcp（默认）/ws/h2/grpc；其余（xhttp）[-]
+    if (option.Network == "splithttp") {
+        option.Network = "xhttp"
+    }
+    // 传输：tcp（默认）/ws/h2/grpc/xhttp
     if (option.Network != "" && option.Network != "tcp" && option.Network != "ws" &&
-        option.Network != "h2" && option.Network != "grpc") {
+        option.Network != "h2" && option.Network != "grpc" && option.Network != "xhttp") {
         return (Vless(BaseOption(), VlessOption(), Base(BaseOption()).DialOptions(), blankClient()),
             Some(Exception("vless outbound network ${option.Network} is not supported [-]")))
+    }
+    if (option.Network == "xhttp") {
+        if (option.XhttpOpts.HasDownloadSettings) {
+            return (Vless(BaseOption(), VlessOption(), Base(BaseOption()).DialOptions(), blankClient()),
+                Some(Exception("vless xhttp download-settings is not supported yet")))
+        }
+        let (_, merr) = xhttp.ResolveXhttpMode(option.XhttpOpts.Mode, isReality: option.RealityOpts.PublicKey != "")
+        if (merr.isSome()) {
+            return (Vless(BaseOption(), VlessOption(), Base(BaseOption()).DialOptions(), blankClient()),
+                merr)
+        }
+        if (option.Flow != "") {
+            return (Vless(BaseOption(), VlessOption(), Base(BaseOption()).DialOptions(), blankClient()),
+                Some(Exception("vless xhttp requires empty flow, got '${option.Flow}'")))
+        }
     }
     // h2 host 缺省（对照上游 NewVless）
     if (option.Network == "h2" && option.H2Opts.Host.size == 0) {
@@ -501,6 +556,7 @@ public class VlessOption {
     public var H2Opts: VlessH2Option = VlessH2Option()
     @Tag["grpc-opts,omitempty"]
     public var GrpcOpts: VlessGrpcOption = VlessGrpcOption()
+    public var XhttpOpts: VlessXhttpOption = VlessXhttpOption()
     @Tag["servername,omitempty"]
     public var ServerName: String = ""
     @Tag["skip-cert-verify,omitempty"]
@@ -517,6 +573,23 @@ public class VlessOption {
     public var ClientFingerprint: String = ""
     @Tag["reality-opts,omitempty"]
     public var RealityOpts: RealityOptions = RealityOptions()
+
+    public init() {
+    }
+}
+
+public class VlessXhttpOption {
+    public var Path: String = "/"
+    public var Host: String = ""
+    public var Mode: String = "auto"
+    public var Headers: ArrayList<(String, String)> = ArrayList<(String, String)>()
+    public var NoGrpcHeader: Bool = false
+    public var NoSseHeader: Bool = false
+    public var XPaddingBytes: String = ""
+    public var ScMaxEachPostBytes: Int64 = 0
+    public var ScMinPostsIntervalMs: Int64 = 0
+    public var ScMaxBufferedPosts: Int64 = 0
+    public var HasDownloadSettings: Bool = false
 
     public init() {
     }

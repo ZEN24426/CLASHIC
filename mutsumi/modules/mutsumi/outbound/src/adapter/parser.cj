@@ -267,6 +267,19 @@ public func ParseProxySpec(spec: ProxySpec, options: Array<ProxyOption>): (Optio
             o.GrpcOpts.MaxConnections = spec.grpc.maxConnections
             o.GrpcOpts.MinStreams = spec.grpc.minStreams
             o.GrpcOpts.MaxStreams = spec.grpc.maxStreams
+            o.XhttpOpts.Path = spec.xhttp.path
+            o.XhttpOpts.Host = spec.xhttp.host
+            o.XhttpOpts.Mode = spec.xhttp.mode
+            for (hdr in spec.xhttp.headers) {
+                o.XhttpOpts.Headers.add((hdr.key, hdr.value))
+            }
+            o.XhttpOpts.NoGrpcHeader = spec.xhttp.noGrpcHeader
+            o.XhttpOpts.NoSseHeader = spec.xhttp.noSseHeader
+            o.XhttpOpts.XPaddingBytes = spec.xhttp.xPaddingBytes
+            o.XhttpOpts.ScMaxEachPostBytes = spec.xhttp.scMaxEachPostBytes
+            o.XhttpOpts.ScMinPostsIntervalMs = spec.xhttp.scMinPostsIntervalMs
+            o.XhttpOpts.ScMaxBufferedPosts = spec.xhttp.scMaxBufferedPosts
+            o.XhttpOpts.HasDownloadSettings = spec.xhttp.hasDownloadSettings
             fillBasicFromSpec(o.Basic, spec.dialer, opt)
             let (vl, err) = outbound.NewVless(o)
             if (err.isSome()) { return (None, err) }

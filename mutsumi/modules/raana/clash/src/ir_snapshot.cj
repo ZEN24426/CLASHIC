@@ -16,11 +16,12 @@ import mutsumi_contract.{
     ShadowTLSHandshakeSpec,
     ShadowTLSSpec,
     ShadowTLSUserSpec,
-    ShadowsocksSimpleObfsSpec
+    ShadowsocksSimpleObfsSpec,
+    XhttpHeaderSpec
 }
 import mutsumi_schema.common.json
 
-public let IR_SNAPSHOT_SCHEMA_VERSION: Int64 = 2
+public let IR_SNAPSHOT_SCHEMA_VERSION: Int64 = 3
 
 public func computeConfigSha256(buf: Array<Byte>): String {
     let h = SHA256()
@@ -126,6 +127,23 @@ func appendProxySpecJson(sb: StringBuilder, p: ProxySpec): Unit {
         sb.append(",\"h2\":{\"host\":"); appendJsonStrList(sb, p.h2.host)
         sb.append(",\"path\":"); appendJsonStr(sb, p.h2.path)
         sb.append("}")
+    }
+    if (p.xhttp.present) {
+        sb.append(",\"xhttp\":{\"path\":"); appendJsonStr(sb, p.xhttp.path)
+        sb.append(",\"host\":"); appendJsonStr(sb, p.xhttp.host)
+        sb.append(",\"mode\":"); appendJsonStr(sb, p.xhttp.mode)
+        sb.append(",\"headers\":[")
+        var hi: Int64 = 0
+        for (hdr in p.xhttp.headers) {
+            if (hi > 0) { sb.append(",") }
+            sb.append("{\"k\":"); appendJsonStr(sb, hdr.key)
+            sb.append(",\"v\":"); appendJsonStr(sb, hdr.value)
+            sb.append("}")
+            hi += 1
+        }
+        sb.append("],\"ngh\":${p.xhttp.noGrpcHeader},\"nsh\":${p.xhttp.noSseHeader}")
+        sb.append(",\"xpb\":"); appendJsonStr(sb, p.xhttp.xPaddingBytes)
+        sb.append(",\"mep\":${p.xhttp.scMaxEachPostBytes},\"mpi\":${p.xhttp.scMinPostsIntervalMs},\"mbp\":${p.xhttp.scMaxBufferedPosts},\"hds\":${p.xhttp.hasDownloadSettings}}")
     }
     if (p.smux.present) {
         sb.append(",\"smux\":{\"en\":${p.smux.enabled},\"proto\":")
@@ -693,6 +711,29 @@ func decodeProxySpecJson(m: HashMap<String, Any>): ProxySpec {
         p.h2.present = true
         p.h2.host = jStrList(h, "host")
         p.h2.path = jStr(h, "path", "")
+    }
+    if (let Some(x) <- jMap(m, "xhttp")) {
+        p.xhttp.present = true
+        p.xhttp.path = jStr(x, "path", "/")
+        p.xhttp.host = jStr(x, "host", "")
+        p.xhttp.mode = jStr(x, "mode", "auto")
+        if (let Some(hAny) <- x.get("headers")) {
+            if (hAny is ArrayList<Any>) {
+                for (item in (hAny as ArrayList<Any>).getOrThrow()) {
+                    if (item is HashMap<String, Any>) {
+                        let hm = (item as HashMap<String, Any>).getOrThrow()
+                        p.xhttp.headers.add(XhttpHeaderSpec(jStr(hm, "k", ""), jStr(hm, "v", "")))
+                    }
+                }
+            }
+        }
+        p.xhttp.noGrpcHeader = jBool(x, "ngh", false)
+        p.xhttp.noSseHeader = jBool(x, "nsh", false)
+        p.xhttp.xPaddingBytes = jStr(x, "xpb", "")
+        p.xhttp.scMaxEachPostBytes = jInt(x, "mep", 0)
+        p.xhttp.scMinPostsIntervalMs = jInt(x, "mpi", 0)
+        p.xhttp.scMaxBufferedPosts = jInt(x, "mbp", 0)
+        p.xhttp.hasDownloadSettings = jBool(x, "hds", false)
     }
     if (let Some(s) <- jMap(m, "smux")) {
         p.smux.present = true

@@ -26,6 +26,8 @@ proxies:
     uuid: 00000000-0000-0000-0000-000000000000
     network: xhttp
     tls: true
+    xhttp-opts:
+      mode: stream-up
 proxy-groups:
   - name: "PROXY"
     type: select

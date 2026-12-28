@@ -650,7 +650,22 @@ func handleVShareLink(names: HashMap<String, Int64>, u: url.URL, scheme: String,
     } else if (network == "grpc") {
         spec.grpc.present = true
         spec.grpc.grpcServiceName = query.Get("serviceName")
-    } else if (network == "xhttp") {
+    } else if (network == "xhttp" || network == "splithttp") {
         spec.network = "xhttp"
+        spec.xhttp.present = true
+        let path = query.Get("path")
+        spec.xhttp.path = if (path != "") { path } else { "/" }
+        let host = query.Get("host")
+        if (host != "") {
+            spec.xhttp.host = host
+        }
+        let mode = utils.ToLower(query.Get("mode"))
+        spec.xhttp.mode = if (mode != "") { mode } else { "auto" }
+        let extra = query.Get("extra")
+        if (extra != "") {
+            if (extra.contains("downloadSettings") || extra.contains("download-settings")) {
+                spec.xhttp.hasDownloadSettings = true
+            }
+        }
     }
 }

@@ -133,7 +133,14 @@ func isSecretKey(lk: String): Bool {
     return lk == "password" || lk == "uuid" || lk == "public-key" || lk == "short-id" ||
         lk == "token" || lk == "private-key" || lk == "psk" || lk == "auth" ||
         lk == "secret" || lk == "obfs-password" || lk == "protocol-param" || lk == "obfs-param" ||
-        lk == "private-key-passphrase" || lk == "authorization"
+        lk == "private-key-passphrase" || lk == "authorization" || lk == "proxy-authorization" ||
+        lk == "cookie" || lk == "set-cookie" || lk == "x-api-key" || lk == "x-auth-token" ||
+        lk == "x-token" || lk == "x-access-token" || lk == "api-key" || lk == "x-secret"
+}
+
+func isBenignHeaderKey(lk: String): Bool {
+    return lk == "user-agent" || lk == "accept" || lk == "accept-language" ||
+        lk == "accept-encoding" || lk == "content-type" || lk == "cache-control" || lk == "pragma"
 }
 
 func isHostKey(lk: String): Bool {
@@ -191,7 +198,7 @@ func appendSliceBytes(out: ArrayList<Byte>, bytes: Array<Byte>, start: Int64, en
     }
 }
 
-func redactLineKv(line: String): String {
+func redactLineKv(line: String, inHeadersBlock!: Bool = false): String {
     // Handle YAML/JSON/INI key: value or key=value pairs line-by-line while preserving quotes/UTF-8/structure.
     let bytes = line.toArray()
     let out = ArrayList<Byte>()
@@ -205,7 +212,8 @@ func redactLineKv(line: String): String {
             }
             let key = String.fromUtf8(bytes[i..kEnd])
             let lk = lowerAscii(key)
-            if (isSecretKey(lk) || isHostKey(lk) || lk == "path") {
+            let redactAsSecret = isSecretKey(lk) || (inHeadersBlock && !isHostKey(lk) && !isBenignHeaderKey(lk))
+            if (redactAsSecret || isHostKey(lk) || lk == "path") {
                 // Advance past optional closing quote, spaces, then ':' or '='
                 var sep = kEnd
                 if (sep < bytes.size && (bytes[sep] == 34 || bytes[sep] == 39)) {
@@ -247,7 +255,7 @@ func redactLineKv(line: String): String {
                         } else {
                             ""
                         }
-                        if (isSecretKey(lk)) {
+                        if (redactAsSecret) {
                             out.add(q); appendStrBytes(out, "<redacted>"); out.add(q)
                         } else if (isHostKey(lk)) {
                             let lowerInner = lowerAscii(inner.trimAscii())
@@ -267,7 +275,7 @@ func redactLineKv(line: String): String {
                         let trailing = if (vEnd > vStart && bytes[vEnd - 1] == 32) { " " } else { "" }
                         if (rawVal == "" || rawVal == "null" || rawVal == "~") {
                             appendSliceBytes(out, bytes, vStart, vEnd)
-                        } else if (isSecretKey(lk)) {
+                        } else if (redactAsSecret) {
                             appendStrBytes(out, "<redacted>"); appendStrBytes(out, trailing)
                         } else if (isHostKey(lk)) {
                             let lv = lowerAscii(rawVal)
@@ -332,6 +340,15 @@ func redactGlobals(text: String): String {
 // Pure redaction helper for user-shareable troubleshooting logs and reports.
 // Masks UUIDs, secret key/value fields, WS/xhttp path random segments, host/SNI values,
 // and public IPv4/IPv6 addresses while keeping protocols, ports, line numbers, and UTF-8 intact.
+func lineLeadingSpaces(line: String): Int64 {
+    let b = line.toArray()
+    var n: Int64 = 0
+    while (n < b.size && (b[n] == 32 || b[n] == 9)) {
+        n += 1
+    }
+    return n
+}
+
 public func redactSensitiveText(input: String): String {
     if (input.size == 0) {
         return ""
@@ -339,10 +356,21 @@ public func redactSensitiveText(input: String): String {
     let lines = input.split("\n")
     let sb = StringBuilder()
     var first = true
+    var headersIndent: Int64 = -1
     for (ln in lines) {
         if (!first) { sb.append("\n") }
         first = false
-        sb.append(redactGlobals(redactLineKv(ln)))
+        let trimmed = ln.trimAscii()
+        let indent = lineLeadingSpaces(ln)
+        if (headersIndent >= 0 && trimmed.size > 0 && !trimmed.startsWith("#") && indent <= headersIndent) {
+            headersIndent = -1
+        }
+        let inHdr = headersIndent >= 0 && trimmed.size > 0 && !trimmed.startsWith("#") && indent > headersIndent
+        sb.append(redactGlobals(redactLineKv(ln, inHeadersBlock: inHdr)))
+        let lt = lowerAscii(trimmed)
+        if (lt == "headers:" || lt.startsWith("headers: #")) {
+            headersIndent = indent
+        }
     }
     return sb.toString()
 }
