@@ -204,10 +204,21 @@ class ClashicVpnService : VpnService() {
         repo.trace("after nativeStart (rc=$startRc, epoch=$epoch)", isError = startRc != 0)
         if (startRc != 0) {
             val status = runCatching { ClashicNative.nativeStatusJson(sessionId) }.getOrDefault("")
+            val stageTail = runCatching {
+                val f = java.io.File(filesDir, "last_native_stage.log")
+                if (f.exists()) f.readLines().lastOrNull()?.trim().orEmpty() else ""
+            }.getOrDefault("")
+            val detail = if (status.contains("\"last_error\":\"\"") && stageTail.isNotEmpty()) {
+                "$status | stage=$stageTail"
+            } else if (status.isBlank() && stageTail.isNotEmpty()) {
+                "stage=$stageTail"
+            } else {
+                status
+            }
             val failedId = sessionId
-            repo.trace("nativeStart 失败详情 (rc=$startRc, sessionId=$failedId): $status", isError = true)
+            repo.trace("nativeStart 失败详情 (rc=$startRc, sessionId=$failedId): $detail", isError = true)
             repo.setStartingState(false)
-            repo.setError("核心启动失败 (rc=$startRc): $status")
+            repo.setError("核心启动失败 (rc=$startRc): $detail")
             stopVpn()
             if (failedId > 0L) {
                 runCatching { ClashicNative.nativeDestroy(failedId) }
