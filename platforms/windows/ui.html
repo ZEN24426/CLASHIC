@@ -95,6 +95,12 @@ body{
 .badge{font-size:11px;padding:3px 8px;border-radius:99px;background:var(--tint);color:var(--muted);font-weight:600}
 .badge.ok{color:var(--brand)}
 .badge.warn{color:#D97706}
+.diag-details{margin-top:8px;font-size:12px;color:var(--secondary)}
+.diag-details summary{cursor:pointer;color:var(--brand);font-weight:600;user-select:none}
+.diag-list{margin-top:8px;display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto}
+.diag-item{padding:8px 10px;border-radius:10px;background:var(--tint);font-size:11px;line-height:1.45;word-break:break-word}
+.diag-ok{color:#0F9D76;font-weight:600}
+.diag-warn{color:#D97706;font-weight:600}
 .seg{display:flex;gap:4px;padding:4px;border-radius:var(--r-inner);background:var(--tint)}
 .seg button{
   flex:1;height:36px;border:0;border-radius:10px;background:transparent;
@@ -178,6 +184,8 @@ textarea:focus{border-color:var(--brand)}
       <div class="kv"><div class="kv-label">控制面 / 端口</div><div class="kv-val" id="gridPort">-</div></div>
       <div class="kv"><div class="kv-label">运行状态</div><div class="kv-val accent" id="gridState">Ready</div></div>
       <div class="kv"><div class="kv-label">路由模式 / 测速</div><div class="kv-val" id="gridMode">rule · #0</div></div>
+      <div class="kv"><div class="kv-label">实时流量</div><div class="kv-val" id="gridTraffic" title="累计流量: --">--</div></div>
+      <div class="kv"><div class="kv-label">内存占用</div><div class="kv-val" id="gridMemory">--</div></div>
     </div>
     <div class="cfg-path">
       <div class="kv-label">活动配置路径</div>
@@ -220,6 +228,14 @@ textarea:focus{border-color:var(--brand)}
       <button class="btn" onclick="loadConfig()">恢复当前</button>
       <button class="btn primary" onclick="saveConfig()">保存并重载</button>
     </div>
+  </div>
+  <div class="card" id="raanaCard">
+    <div class="card-title"><span>节点解析诊断</span><span class="muted" id="raanaDuration">--</span></div>
+    <div class="muted" id="raanaSummary">--</div>
+    <details class="diag-details" id="raanaDetails" style="display:none">
+      <summary id="raanaDetailsSummary">查看跳过 / 告警明细</summary>
+      <div class="diag-list" id="raanaList"></div>
+    </details>
   </div>
 </section>
 
@@ -273,13 +289,163 @@ textarea:focus{border-color:var(--brand)}
 
 <script>
 let sysOn=false,activeGroup='',proxyMap={},coreCfg={},delayGen=0,lastErr='';
-function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2000)}
+let nodeDelayErr={},ctrlHostPort='';
+let trafficWs=null,memoryWs=null,trafficRetry=2000,memoryRetry=2000;
+let trafficTimer=null,memoryTimer=null,pageClosing=false;
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
+function fmtBytes(n){
+  const v=Number(n)||0;
+  if(v<1024)return v.toFixed(0)+' B';
+  if(v<1024*1024)return (v/1024).toFixed(1)+' KB';
+  if(v<1024*1024*1024)return (v/(1024*1024)).toFixed(1)+' MB';
+  return (v/(1024*1024*1024)).toFixed(2)+' GB';
+}
+function normalizeCtrlHostPort(raw){
+  if(!raw)return '';
+  let s=String(raw).trim().replace(/^https?:\/\//i,'').replace(/\/.*$/,'');
+  if(!s)return '';
+  const m=s.match(/^0\.0\.0\.0:(\d+)$/);
+  if(m)return '127.0.0.1:'+m[1];
+  if(/^:\d+$/.test(s))return '127.0.0.1'+s;
+  return s;
+}
+function closeTelemetryWs(){
+  if(trafficTimer){clearTimeout(trafficTimer);trafficTimer=null;}
+  if(memoryTimer){clearTimeout(memoryTimer);memoryTimer=null;}
+  if(trafficWs){try{trafficWs.onclose=null;trafficWs.close();}catch(e){}trafficWs=null;}
+  if(memoryWs){try{memoryWs.onclose=null;memoryWs.close();}catch(e){}memoryWs=null;}
+}
+function connectTrafficWs(hp){
+  if(pageClosing||!hp)return;
+  if(trafficWs){try{trafficWs.onclose=null;trafficWs.close();}catch(e){}trafficWs=null;}
+  let ws;
+  try{ws=new WebSocket('ws://'+hp+'/traffic');}catch(e){return;}
+  trafficWs=ws;
+  ws.onopen=()=>{trafficRetry=2000;};
+  ws.onmessage=(ev)=>{
+    try{
+      const d=JSON.parse(ev.data);
+      const el=document.getElementById('gridTraffic');
+      el.textContent='↑ '+fmtBytes(d.up)+'/s · ↓ '+fmtBytes(d.down)+'/s';
+      el.setAttribute('title','累计流量: ↑ '+fmtBytes(d.upTotal)+' · ↓ '+fmtBytes(d.downTotal));
+    }catch(e){}
+  };
+  ws.onerror=()=>{try{ws.close();}catch(e){}};
+  ws.onclose=()=>{
+    if(trafficWs!==ws||pageClosing||ctrlHostPort!==hp)return;
+    trafficWs=null;
+    const wait=trafficRetry;
+    trafficRetry=Math.min(trafficRetry*2,15000);
+    trafficTimer=setTimeout(()=>connectTrafficWs(hp),wait);
+  };
+}
+function connectMemoryWs(hp){
+  if(pageClosing||!hp)return;
+  if(memoryWs){try{memoryWs.onclose=null;memoryWs.close();}catch(e){}memoryWs=null;}
+  let ws,frameIdx=0;
+  try{ws=new WebSocket('ws://'+hp+'/memory');}catch(e){return;}
+  memoryWs=ws;
+  ws.onopen=()=>{memoryRetry=2000;};
+  ws.onmessage=(ev)=>{
+    try{
+      const d=JSON.parse(ev.data);
+      frameIdx+=1;
+      const inuse=Number(d.inuse)||0;
+      // Compatibility: mortis/ctl emits inuse=0 on the very first frame
+      if(frameIdx===1&&inuse===0)return;
+      document.getElementById('gridMemory').textContent=fmtBytes(inuse);
+    }catch(e){}
+  };
+  ws.onerror=()=>{try{ws.close();}catch(e){}};
+  ws.onclose=()=>{
+    if(memoryWs!==ws||pageClosing||ctrlHostPort!==hp)return;
+    memoryWs=null;
+    const wait=memoryRetry;
+    memoryRetry=Math.min(memoryRetry*2,15000);
+    memoryTimer=setTimeout(()=>connectMemoryWs(hp),wait);
+  };
+}
+function ensureTelemetryWs(rawCtrl){
+  const hp=normalizeCtrlHostPort(rawCtrl);
+  if(!hp){
+    ctrlHostPort='';
+    closeTelemetryWs();
+    return;
+  }
+  if(hp===ctrlHostPort&&(trafficWs||trafficTimer)&&(memoryWs||memoryTimer))return;
+  ctrlHostPort=hp;
+  trafficRetry=2000;
+  memoryRetry=2000;
+  closeTelemetryWs();
+  connectTrafficWs(hp);
+  connectMemoryWs(hp);
+}
+window.addEventListener('beforeunload',()=>{pageClosing=true;closeTelemetryWs();});
+async function loadRaanaReport(){
+  const sumEl=document.getElementById('raanaSummary');
+  const durEl=document.getElementById('raanaDuration');
+  const detEl=document.getElementById('raanaDetails');
+  const detSumEl=document.getElementById('raanaDetailsSummary');
+  const listEl=document.getElementById('raanaList');
+  try{
+    const res=await fetch('/api/core/raana/report');
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    const r=await res.json();
+    const total=Number(r.total_proxies)||0;
+    const accepted=Number(r.accepted_proxies)||0;
+    const skipped=Array.isArray(r.skipped_proxies)?r.skipped_proxies:[];
+    const warnings=Array.isArray(r.warnings)?r.warnings:[];
+    const us=Number(r.parse_duration_us);
+    durEl.textContent=Number.isFinite(us)?((us/1000).toFixed(2)+' ms'):'--';
+    sumEl.className='muted';
+    while(listEl.firstChild)listEl.removeChild(listEl.firstChild);
+    if(skipped.length===0&&warnings.length===0){
+      sumEl.textContent='全部通过：'+accepted+' / '+total+' 个节点已装载';
+      sumEl.classList.add('diag-ok');
+      detEl.style.display='none';
+      detEl.open=false;
+    }else{
+      sumEl.textContent=accepted+' / '+total+' 已装载 · 跳过 '+skipped.length+' · 告警 '+warnings.length;
+      sumEl.classList.add('diag-warn');
+      detSumEl.textContent='查看跳过 ('+skipped.length+') / 告警 ('+warnings.length+') 明细';
+      for(const item of skipped){
+        const div=document.createElement('div');
+        div.className='diag-item';
+        const lineStr=(item&&item.line)?('L'+item.line+' '):'';
+        const nameStr=(item&&item.name)?String(item.name):'(unnamed)';
+        const typeStr=(item&&item.type)?(' ['+String(item.type)+']'):'';
+        const reasonStr=(item&&item.reason)?(': '+String(item.reason)):'';
+        div.textContent='跳过 '+lineStr+nameStr+typeStr+reasonStr;
+        listEl.appendChild(div);
+      }
+      for(const w of warnings){
+        const div=document.createElement('div');
+        div.className='diag-item';
+        div.textContent='告警: '+String(w);
+        listEl.appendChild(div);
+      }
+      detEl.style.display='block';
+    }
+  }catch(e){
+    durEl.textContent='--';
+    sumEl.className='muted';
+    sumEl.textContent='--';
+    detEl.style.display='none';
+  }
+}
+function shortDelayError(msg){
+  const prefix='An error occurred in the delay test: ';
+  let s=String(msg||'').trim();
+  if(s.startsWith(prefix))s=s.slice(prefix.length).trim();
+  if(s.length>72)s=s.slice(0,72)+'…';
+  return s;
+}
 function switchTab(id){
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
   document.getElementById('v-'+id).classList.add('active');
   document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===id));
   if(id==='nodes')loadProxies();
-  if(id==='config'){loadSubUrl();loadConfig();}
+  if(id==='config'){loadSubUrl();loadConfig();loadRaanaReport();}
   if(id==='settings')loadConfigs();
 }
 function renderSettings(){
@@ -323,10 +489,12 @@ async function refreshStatus(){
     document.getElementById('gridPort').textContent=(s.port||'-')+' / '+(s.controller||'-');
     document.getElementById('gridState').textContent=sysOn?'Running':'Ready';
     document.getElementById('cfgSummary').textContent='Mixed :'+(s.port||'-')+' · 控制 '+(s.controller||'-');
+    ensureTelemetryWs(s.controller||'');
   }catch(e){
     lastErr='offline';
     document.getElementById('dot').className='dot err';
     document.getElementById('gridState').textContent='Offline';
+    ensureTelemetryWs('');
   }
   try{
     const v=await (await fetch('/api/core/version')).json();
@@ -337,6 +505,7 @@ async function refreshStatus(){
     document.getElementById('verText').textContent='offline';
   }
   loadConfigs();
+  loadRaanaReport();
 }
 async function toggleProxy(){
   const res=await fetch('/api/sysproxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!sysOn})});
@@ -359,7 +528,7 @@ async function pullSubscribe(){
     if(res.ok){
       st.textContent='已更新 '+res.bytes+' B';
       toast('订阅拉取并重载成功');
-      await loadConfig();await loadProxies();await refreshStatus();
+      await loadConfig();await loadProxies();await refreshStatus();await loadRaanaReport();
     }else{
       st.textContent='失败: '+(res.error||'unknown');
       toast('拉取失败，原配置未改动');
@@ -373,7 +542,7 @@ async function loadConfig(){
 async function saveConfig(){
   const txt=document.getElementById('yamlBox').value;
   const res=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'text/plain; charset=utf-8'},body:txt});
-  if(res.ok){toast('配置已保存并重载');await refreshStatus();}
+  if(res.ok){toast('配置已保存并重载');await refreshStatus();await loadRaanaReport();}
   else toast('保存失败');
 }
 async function reloadCfg(){await loadConfig();await saveConfig();}
@@ -408,11 +577,30 @@ function renderNodes(){
   for(const n of all){
     const el=document.createElement('div');
     el.className='node'+(n===now?' sel':'');
+    const nameSpan=document.createElement('span');
+    nameSpan.textContent=n;
+    const badge=document.createElement('span');
     const hist=(proxyMap[n]&&proxyMap[n].history)||[];
     const d=hist.length?hist[hist.length-1].delay:null;
-    const cls=d===null?'':(d>0?' ok':' warn');
-    const dtxt=d===null?'未测速':(d>0?(d+' ms'):'超时');
-    el.innerHTML='<span>'+n+'</span><span class="badge'+cls+'">'+dtxt+'</span>';
+    const errMsg=nodeDelayErr[n]||'';
+    const isTimeout=errMsg&&(/timeout/i.test(errMsg)||errMsg.indexOf('504')>=0);
+    let cls='';
+    let dtxt='未测速';
+    if(d!==null&&d>0){
+      cls=' ok';
+      dtxt=d+' ms';
+    }else if(errMsg){
+      cls=' warn';
+      dtxt=isTimeout?'超时':'失败';
+      badge.setAttribute('title',errMsg);
+    }else if(d===0){
+      cls=' warn';
+      dtxt='超时';
+    }
+    badge.className='badge'+cls;
+    badge.textContent=dtxt;
+    el.appendChild(nameSpan);
+    el.appendChild(badge);
     el.onclick=async()=>{
       await fetch('/api/core/proxies/'+encodeURIComponent(activeGroup),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:n})});
       toast('已切换 '+activeGroup+' → '+n);
@@ -434,11 +622,46 @@ async function testGroupDelay(){
   const info=proxyMap[activeGroup];
   if(!info||!Array.isArray(info.all)||!info.all.length){toast('无待测速节点');return;}
   delayGen++;renderSettings();
-  toast('开始测速 '+info.all.length+' 个节点');
+  const targets=info.all.slice(0,12);
+  toast('开始测速 '+targets.length+' 个节点');
   const url=encodeURIComponent('http://www.gstatic.com/generate_204');
-  await Promise.all(info.all.slice(0,12).map(n=>fetch('/api/core/proxies/'+encodeURIComponent(n)+'/delay?timeout=5000&url='+url).catch(()=>{})));
+  let failCount=0,firstErr='';
+  await Promise.all(targets.map(async n=>{
+    try{
+      const res=await fetch('/api/core/proxies/'+encodeURIComponent(n)+'/delay?timeout=5000&url='+url);
+      if(res.ok){
+        delete nodeDelayErr[n];
+      }else{
+        let msg='HTTP '+res.status;
+        try{
+          const txt=await res.text();
+          if(txt){
+            try{
+              const j=JSON.parse(txt);
+              if(j&&j.message)msg=String(j.message);
+            }catch(_){
+              msg='HTTP '+res.status+': '+txt.slice(0,120);
+            }
+          }
+        }catch(_){}
+        nodeDelayErr[n]=msg;
+        failCount++;
+        if(!firstErr)firstErr=shortDelayError(msg);
+      }
+    }catch(e){
+      const msg=(e&&e.message)?String(e.message):'network error';
+      nodeDelayErr[n]=msg;
+      failCount++;
+      if(!firstErr)firstErr=shortDelayError(msg);
+    }
+  }));
   await loadProxies();
-  toast('测速完成');
+  if(failCount>0){
+    const summary=firstErr?('：'+firstErr):'';
+    toast('测速完成，'+failCount+' 个失败'+summary);
+  }else{
+    toast('测速完成');
+  }
 }
 refreshStatus();setInterval(refreshStatus,5000);
 </script>
