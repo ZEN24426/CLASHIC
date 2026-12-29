@@ -191,7 +191,12 @@ func renderProxyDelay(proxy: constant.Proxy, w: ResponseWriter, r: Request): Uni
     var delay: UInt16 = 0
     var testErr: Option<Exception> = None
     try {
-        delay = proxy.URLTest(ctx, url, expectedStatus)
+        let (d, e) = match (proxy) {
+            case p: adapter.Proxy => p.URLTestWithError(ctx, url, expectedStatus)
+            case _ => (proxy.URLTest(ctx, url, expectedStatus), None<Exception>)
+        }
+        delay = d
+        testErr = e
     } catch (e: Exception) {
         testErr = Some(e)
     }
@@ -214,15 +219,8 @@ func renderProxyDelay(proxy: constant.Proxy, w: ResponseWriter, r: Request): Uni
         if (testErr.isSome() && delay != UInt16(0)) {
             let detail = sanitizeDelayError(testErr.getOrThrow().message)
             renderJSON(w, r, newError(if (detail != "") { detail } else { "An error occurred in the delay test" }))
-        } else if (testErr.isSome()) {
-            let detail = sanitizeDelayError(testErr.getOrThrow().message)
-            if (detail != "") {
-                renderJSON(w, r, newError("An error occurred in the delay test: ${detail}"))
-            } else {
-                renderJSON(w, r, newError("An error occurred in the delay test"))
-            }
         } else {
-            renderJSON(w, r, newError("An error occurred in the delay test"))
+            renderJSON(w, r, newError(formatDelayErrorMessage(testErr)))
         }
         return
     }
@@ -230,6 +228,19 @@ func renderProxyDelay(proxy: constant.Proxy, w: ResponseWriter, r: Request): Uni
     let m = HashMap<String, Any>()
     m.add("delay", delay)
     renderJSON(w, r, m)
+}
+
+public func formatDelayErrorMessage(testErr: Option<Exception>): String {
+    match (testErr) {
+        case Some(e) =>
+            let detail = sanitizeDelayError(e.message)
+            if (detail != "") {
+                return "An error occurred in the delay test: ${detail}"
+            }
+            return "An error occurred in the delay test"
+        case None =>
+            return "An error occurred in the delay test"
+    }
 }
 
 public func sanitizeDelayError(raw: String): String {

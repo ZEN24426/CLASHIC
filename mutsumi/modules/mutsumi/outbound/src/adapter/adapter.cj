@@ -182,6 +182,13 @@ public class Proxy <: constant.Proxy {
     // URLTest get the delay for the specified URL
     // implements C.Proxy
     public func URLTest(ctx: context.Context, rawURL: String, expectedStatus: utils.IntRanges<UInt16>): UInt16 {
+        let (t, _) = URLTestWithError(ctx, rawURL, expectedStatus)
+        return t
+    }
+
+    // URLTestWithError returns this call's own (delay, testErr) without breaking C.Proxy.URLTest.
+    // Concurrent delay probes do not share mutable error state.
+    public func URLTestWithError(ctx: context.Context, rawURL: String, expectedStatus: utils.IntRanges<UInt16>): (UInt16, Option<Exception>) {
         var t: UInt16 = UInt16(0)
         var satisfied = false
         var testErr: Option<Exception> = None
@@ -274,7 +281,7 @@ public class Proxy <: constant.Proxy {
         if (state.history.Len() > defaultHistoriesNum) {
             let _ = state.history.Pop()
         }
-        return t
+        return (t, testErr)
     }
 
     // ==== 委托内部 adapter（对照 Go Proxy 内嵌 C.ProxyAdapter）====

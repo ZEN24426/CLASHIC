@@ -3,10 +3,25 @@ package mortis_ctl.hub
 import std.unittest.*
 import std.unittest.testmacro.*
 
-import mortis_ctl.hub.route.sanitizeDelayError
+import mortis_ctl.hub.route.{formatDelayErrorMessage, sanitizeDelayError}
 
 @Test
 class DelayErrorSanitizeTests {
+    @TestCase
+    func formatDelayErrorIncludesVerifyAndRedactsSecret() {
+        let msg = formatDelayErrorMessage(Some(Exception(
+            "tls: handshake failed: SSL_connect error=1 verify=18(self-signed certificate) secret=abc123"
+        )))
+        @Assert(msg.startsWith("An error occurred in the delay test: "))
+        @Assert(msg.contains("verify=18(self-signed certificate)"))
+        @Assert(!msg.contains("abc123"))
+        @Assert(msg.contains("secret=<redacted>"))
+
+        // Subsequent None call must stay clean (no cross-call pollution)
+        @Assert(formatDelayErrorMessage(None) == "An error occurred in the delay test")
+        // Empty exception message falls back cleanly
+        @Assert(formatDelayErrorMessage(Some(Exception("   \n\t"))) == "An error occurred in the delay test")
+    }
     @TestCase
     func emptyAndControlCharsSanitized() {
         @Assert(sanitizeDelayError("") == "")
