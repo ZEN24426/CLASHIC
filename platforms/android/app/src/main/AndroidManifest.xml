@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
+        android:name=".ClashicApplication"
         android:allowBackup="false"
         android:label="CLASHIC"
         android:supportsRtl="true"

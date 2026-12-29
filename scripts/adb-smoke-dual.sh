@@ -10,6 +10,7 @@ MODE="smoke" # "smoke" or "collect"
 APK_PATH=""
 SERIALS_ARG=""
 CONTROLLER_PORT="19090"
+CONTROLLER_PORT_EXPLICIT=0
 WAIT_SEC="5"
 OUT_ROOT=""
 
@@ -44,7 +45,7 @@ while [[ $# -gt 0 ]]; do
         --collect) MODE="collect"; shift ;;
         --serials) SERIALS_ARG="${2:-}"; shift 2 ;;
         --apk) APK_PATH="${2:-}"; shift 2 ;;
-        --controller-port) CONTROLLER_PORT="${2:-}"; shift 2 ;;
+        --controller-port) CONTROLLER_PORT="${2:-}"; CONTROLLER_PORT_EXPLICIT=1; shift 2 ;;
         --wait) WAIT_SEC="${2:-}"; shift 2 ;;
         --out-dir) OUT_ROOT="${2:-}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -74,7 +75,7 @@ else
         if [[ "$state" == "device" && -n "$ser" ]]; then
             SERIALS+=("$ser")
         fi
-    done < <(adb devices | tail -n +2)
+    done < <(adb devices | tr -d '\r' | tail -n +2)
 fi
 
 if [[ ${#SERIALS[@]} -eq 0 ]]; then
@@ -137,7 +138,30 @@ run_device_collect() {
 
     # Probe local controller via ephemeral host port forward
     local local_port=$((19100 + (RANDOM % 900)))
-    if adb -s "$ser" forward "tcp:${local_port}" "tcp:${CONTROLLER_PORT}" >/dev/null 2>&1; then
+    local target_port="$CONTROLLER_PORT"
+    if [[ "$CONTROLLER_PORT_EXPLICIT" -eq 0 ]]; then
+        local detected_port=""
+        detected_port="$(adb -s "$ser" shell "run-as ${APP_ID} cat files/last_startup_trace.log" 2>/dev/null \
+            | tr -d '\r' \
+            | sed -n 's/.*controller=127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' \
+            | tail -n 1 || true)"
+        if [[ -n "$detected_port" ]]; then
+            target_port="$detected_port"
+        else
+            local cand
+            for cand in 9090 19090; do
+                if adb -s "$ser" forward "tcp:${local_port}" "tcp:${cand}" >/dev/null 2>&1; then
+                    if curl -fsS --max-time 2 "http://127.0.0.1:${local_port}/version" >/dev/null 2>&1; then
+                        target_port="$cand"
+                        adb -s "$ser" forward --remove "tcp:${local_port}" >/dev/null 2>&1 || true
+                        break
+                    fi
+                    adb -s "$ser" forward --remove "tcp:${local_port}" >/dev/null 2>&1 || true
+                fi
+            done
+        fi
+    fi
+    if adb -s "$ser" forward "tcp:${local_port}" "tcp:${target_port}" >/dev/null 2>&1; then
         if curl -fsS --max-time 3 "http://127.0.0.1:${local_port}/version" > "$ddir/version.json" 2>/dev/null; then
             if command -v jq >/dev/null 2>&1; then
                 ver_summary="$(jq -r '"\(.version // "?")/raana:\(.raana // "?")/snap:\(.snapshot_schema_version // "-")/xhttp:\(.xhttp // "-")"' "$ddir/version.json" 2>/dev/null || echo "parse_err")"

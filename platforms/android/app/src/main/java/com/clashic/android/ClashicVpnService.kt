@@ -43,6 +43,11 @@ class ClashicVpnService : VpnService() {
     private var tunPfd: ParcelFileDescriptor? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        SystemCaBundle.ensureInstalled(applicationContext)
+    }
+
     private fun runWorker(taskName: String, block: () -> Unit) {
         if (worker.isShutdown) return
         val repo = ClashicCoreRepository.get(applicationContext)
@@ -161,6 +166,12 @@ class ClashicVpnService : VpnService() {
         val mixedPort = repo.mixedPort.value
 
         if (sessionId <= 0L) {
+            val caRes = SystemCaBundle.ensureInstalled(applicationContext)
+            if (caRes.ok) {
+                repo.trace("ca_bundle_ready certs=${caRes.certCount} cached=${caRes.cached}")
+            } else {
+                repo.trace("ca_bundle_error: ${caRes.error}", isError = true)
+            }
             repo.trace("调用 nativeCreate(homeDir=${filesDir.absolutePath}, libDir=$libDir)")
             sessionId = try {
                 ClashicNative.nativeCreate(filesDir.absolutePath, true)
@@ -361,6 +372,7 @@ class ClashicVpnService : VpnService() {
         isRunning = false
         repo.setStartingState(false)
         repo.setRunningState(false)
+        repo.setNotice("")
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
     }
 

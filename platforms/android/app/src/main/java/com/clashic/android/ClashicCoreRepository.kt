@@ -870,10 +870,12 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
                 val ok = refreshAllBlocking(reportErrors = isLast)
                 if (ok && groups.value.isNotEmpty()) {
                     lastError.value = ""
+                    setNotice("")
                     trace("控制面首次就绪 (${controllerAddr.value}): ${groups.value.size} 策略组")
                     return@execute
                 }
                 if (isLast) {
+                    setNotice("控制面同步超时 (${controllerAddr.value})，请检查核心日志")
                     trace("控制面重试结束仍未就绪 (${controllerAddr.value}): ${diagSummary.value}", isError = !ok)
                 }
             }
