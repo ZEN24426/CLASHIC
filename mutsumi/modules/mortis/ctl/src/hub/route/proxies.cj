@@ -212,7 +212,15 @@ func renderProxyDelay(proxy: constant.Proxy, w: ResponseWriter, r: Request): Uni
     if (testErr.isSome() || delay == UInt16(0)) {
         w.WriteHeader(503)
         if (testErr.isSome() && delay != UInt16(0)) {
-            renderJSON(w, r, newError(testErr.getOrThrow().message))
+            let detail = sanitizeDelayError(testErr.getOrThrow().message)
+            renderJSON(w, r, newError(if (detail != "") { detail } else { "An error occurred in the delay test" }))
+        } else if (testErr.isSome()) {
+            let detail = sanitizeDelayError(testErr.getOrThrow().message)
+            if (detail != "") {
+                renderJSON(w, r, newError("An error occurred in the delay test: ${detail}"))
+            } else {
+                renderJSON(w, r, newError("An error occurred in the delay test"))
+            }
         } else {
             renderJSON(w, r, newError("An error occurred in the delay test"))
         }
@@ -222,6 +230,89 @@ func renderProxyDelay(proxy: constant.Proxy, w: ResponseWriter, r: Request): Uni
     let m = HashMap<String, Any>()
     m.add("delay", delay)
     renderJSON(w, r, m)
+}
+
+public func sanitizeDelayError(raw: String): String {
+    let bytes = raw.toArray()
+    let cleaned = ArrayList<Byte>()
+    var lastSpace = true
+    for (b in bytes) {
+        if (b < 0x20u8 || b == 0x7fu8 || b == b' ') {
+            if (!lastSpace) {
+                cleaned.add(b' ')
+                lastSpace = true
+            }
+        } else {
+            cleaned.add(b)
+            lastSpace = false
+        }
+    }
+    while (cleaned.size > 0 && cleaned[cleaned.size - 1] == b' ') {
+        cleaned.remove(at: cleaned.size - 1)
+    }
+    if (cleaned.size == 0) {
+        return ""
+    }
+    var s = String.fromUtf8(cleaned.toArray())
+    // Redact common credential key=value snippets if an upstream error echoes them
+    for (key in ["password=", "secret=", "token=", "authorization="]) {
+        s = redactKeyValue(s, key)
+    }
+    let maxBytes: Int64 = 160
+    let outBytes = s.toArray()
+    if (outBytes.size <= maxBytes) {
+        return s
+    }
+    // Truncate on UTF-8 boundary (avoid cutting inside a multi-byte continuation byte)
+    var end = maxBytes
+    while (end > 0 && (outBytes[end] & 0xC0u8) == 0x80u8) {
+        end -= 1
+    }
+    if (end <= 0) {
+        return ""
+    }
+    return String.fromUtf8(outBytes[0..end])
+}
+
+func redactKeyValue(input: String, key: String): String {
+    let lower = input.toAsciiLower()
+    let keyBytes = key.toArray()
+    let lowerBytes = lower.toArray()
+    let inBytes = input.toArray()
+    var i: Int64 = 0
+    var changed = false
+    let out = ArrayList<Byte>()
+    while (i < inBytes.size) {
+        if (i + keyBytes.size <= lowerBytes.size) {
+            var matched = true
+            var j: Int64 = 0
+            while (j < keyBytes.size) {
+                if (lowerBytes[i + j] != keyBytes[j]) {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if (matched) {
+                changed = true
+                for (kb in inBytes[i..(i + keyBytes.size)]) {
+                    out.add(kb)
+                }
+                let red = "<redacted>".toArray()
+                for (rb in red) {
+                    out.add(rb)
+                }
+                i += keyBytes.size
+                while (i < inBytes.size && inBytes[i] != b' ' && inBytes[i] != b'&' && inBytes[i] != b';' && inBytes[i] != b',' && inBytes[i] != b'"' && inBytes[i] != b'\'') {
+                    i += 1
+                }
+                continue
+            }
+        }
+        out.add(inBytes[i])
+        i += 1
+    }
+    return if (changed) { String.fromUtf8(out.toArray()) } else { input }
 }
 
 func unfixedProxy(w: ResponseWriter, r: Request): Unit {
