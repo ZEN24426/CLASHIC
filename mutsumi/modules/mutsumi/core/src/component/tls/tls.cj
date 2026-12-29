@@ -20,12 +20,14 @@
 package mutsumi_core.component.tls
 
 import std.collection.{ArrayList, HashMap}
+import std.env.getVariable
 import std.sync.Mutex
 import std.time.DateTime
 
 import mutsumi_base.common.crypto.SHA256
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.netip
 import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, RelaySlabPool,
     TinySlabSize, SmallSlabSize, LargeSlabSize, RawSlab, CopyArrayToRaw, CopyRawToArray}
 
@@ -729,6 +731,7 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
 
     // 握手循环（isServer 区分 SSL_connect/SSL_accept）
     func handshake(isServer: Bool): Option<Exception> {
+        unsafe { ERR_clear_error() }
         while (true) {
             let rc = if (isServer) {
                 unsafe { SSL_accept(ssl) }
@@ -762,7 +765,7 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
                 }
                 continue
             }
-            return Some(tlsHandshakeError(err, isServer))
+            return Some(tlsHandshakeError(ssl, err, isServer))
         }
         // 不可达兜底
         return None
@@ -1148,10 +1151,15 @@ func buildClientCtxKey(config: TLSConfig, hasFpPin: Bool): String {
     } else {
         ""
     }
+    let envCaFile = if (verifyMode == "ncv" || verifyMode == "peer") {
+        getEnvSslCertFile()
+    } else {
+        ""
+    }
     let certHash = sha256Hex(config.CertificatePem)
     let keyHash = sha256Hex(config.KeyPem)
     let alpnKey = buildAlpnKey(config.NextProtos)
-    return "c|${verifyMode}|${config.MaxVersion}|${caHash}|${certHash}|${keyHash}|${alpnKey}"
+    return "c|${verifyMode}|${config.MaxVersion}|${caHash}|${envCaFile}|${certHash}|${keyHash}|${alpnKey}"
 }
 
 func buildServerCtxKey(config: TLSConfig): String {
@@ -1204,6 +1212,7 @@ func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<
             }
         }
         let _ = unsafe { SSL_CTX_set_default_verify_paths(ctx) }
+        let _ = loadEnvCaFile(ctx)
     } else if (config.InsecureSkipVerify) {
         unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, CPointer<Unit>()) }
     } else {
@@ -1216,6 +1225,7 @@ func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<
             }
         }
         let _ = unsafe { SSL_CTX_set_default_verify_paths(ctx) }
+        let _ = loadEnvCaFile(ctx)
     }
     // 客户端证书（mTLS）：对齐 ca.GetTLSConfig 的 Certificate/PrivateKey
     if (config.CertificatePem != "" || config.KeyPem != "") {
@@ -1304,8 +1314,9 @@ public func Client(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
         return (None, Some(Exception("tls: SSL_new failed")))
     }
 
-    // SNI + 校验主机名
-    if (config.ServerName != "") {
+    // SNI + 校验主机名 / IP SAN
+    let sniIp = extractIpLiteral(config.ServerName)
+    if (config.ServerName != "" && sniIp == "") {
         let sni = toCString(config.ServerName)
         try {
             let _ = unsafe { SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, sni) }
@@ -1314,20 +1325,45 @@ public func Client(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
         }
     }
     if (fpPin.isSome()) {
-        // 指纹模式不做 hostname 预校验（握手后按链验证）
+        // 指纹模式不做 hostname/IP 预校验（握手后按链验证）
     } else if (config.NameCertVerify != "") {
-        let host = toCString(config.NameCertVerify)
-        try {
-            let _ = unsafe { SSL_set1_host(ssl, host) }
-        } finally {
-            freeCString(host)
+        let verifyIp = extractIpLiteral(config.NameCertVerify)
+        if (verifyIp != "") {
+            let ipC = toCString(verifyIp)
+            try {
+                let param = unsafe { SSL_get0_param(ssl) }
+                if (!param.isNull()) {
+                    let _ = unsafe { X509_VERIFY_PARAM_set1_ip_asc(param, ipC) }
+                }
+            } finally {
+                freeCString(ipC)
+            }
+        } else {
+            let host = toCString(config.NameCertVerify)
+            try {
+                let _ = unsafe { SSL_set1_host(ssl, host) }
+            } finally {
+                freeCString(host)
+            }
         }
     } else if (config.ServerName != "" && !config.InsecureSkipVerify) {
-        let host = toCString(config.ServerName)
-        try {
-            let _ = unsafe { SSL_set1_host(ssl, host) }
-        } finally {
-            freeCString(host)
+        if (sniIp != "") {
+            let ipC = toCString(sniIp)
+            try {
+                let param = unsafe { SSL_get0_param(ssl) }
+                if (!param.isNull()) {
+                    let _ = unsafe { X509_VERIFY_PARAM_set1_ip_asc(param, ipC) }
+                }
+            } finally {
+                freeCString(ipC)
+            }
+        } else {
+            let host = toCString(config.ServerName)
+            try {
+                let _ = unsafe { SSL_set1_host(ssl, host) }
+            } finally {
+                freeCString(host)
+            }
         }
     }
 
@@ -1774,13 +1810,87 @@ func setServerAlpn(ctx: CPointer<Unit>): Unit {
 
 // ===== 错误包装 =====
 
-func tlsHandshakeError(err: Int32, isServer: Bool): Exception {
+func getEnvSslCertFile(): String {
+    match (getVariable("SSL_CERT_FILE")) {
+        case Some(v) => v.trimAscii()
+        case None => ""
+    }
+}
+
+// 显式按 SSL_CERT_FILE 加载根证书 bundle（不硬编码平台路径；静态内嵌 OpenSSL 场景避免
+// SSL_CTX_set_default_verify_paths 隐式路径失效）。
+func loadEnvCaFile(ctx: CPointer<Unit>): Int32 {
+    let caFile = getEnvSslCertFile()
+    if (caFile == "") {
+        return 0
+    }
+    let caFileC = toCString(caFile)
+    try {
+        return unsafe { SSL_CTX_load_verify_locations(ctx, caFileC, CString(CPointer<UInt8>())) }
+    } finally {
+        freeCString(caFileC)
+    }
+}
+
+func extractIpLiteral(raw: String): String {
+    var s = raw.trimAscii()
+    if (s == "") {
+        return ""
+    }
+    if (s.startsWith("[") && s.endsWith("]") && s.size > 2) {
+        s = s[1..(s.size - 1)]
+    }
+    if (netip.ParseAddr(s).isSome()) {
+        return s
+    }
+    return ""
+}
+
+func readOpenSslErrorString(code: UIntNative): String {
+    let bufSize: Int64 = 256
+    let slab = SmallSlabPool.Borrow()
+    try {
+        unsafe { ERR_error_string_n(code, slab.ptr, UIntNative(bufSize)) }
+        var n: Int64 = 0
+        while (n < bufSize - 1) {
+            let b = unsafe { slab.ptr.read(n) }
+            if (b == 0u8) {
+                break
+            }
+            n += 1
+        }
+        if (n <= 0) {
+            return ""
+        }
+        let out = Array<Byte>(n, repeat: 0u8)
+        CopyRawToArray(slab.ptr, out, 0, n)
+        return String.fromUtf8(out)
+    } finally {
+        SmallSlabPool.Release(slab)
+    }
+}
+
+func tlsHandshakeError(ssl: CPointer<Unit>, err: Int32, isServer: Bool): Exception {
     let verb = if (isServer) {
         "SSL_accept"
     } else {
         "SSL_connect"
     }
-    return Exception("tls: handshake failed: ${verb} error=${err}")
+    var msg = "tls: handshake failed: ${verb} error=${err}"
+    let verifyCode = unsafe { SSL_get_verify_result(ssl) }
+    if (verifyCode != 0) {
+        let vStrPtr = unsafe { X509_verify_cert_error_string(verifyCode) }
+        let vStr = if (!vStrPtr.isNull()) { vStrPtr.toString() } else { "unknown" }
+        msg += " verify=${verifyCode}(${vStr})"
+    }
+    let sslErr = unsafe { ERR_get_error() }
+    if (sslErr != 0) {
+        let eStr = readOpenSslErrorString(sslErr)
+        if (eStr != "") {
+            msg += " err=${eStr}"
+        }
+    }
+    return Exception(msg)
 }
 
 func tlsReadError(err: Int32): Exception {

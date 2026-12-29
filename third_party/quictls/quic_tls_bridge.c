@@ -3,8 +3,14 @@
 #include <openssl/ssl.h>
 #include <openssl/core_dispatch.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
 
 #ifdef _WIN32
 #define QH_TLS_API __declspec(dllexport)
@@ -113,6 +119,23 @@ static const OSSL_DISPATCH qtdis[] = {
     { 0, NULL }
 };
 
+static int qh_is_ip_literal(const char *raw, char *out, size_t out_cap) {
+    if (!raw || !*raw || out_cap == 0) return 0;
+    size_t n = strlen(raw);
+    const char *start = raw;
+    if (n > 2 && raw[0] == '[' && raw[n - 1] == ']') {
+        start = raw + 1;
+        n -= 2;
+    }
+    if (n == 0 || n >= out_cap) return 0;
+    memcpy(out, start, n);
+    out[n] = '\0';
+    unsigned char buf[16];
+    if (inet_pton(AF_INET, out, buf) == 1) return 1;
+    if (inet_pton(AF_INET6, out, buf) == 1) return 1;
+    return 0;
+}
+
 QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, int verify) {
     qh_tls *t = (qh_tls *)calloc(1, sizeof(*t));
     if (!t) return NULL;
@@ -126,6 +149,10 @@ QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, in
     if (verify) {
         SSL_CTX_set_verify(t->ctx, SSL_VERIFY_PEER, NULL);
         SSL_CTX_set_default_verify_paths(t->ctx);
+        const char *ca_file = getenv("SSL_CERT_FILE");
+        if (ca_file && *ca_file) {
+            (void)SSL_CTX_load_verify_locations(t->ctx, ca_file, NULL);
+        }
     } else {
         SSL_CTX_set_verify(t->ctx, SSL_VERIFY_NONE, NULL);
     }
@@ -133,8 +160,16 @@ QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, in
     if (!t->ssl) { SSL_CTX_free(t->ctx); free(t); return NULL; }
     SSL_set_connect_state(t->ssl);
     if (server_name && *server_name) {
-        SSL_set_tlsext_host_name(t->ssl, server_name);
-        if (verify) SSL_set1_host(t->ssl, server_name);
+        char clean_ip[128];
+        if (qh_is_ip_literal(server_name, clean_ip, sizeof(clean_ip))) {
+            if (verify) {
+                X509_VERIFY_PARAM *param = SSL_get0_param(t->ssl);
+                if (param) (void)X509_VERIFY_PARAM_set1_ip_asc(param, clean_ip);
+            }
+        } else {
+            SSL_set_tlsext_host_name(t->ssl, server_name);
+            if (verify) SSL_set1_host(t->ssl, server_name);
+        }
     }
     if (alpn && *alpn) {
         unsigned char wire[256];

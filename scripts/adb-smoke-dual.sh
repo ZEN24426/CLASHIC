@@ -140,11 +140,17 @@ run_device_collect() {
     local local_port=$((19100 + (RANDOM % 900)))
     local target_port="$CONTROLLER_PORT"
     if [[ "$CONTROLLER_PORT_EXPLICIT" -eq 0 ]]; then
+        local trace_out=""
         local detected_port=""
-        detected_port="$(adb -s "$ser" shell "run-as ${APP_ID} cat files/last_startup_trace.log" 2>/dev/null \
-            | tr -d '\r' \
-            | sed -n 's/.*controller=127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' \
+        trace_out="$(adb -s "$ser" shell "run-as ${APP_ID} cat files/last_startup_trace.log" 2>/dev/null | tr -d '\r' || true)"
+        detected_port="$(printf '%s\n' "$trace_out" \
+            | sed -n 's/.*控制面首次就绪 (127\.0\.0\.1:\([0-9][0-9]*\)).*/\1/p' \
             | tail -n 1 || true)"
+        if [[ -z "$detected_port" ]]; then
+            detected_port="$(printf '%s\n' "$trace_out" \
+                | sed -n 's/.*controller=127\.0\.0\.1:\([0-9][0-9]*\).*/\1/p' \
+                | tail -n 1 || true)"
+        fi
         if [[ -n "$detected_port" ]]; then
             target_port="$detected_port"
         else

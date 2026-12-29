@@ -60,7 +60,31 @@ foreign func SSL_CTX_set_alpn_select_cb(ctx: CPointer<Unit>,
 foreign func SSL_CTX_set_default_verify_paths(ctx: CPointer<Unit>): Int32
 
 @C
+foreign func SSL_CTX_load_verify_locations(ctx: CPointer<Unit>, caFile: CString, caPath: CString): Int32
+
+@C
 foreign func SSL_CTX_get_cert_store(ctx: CPointer<Unit>): CPointer<Unit>
+
+@C
+foreign func SSL_get0_param(ssl: CPointer<Unit>): CPointer<Unit>
+
+@C
+foreign func X509_VERIFY_PARAM_set1_ip_asc(param: CPointer<Unit>, ipasc: CString): Int32
+
+@C
+foreign func SSL_get_verify_result(ssl: CPointer<Unit>): IntNative
+
+@C
+foreign func X509_verify_cert_error_string(n: IntNative): CString
+
+@C
+foreign func ERR_clear_error(): Unit
+
+@C
+foreign func ERR_get_error(): UIntNative
+
+@C
+foreign func ERR_error_string_n(e: UIntNative, buf: CPointer<UInt8>, len: UIntNative): Unit
 
 @C
 foreign func SSL_CTX_use_certificate(ctx: CPointer<Unit>, cert: CPointer<Unit>): Int32
