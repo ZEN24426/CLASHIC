@@ -319,3 +319,42 @@ class TlsSlabConnTests {
         @Assert(RelaySlabPool.Live() == relay0)
     }
 }
+
+@Test
+class TlsIpSanAndEnvCaTests {
+    @TestCase
+    func extractIpLiteralHandlesV4V6BracketsAndDomains() {
+        @Assert(extractIpLiteral("127.0.0.1") == "127.0.0.1")
+        @Assert(extractIpLiteral("223.5.5.5") == "223.5.5.5")
+        @Assert(extractIpLiteral("::1") == "::1")
+        @Assert(extractIpLiteral("[::1]") == "::1")
+        @Assert(extractIpLiteral("[2001:db8::1]") == "2001:db8::1")
+        @Assert(extractIpLiteral("www.baidu.com") == "")
+        @Assert(extractIpLiteral("") == "")
+        @Assert(extractIpLiteral("[127.0.0.1") == "")
+        @Assert(extractIpLiteral("  223.5.5.5  ") == "223.5.5.5")
+    }
+
+    @TestCase
+    func buildClientCtxAndLoadEnvCaSafeWhenUnsetOrMissing() {
+        let cfg = TLSConfig()
+        cfg.ServerName = "223.5.5.5"
+        let (ctx, err) = buildClientCtx(cfg, false)
+        @Assert(err.isNone())
+        @Assert(!ctx.isNull())
+        try {
+            let caC = toCString("/nonexistent/clashic_missing_ca_bundle.pem")
+            try {
+                let rc = unsafe { SSL_CTX_load_verify_locations(ctx, caC, CString(CPointer<UInt8>())) }
+                @Assert(rc != 1)
+            } finally {
+                freeCString(caC)
+            }
+            let _ = loadEnvCaFile(ctx)
+        } finally {
+            unsafe { SSL_CTX_free(ctx) }
+        }
+        let k = buildClientCtxKey(cfg, false)
+        @Assert(k.startsWith("c|peer|"))
+    }
+}

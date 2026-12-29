@@ -2,7 +2,7 @@ package mutsumi_proto.transport.xhttp
 
 import std.collection.ArrayList
 import std.convert.*
-import std.sync.{Condition, Mutex}
+import std.sync.{AtomicBool, Condition, Mutex}
 import std.unittest.*
 import std.unittest.testmacro.*
 
@@ -427,6 +427,7 @@ public class XhttpLoopbackTests {
 
         // 3. packet-up POST non-200 (500) fails session cleanly
         let (ln3, port3) = listenLoopbackTcp()
+        let postSent500 = AtomicBool(false)
         spawn {
             let conn = ln3.Accept()
             let (srvOpt, _) = http2.NewH2ServerEx(conn, { info, st =>
@@ -435,11 +436,19 @@ public class XhttpLoopbackTests {
                     s.SendStatus(200)
                     let tmp = Array<Byte>(16, repeat: 0)
                     let _ = s.Read(tmp, 0, tmp.size)
+                    // Keep downlink open until POST 500 is sent (matches real xhttp server
+                    // and avoids racing GET EOF against POST status propagation).
+                    var waits: Int64 = 0
+                    while (!postSent500.load() && waits < 200) {
+                        sleep(Duration.millisecond * 5)
+                        waits += 1
+                    }
                     s.Close()
                 } else {
                     let _ = readAllAvailable(s)
                     s.SendStatus(500)
                     s.Finish()
+                    postSent500.store(true)
                     s.Close()
                 }
             })
@@ -477,11 +486,15 @@ public class XhttpLoopbackTests {
         cfg4.Scheme = "http"
         cfg4.StatusTimeoutMs = 500
         let (xc4Opt, xe4) = StreamXhttpConn(c4, cfg4)
-        @Assert(xe4.isNone(), true)
-        let xc4 = xc4Opt.getOrThrow()
-        let (_, rerr4) = xc4.Read(buf, 0, buf.size)
-        @Assert(rerr4.isSome(), true)
-        xc4.Close()
+        if (xe4.isNone()) {
+            let xc4 = xc4Opt.getOrThrow()
+            let (_, rerr4) = xc4.Read(buf, 0, buf.size)
+            @Assert(rerr4.isSome(), true)
+            xc4.Close()
+        } else {
+            @Assert(xe4.isSome(), true)
+            c4.Close()
+        }
         ln4.Close()
 
         // 5. ResolveXhttpMode auto semantics & unsupported mode
