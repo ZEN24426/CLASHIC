@@ -7,7 +7,7 @@ package clashiccore
 
 import std.collection.{ArrayList, HashMap}
 import std.fs
-import std.sync.Mutex
+import std.sync.{AtomicBool, Mutex}
 
 import mutsumi_base.common.context
 import mutsumi_base.common.io
@@ -15,6 +15,7 @@ import mutsumi_schema.common.json
 import mutsumi_base.common.net as mnet
 import mutsumi_base.common.observable
 import mutsumi_base.common.utils
+import mutsumi_base.common.signal
 import mortis_ctl.config
 import mutsumi_contract.constant
 import mortis_ctl.hub.route
@@ -35,6 +36,13 @@ var running = false
 var testURL = "https://www.gstatic.com/generate_204"
 let writeMux = Mutex()
 var logSub: Option<observable.Subscription<log.Event>> = None
+
+// KernelBox lets the standalone startup task publish its KernelInstance to the
+// signal-wait task (spawn cannot capture a mutable local var, so it is boxed here).
+class KernelBox {
+    let mux = Mutex()
+    var k: Option<KernelInstance> = None
+}
 
 main(args: Array<String>): Unit {
     if (args.size >= 2 && args[0] == "--standalone") {
@@ -57,60 +65,119 @@ main(args: Array<String>): Unit {
 }
 
 func runStandalone(configPath: String): Unit {
-    let raw = try {
-        fs.File.readFrom(configPath)
-    } catch (e: Exception) {
-        println("clashic-core: read config ${configPath} failed: ${e.message}")
-        return
+    // The mutsumi signal module only receives a process-directed SIGINT/SIGTERM when a task is
+    // parked in sigtimedwait ON THE THREAD-GROUP LEADER. signal_unix.cj's header (and the probes
+    // it cites) shows that once the Cangjie main task hits ANY yield point (file IO, kernel start,
+    // sleep) it migrates off the leader and cannot deterministically get back, so a wait loop that
+    // runs after the heavy startup would park on a non-leader thread and miss every signal (measured:
+    // SIGTERM/SIGINT discarded, process hangs). Fix: arm the mask as the very first action (main task
+    // still on the leader), run ALL blocking startup work in a spawned task that publishes its result
+    // through these shared cells, and keep the main task from yielding until it parks in the wait loop.
+    // Ignore() adds the process-wide SIG_IGN guard so a stray delivery to a non-leader thread is
+    // dropped instead of SIG_DFL-killing the core.
+    let sigSet = signal.SignalSet([signal.SIGINT, signal.SIGTERM])
+    let armed = sigSet.valid && sigSet.Block()
+    if (armed) {
+        sigSet.Ignore()
     }
-    let cleanRaw = if (raw.size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
-        raw[3..raw.size]
-    } else {
-        raw
+    let stBox = KernelBox()
+    let stFailed = AtomicBool(false)
+    spawn {
+        var readOk = false
+        var raw = Array<Byte>(0, repeat: 0)
+        try {
+            raw = fs.File.readFrom(configPath)
+            readOk = true
+        } catch (e: Exception) {
+            println("clashic-core: read config ${configPath} failed: ${e.message}")
+        }
+        if (readOk) {
+            let cleanRaw = if (raw.size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+                raw[3..raw.size]
+            } else {
+                raw
+            }
+            let text = String.fromUtf8(cleanRaw)
+            let dir = fs.Path(configPath).parent.toString()
+            let home = if (dir.size > 0) { dir } else { "." }
+            let k = KernelInstance(home, hardenSandbox: true)
+            let policy = GatePolicy(onDevice: false, forceTunDisable: true)
+            let opts = StartOptions(forceTunDisable: true)
+            let receipt = k.start(text, policy, options: opts)
+            if (!receipt.Ok) {
+                println("clashic-core: start failed: ${receipt.Error}")
+                stFailed.store(true)
+            } else {
+                // Standalone desktop mode uses local external-controller as its control plane.
+                // EmbedController forces route.SetEmbedMode(true) (which returns 405 on
+                // PATCH/PUT /configs), so reopen the controller router with embedMode=false.
+                try {
+                    let (parsedCfg, perr) = config.Parse(cleanRaw)
+                    if (perr.isNone()) {
+                        if (let Some(cfg) <- parsedCfg) {
+                            let rc = route.Config()
+                            rc.Addr = cfg.Controller.ExternalController
+                            rc.TLSAddr = cfg.Controller.ExternalControllerTLS
+                            rc.UnixAddr = cfg.Controller.ExternalControllerUnix
+                            rc.PipeAddr = cfg.Controller.ExternalControllerPipe
+                            rc.RoutingMark = cfg.Controller.ExternalControllerRoutingMark
+                            rc.Secret = cfg.Controller.Secret
+                            rc.Certificate = cfg.TLS.Certificate
+                            rc.PrivateKey = cfg.TLS.PrivateKey
+                            rc.ClientAuthType = cfg.TLS.ClientAuthType
+                            rc.ClientAuthCert = cfg.TLS.ClientAuthCert
+                            rc.EchKey = cfg.TLS.EchKey
+                            rc.DohServer = cfg.Controller.ExternalDohServer
+                            rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
+                            rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
+                            rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
+                            route.SetEmbedMode(false)
+                            route.ReCreateServer(rc)
+                        }
+                    }
+                } catch (_: Exception) {}
+                stBox.mux.lock()
+                stBox.k = Some(k)
+                stBox.mux.unlock()
+                println("clashic-core: standalone started config=${configPath}")
+            }
+        } else {
+            stFailed.store(true)
+        }
     }
-    let text = String.fromUtf8(cleanRaw)
-    let dir = fs.Path(configPath).parent.toString()
-    let home = if (dir.size > 0) { dir } else { "." }
-    let k = KernelInstance(home, hardenSandbox: true)
-    let policy = GatePolicy(onDevice: false, forceTunDisable: true)
-    let opts = StartOptions(forceTunDisable: true)
-    let receipt = k.start(text, policy, options: opts)
-    if (!receipt.Ok) {
-        println("clashic-core: start failed: ${receipt.Error}")
-        return
-    }
-    // Standalone desktop mode uses local external-controller as its control plane.
-    // EmbedController forces route.SetEmbedMode(true) (which returns 405 on
-    // PATCH/PUT /configs), so reopen the controller router with embedMode=false.
-    try {
-        let (parsedCfg, perr) = config.Parse(cleanRaw)
-        if (perr.isNone()) {
-            if (let Some(cfg) <- parsedCfg) {
-                let rc = route.Config()
-                rc.Addr = cfg.Controller.ExternalController
-                rc.TLSAddr = cfg.Controller.ExternalControllerTLS
-                rc.UnixAddr = cfg.Controller.ExternalControllerUnix
-                rc.PipeAddr = cfg.Controller.ExternalControllerPipe
-                rc.RoutingMark = cfg.Controller.ExternalControllerRoutingMark
-                rc.Secret = cfg.Controller.Secret
-                rc.Certificate = cfg.TLS.Certificate
-                rc.PrivateKey = cfg.TLS.PrivateKey
-                rc.ClientAuthType = cfg.TLS.ClientAuthType
-                rc.ClientAuthCert = cfg.TLS.ClientAuthCert
-                rc.EchKey = cfg.TLS.EchKey
-                rc.DohServer = cfg.Controller.ExternalDohServer
-                rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
-                rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
-                rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
-                route.SetEmbedMode(false)
-                route.ReCreateServer(rc)
+    // Main task: park on the leader in ~1s slices; nothing here yields between slices so the
+    // wait position stays on the thread-group leader.
+    var shutdown = false
+    while (!shutdown) {
+        if (armed) {
+            match (sigSet.Wait(timeoutNs: 1000000000)) {
+                case Some(sig) =>
+                    if (sig == signal.SIGINT || sig == signal.SIGTERM) {
+                        println("clashic-core: signal=${sig} received, shutting down...")
+                        shutdown = true
+                    }
+                case None =>
+                    if (stFailed.load()) {
+                        shutdown = true
+                    }
+            }
+        } else {
+            sleep(Duration.second)
+            if (stFailed.load()) {
+                shutdown = true
             }
         }
-    } catch (_: Exception) {}
-    println("clashic-core: standalone started config=${configPath}")
-    while (true) {
-        sleep(Duration.second * 60)
     }
+    stBox.mux.lock()
+    let kOpt = stBox.k
+    stBox.mux.unlock()
+    if (let Some(k) <- kOpt) {
+        let sr = k.stop(timeoutMs: 5000)
+        if (!sr.Ok) {
+            println("clashic-core: standalone stop unverified: ${sr.Error}")
+        }
+    }
+    println("clashic-core: standalone stopped gracefully")
 }
 
 func loop(conn: mnet.Conn): Unit {
