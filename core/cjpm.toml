@@ -2,7 +2,7 @@
 cjc-version = "1.2.1"
 name = "clashiccore"
 description = "CLASHIC core host (Unix socket / TCP JSON IPC or --standalone) over the mutsumi kernel"
-version = "0.1.0"
+version = "2.0.0"
 output-type = "executable"
 
 [dependencies]

@@ -917,12 +917,16 @@ public func VersionPayloadMap(): HashMap<String, Any> {
     m.add("version", constant.Version)
     m.add("raana", raana_clash.RAANA_CLASH_VERSION)
     m.add("snapshot_schema_version", raana_clash.IR_SNAPSHOT_SCHEMA_VERSION)
-    m.add("xhttp", true)
+    m.add("xhttp", constant.FeatureXhttp)
+    m.add("build_time", constant.BuildTime)
+    m.add("build_commit", constant.BuildCommit)
+    m.add("host_version", constant.HostVersion)
     let comps = HashMap<String, Any>()
     comps.add("mutsumi", statistic.MUTSUMI_VERSION)
     comps.add("mortis", MORTIS_VERSION)
     comps.add("raana_pal", raana_pal.RAANA_PAL_VERSION)
     comps.add("raana_clash", raana_clash.RAANA_CLASH_VERSION)
+    comps.add("clashic_core", constant.HostVersion)
     m.add("components", comps)
     return m
 }

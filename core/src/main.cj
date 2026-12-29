@@ -6,6 +6,7 @@ package clashiccore
 // CLASHIC/docs/nova/socket-doc.md 与 app/research/ohclash/native/core/method.go。
 
 import std.collection.{ArrayList, HashMap}
+import std.env
 import std.fs
 import std.sync.{AtomicBool, Mutex}
 
@@ -26,6 +27,8 @@ import mutsumi_outbound.adapter.outboundgroup
 import clashic_adapter.kernel.{GatePolicy, KernelInstance, StartOptions}
 
 let maxFrame: Int64 = 64 * 1024 * 1024
+// CLASHIC_CORE_VERSION：宿主内核版本单一真源，须与 core/cjpm.toml、adapter/cjpm.toml 的 [package] version 对齐。
+let CLASHIC_CORE_VERSION: String = "2.0.0"
 let hostPolicy = GatePolicy(onDevice: false)
 var homeDir = ""
 var cfgOpt: Option<config.Config> = None
@@ -45,6 +48,23 @@ class KernelBox {
 }
 
 main(args: Array<String>): Unit {
+    // 在任何 startup 前把宿主版本与可选构建元数据注入 constant 单一真源，
+    // 让 REST /version 与后续所有读取点同源。构建元数据可由环境变量覆盖，
+    // 特性开关仅在显式设为 0/false 时关闭，否则保持默认开启。
+    var commit = ""
+    var btime = ""
+    if (let Some(v) <- env.getVariable("CLASHIC_BUILD_COMMIT")) {
+        commit = v
+    }
+    if (let Some(v) <- env.getVariable("CLASHIC_BUILD_TIME")) {
+        btime = v
+    }
+    constant.SetHostBuildInfo(CLASHIC_CORE_VERSION, buildTime: btime, buildCommit: commit)
+    if (let Some(v) <- env.getVariable("CLASHIC_FEATURE_XHTTP")) {
+        if (v == "0" || v == "false") {
+            constant.SetFeatureXhttp(false)
+        }
+    }
     if (args.size >= 2 && args[0] == "--standalone") {
         runStandalone(args[1])
         return
