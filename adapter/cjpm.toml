@@ -13,13 +13,15 @@ release = ""
 
 [dependencies]
 # <<<CLASHIC-KERNEL-BEGIN>>> 本块由 scripts/sync-deps.sh 按 adapter/kernel.path 生成，勿手改
-mortis_ctl = { path = "/home/zen/MiaoMeng/mutsumi/modules/mortis_ctl" }
-mutsumi_base = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_base" }
-mutsumi_contract = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_contract" }
-mutsumi_core = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_core" }
-mutsumi_inbound = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_inbound" }
-mutsumi_log = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_log" }
-mutsumi_outbound = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_outbound" }
-mutsumi_proto = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_proto" }
-mutsumi_schema = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_schema" }
+mortis_ctl = { path = "../mutsumi/modules/mortis/ctl" }
+mutsumi_base = { path = "../mutsumi/modules/mutsumi/base" }
+mutsumi_contract = { path = "../mutsumi/modules/mutsumi/contract" }
+mutsumi_core = { path = "../mutsumi/modules/mutsumi/core" }
+mutsumi_inbound = { path = "../mutsumi/modules/mutsumi/inbound" }
+mutsumi_log = { path = "../mutsumi/modules/mutsumi/log" }
+mutsumi_outbound = { path = "../mutsumi/modules/mutsumi/outbound" }
+mutsumi_proto = { path = "../mutsumi/modules/mutsumi/proto" }
+mutsumi_schema = { path = "../mutsumi/modules/mutsumi/schema" }
+raana_clash = { path = "../mutsumi/modules/raana/clash" }
+raana_pal = { path = "../mutsumi/modules/raana/pal" }
 # <<<CLASHIC-KERNEL-END>>>
