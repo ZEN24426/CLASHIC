@@ -10,7 +10,6 @@ package mutsumi_core.tunnel.statistic
 //   - TrackerInfo 的原子字段直接暴露 AtomicInt64。
 
 import std.collection.ArrayList
-import std.fs
 import std.sync.AtomicInt64
 import std.time.DateTime
 
@@ -80,6 +79,9 @@ public class Manager {
     let uploadTotal: AtomicInt64 = atomic.NewInt64(0)
     let downloadTotal: AtomicInt64 = atomic.NewInt64(0)
     var mem: UInt64 = 0
+    // oslimit 惰性缓存：进程物理/容器上限几乎恒定，启动后只算一次，避免每秒重复开 /proc 与 /sys。
+    var memLimit: UInt64 = 0
+    var memLimitReady: Bool = false
 
     public init() {
     }
@@ -123,6 +125,15 @@ public class Manager {
         return mem
     }
 
+    // MemoryLimit：进程可用内存上限（字节），供 REST /memory 与 IPC getMemory 共享同一口径。
+    public func MemoryLimit(): UInt64 {
+        if (!memLimitReady) {
+            memLimit = memory.GetOsMemoryLimit()
+            memLimitReady = true
+        }
+        return memLimit
+    }
+
     public func MakeSnapshot(): Snapshot {
         let list = ArrayList<TrackerInfo>()
         Range({ c: Tracker =>
@@ -142,12 +153,10 @@ public class Manager {
     }
 
     func updateMemory(): Unit {
-        // /proc/self/stat 即本进程（std 无 getpid）
-        match (getSelfMemoryInfo()) {
-            case Some(stat) =>
-                mem = stat.RSS
-            case None =>
-                ()
+        // 优先 /proc/self/status VmRSS（kB，免疫 4KB/16KB 页差异），缺失回退 statm，均失败则保留旧值。
+        let rss = memory.GetSelfRssBytes()
+        if (rss > 0) {
+            mem = rss
         }
     }
 
@@ -158,43 +167,6 @@ public class Manager {
             downloadBlip.store(downloadTemp.swap(0))
         }
     }
-}
-
-// getSelfMemoryInfo：读 /proc/self/statm（std 无 getpid，
-// Linux /proc/self 恒指向当前进程）。
-func getSelfMemoryInfo(): Option<memory.MemoryInfoStat> {
-    let bytes: Array<Byte>
-    try {
-        bytes = fs.File.readFrom("/proc/self/statm")
-    } catch (e: Exception) {
-        return None
-    }
-    let fields = String.fromUtf8(bytes).split(" ")
-    if (fields.size < 2) {
-        return None
-    }
-    var vms: UInt64 = 0
-    var rss: UInt64 = 0
-    for (i in 0..2) {
-        var v: UInt64 = 0
-        var ok = true
-        for (c in fields[i].toArray()) {
-            if (c < 48 || c > 57) {
-                ok = false
-                break
-            }
-            v = v * 10 + UInt64(c - 48)
-        }
-        if (!ok) {
-            return None
-        }
-        if (i == 0) {
-            vms = v
-        } else {
-            rss = v
-        }
-    }
-    return Some(memory.MemoryInfoStat(rss * 4096, vms * 4096))
 }
 
 // TrafficAcc：连接内累加、到阈值再推全局。

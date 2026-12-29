@@ -786,7 +786,7 @@ func memoryHandler(w: ResponseWriter, req: Request): Unit {
             inuse = 0
             first = false
         }
-        let data = json.Marshal(MemoryUsage(inuse, 0))
+        let data = json.Marshal(MemoryUsage(inuse, t.MemoryLimit()))
         let err = if (wsConn.isNone()) {
             w.WriteString(data)
             w.Flush()

@@ -412,7 +412,7 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
         case "getMemory" =>
             let out = HashMap<String, Any>()
             out.add("inuse", Int64(statistic.DefaultManager.Memory()))
-            out.add("oslimit", Int64(0))
+            out.add("oslimit", Int64(statistic.DefaultManager.MemoryLimit()))
             return (out, "", "")
         case "startLog" =>
             if (logSub.isNone()) {
