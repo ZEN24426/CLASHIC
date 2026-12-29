@@ -282,7 +282,7 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
             if (re.isSome()) {
                 return (json.Null, "core_error", re.getOrThrow().message)
             }
-            let (_, err) = config.UnmarshalRawConfig(buf)
+            let (_, err) = config.Parse(buf)
             if (err.isSome()) {
                 return (json.Null, "core_error", err.getOrThrow().message)
             }
@@ -397,7 +397,7 @@ func setupConfig(args: HashMap<String, Any>): String {
         // 再退到内建默认配置让 listeners 可继续服务，result 串原样回错误。
         let msg = perr.getOrThrow().message
         log.Errorln("config apply failed, falling back to the built-in default - no proxies will be available: ${msg}")
-        let (fallback, ferr) = config.ParseRawConfig(config.DefaultRawConfig())
+        let (fallback, ferr) = config.Parse("{}".toArray())
         if (ferr.isSome()) {
             return msg
         }

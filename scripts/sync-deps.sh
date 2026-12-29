@@ -1,19 +1,22 @@
 #!/bin/sh
 # 按唯一真值源 adapter/kernel.path 重新生成各 cjpm.toml 的内核依赖块与链接块。
 #
-# 合入 perf/wave3 后的操作：改 adapter/kernel.path 一行（或同行前缀赋 CLASHIC_KERNEL_ROOT），
-# 跑本脚本，然后必须复跑 scripts/verify-bridge.sh 与 docs/mutsumi-ohos-gaps.md §1.1/§2.1 的文件:行锚点
-# ——文档里结论钉在 v1.0.0 上，切指需复核。
+# 支持 v2 嵌套模块布局（mutsumi/modules/{mortis/ctl,mutsumi/*,raana/*}）以及
+# 兼容旧扁平布局（modules/mutsumi_core）。
+# 默认不覆写旧 OHOS 壳 native/cjpm.toml（cjc-version = "1.0.6"）；如需同步传 SYNC_LEGACY_NATIVE=1。
 #
-#   --check   只校验现盘与真值源是否一致，不写文件（构建脚本据此拒绝带旧指向编译）
+#   --check   只校验现盘与真值源是否一致，不写文件
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-KERNEL=${CLASHIC_KERNEL_ROOT:-$(grep -v '^[[:space:]]*#' "$ROOT/adapter/kernel.path" | grep -v '^[[:space:]]*$' | head -1)}
+RAW_KERNEL=${CLASHIC_KERNEL_ROOT:-$(grep -v '^[[:space:]]*#' "$ROOT/adapter/kernel.path" | grep -v '^[[:space:]]*$' | head -1)}
+case "$RAW_KERNEL" in
+  /*) KERNEL="$RAW_KERNEL" ;;
+  *)  KERNEL="$ROOT/$RAW_KERNEL" ;;
+esac
 CHECK=0
 if [ "${1:-}" = "--check" ]; then CHECK=1; fi
 
-MODS="mortis_ctl mutsumi_base mutsumi_contract mutsumi_core mutsumi_inbound mutsumi_log mutsumi_outbound mutsumi_proto mutsumi_schema"
 BEGIN='# <<<CLASHIC-KERNEL-BEGIN>>>'
 END='# <<<CLASHIC-KERNEL-END>>>'
 LBEGIN='# <<<CLASHIC-LINK-BEGIN>>>'
@@ -21,16 +24,37 @@ LEND='# <<<CLASHIC-LINK-END>>>'
 OBEGIN='# <<<CLASHIC-OHOSLINK-BEGIN>>>'
 OEND='# <<<CLASHIC-OHOSLINK-END>>>'
 
-if [ ! -d "$KERNEL/modules/mutsumi_core" ]; then
+if [ -d "$KERNEL/modules/mutsumi/core" ]; then
+  LAYOUT="v2"
+  MODS="mortis_ctl mutsumi_base mutsumi_contract mutsumi_core mutsumi_inbound mutsumi_log mutsumi_outbound mutsumi_proto mutsumi_schema raana_clash raana_pal"
+elif [ -d "$KERNEL/modules/mutsumi_core" ]; then
+  LAYOUT="legacy"
+  MODS="mortis_ctl mutsumi_base mutsumi_contract mutsumi_core mutsumi_inbound mutsumi_log mutsumi_outbound mutsumi_proto mutsumi_schema"
+else
   echo "错误：内核根不存在或缺模块：$KERNEL" >&2
   exit 1
 fi
+
 # 隔离红线：绝不允许把指向挪回旧内核仓（那是另一条工作线，且本会话不得触碰）
 case "$KERNEL" in
   */miaomeng|*/miaomeng/*) echo "错误：指向了旧内核仓 $KERNEL，本仓只允许指 mutsumi 工作树/快照" >&2; exit 1 ;;
 esac
 
-QUIC="$ROOT/third_party/quictls"
+mod_path() {
+  m="$1"
+  if [ "$LAYOUT" = "v2" ]; then
+    case "$m" in
+      mortis_ctl)       printf '%s/modules/mortis/ctl' "$KERNEL" ;;
+      raana_clash)      printf '%s/modules/raana/clash' "$KERNEL" ;;
+      raana_pal)        printf '%s/modules/raana/pal' "$KERNEL" ;;
+      mutsumi_*)        printf '%s/modules/mutsumi/%s' "$KERNEL" "${m#mutsumi_}" ;;
+    esac
+  else
+    printf '%s/modules/%s' "$KERNEL" "$m"
+  fi
+}
+
+QUIC="${CLASHIC_QUICTLS_LIB:-$ROOT/third_party/quictls}"
 OPENSSL_HOST_LIB=${CLASHIC_HOST_SSL_LIB:-/usr/lib}
 OHOS_NATIVE=${DEVECO_OH_NATIVE_HOME:-}
 OHOS_SSL=${CLASHIC_OHOS_SSL_LIB:-$ROOT/third_party/openssl-ohos/lib}
@@ -38,7 +62,7 @@ OHOS_SSL=${CLASHIC_OHOS_SSL_LIB:-$ROOT/third_party/openssl-ohos/lib}
 dep_block() {
   printf '%s 本块由 scripts/sync-deps.sh 按 adapter/kernel.path 生成，勿手改\n' "$BEGIN"
   for m in $MODS; do
-    printf '%s = { path = "%s/modules/%s" }\n' "$m" "$KERNEL" "$m"
+    printf '%s = { path = "%s" }\n' "$m" "$(mod_path "$m")"
   done
   printf '%s\n' "$END"
 }
@@ -97,8 +121,10 @@ changed=0
 DEP=$(dep_block)
 gen_one "$ROOT/adapter/cjpm.toml" "$BEGIN" "$END" "$DEP"
 gen_one "$ROOT/core/cjpm.toml"    "$BEGIN" "$END" "$DEP"
-gen_one "$ROOT/native/cjpm.toml"  "$BEGIN" "$END" "$DEP"
 gen_one "$ROOT/core/cjpm.toml"    "$LBEGIN" "$LEND" "$(link_block)"
-gen_one "$ROOT/native/cjpm.toml"  "$OBEGIN" "$OEND" "$(ohos_link_block)"
+if [ "${SYNC_LEGACY_NATIVE:-0}" = "1" ]; then
+  gen_one "$ROOT/native/cjpm.toml"  "$BEGIN" "$END" "$DEP"
+  gen_one "$ROOT/native/cjpm.toml"  "$OBEGIN" "$OEND" "$(ohos_link_block)"
+fi
 
-echo "SYNCDEPS: OK 内核根 $KERNEL｜模块 $(echo $MODS | wc -w) 个｜改写 $changed 处标记块"
+echo "SYNCDEPS: OK layout=$LAYOUT 内核根 $KERNEL｜模块 $(echo $MODS | wc -w) 个｜改写 $changed 处标记块"
