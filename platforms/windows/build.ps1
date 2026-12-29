@@ -105,7 +105,7 @@ if ($SelectedCompiler -eq "clang") {
     if ($LASTEXITCODE -ne 0) { throw "clang failed exit=$LASTEXITCODE" }
 } else {
     $ObjFile = Join-Path $OutDir "main.obj"
-    $batCmd = "call `"$VcVars`" >nul && cl.exe /nologo /O2 /utf-8 /W3 /I`"$WinDir`" /Fo`"$ObjFile`" /Fe`"$OutExe`" `"$MainC`" /link /SUBSYSTEM:WINDOWS ws2_32.lib wininet.lib winhttp.lib shell32.lib user32.lib advapi32.lib ole32.lib crypt32.lib"
+    $batCmd = "call `"$VcVars`" >nul && cl.exe /nologo /O2 /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /I`"$WinDir`" /Fo`"$ObjFile`" /Fe`"$OutExe`" `"$MainC`" /link /SUBSYSTEM:WINDOWS ws2_32.lib wininet.lib winhttp.lib shell32.lib user32.lib advapi32.lib ole32.lib crypt32.lib"
     cmd.exe /c $batCmd
     $rc = $LASTEXITCODE
     if (Test-Path $ObjFile) { Remove-Item -Force $ObjFile -ErrorAction SilentlyContinue }
