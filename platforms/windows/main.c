@@ -15,6 +15,7 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 #include <string.h>
 #include <stdint.h>
 #include <ctype.h>
+#include "ca_export.h"
 #include "ui_html_gen.h"
 
 #define swprintf _snwprintf
@@ -817,6 +818,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     swprintf(g_sub_path, MAX_PATH, L"%s\\sub_url.txt", g_data_dir);
     swprintf(g_core_exe, MAX_PATH, L"%s\\clashic-core.exe", g_exe_dir);
     CreateDirectoryW(g_data_dir, NULL);
+
+    /* Export Windows ROOT CA bundle and inject SSL_CERT_FILE (unless already set). */
+    ensure_windows_ca_bundle(g_data_dir);
 
     /* Ensure default config exists */
     if (GetFileAttributesW(g_cfg_path) == INVALID_FILE_ATTRIBUTES) {
