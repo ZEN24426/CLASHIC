@@ -54,6 +54,7 @@ import mutsumi_log.log
 import mutsumi_core.ntp.ntp
 import mutsumi_core.rules.provider as RP
 import mutsumi_core.tunnel
+import mutsumi_core.tunnel.statistic
 
 let applyMux = Mutex()
 
@@ -108,6 +109,8 @@ public func ApplyConfig(cfg: config.Config, force: Bool): Unit {
         TraceNativeStage("apply_stale_snap")
         let staleProviders = tunnel.Providers()
         let staleRuleProviders = tunnel.RuleProviders()
+        let staleProxies = tunnel.Proxies()
+        let staleRules = tunnel.Rules()
 
         TraceNativeStage("apply_suspend")
         tunnel.OnSuspend()
@@ -177,6 +180,10 @@ public func ApplyConfig(cfg: config.Config, force: Bool): Unit {
         TraceNativeStage("apply_close_stale")
         closeStale(staleProviders, cfg.Providers)
         closeStale(staleRuleProviders, cfg.RuleProviders)
+        // 存量连接治理：规则变化全断，规则未变只断命中被删/被替换非内置代理的连接。
+        governReloadedConnections(staleRules, cfg.Rules, staleProxies, cfg.Proxies, statistic.DefaultManager)
+        // 旧 ProxyAdapter 显式回收：非内置且被替换/删除的旧适配器逐个 Close（单节点异常不中断）。
+        closeStaleProxies(staleProxies, cfg.Proxies)
         TraceNativeStage("apply_done")
     } finally {
         applyMux.unlock()
@@ -202,6 +209,119 @@ func closeStale<T>(stale: HashMap<String, T>, current: HashMap<String, T>): Unit
     }
     if (closed > 0) {
         log.Debugln("closed ${closed} stale provider(s) after reload")
+    }
+}
+
+// ruleFingerprint：规则集合内容摘要（条数 + 每条 RuleType/Adapter/Payload），用于判定规则是否变化。
+func ruleFingerprint(rules: Array<constant.Rule>): String {
+    let sb = StringBuilder()
+    sb.append("${rules.size}")
+    var i = 0
+    while (i < rules.size) {
+        let r = rules[i]
+        sb.append(";")
+        sb.append(r.RuleType().toString())
+        sb.append(",")
+        sb.append(r.Adapter())
+        sb.append(",")
+        sb.append(r.Payload())
+        i += 1
+    }
+    return sb.toString()
+}
+
+// isBuiltinProxyName：内置代理名不参与热重载回收/断连（DIRECT/REJECT/REJECT-DROP/PASS）。
+func isBuiltinProxyName(name: String): Bool {
+    return name == "DIRECT" || name == "REJECT" || name == "REJECT-DROP" || name == "PASS"
+}
+
+// chainContainsAny：连接链路 Chain 是否命中任一受影响代理名。Chain 是独立对象，items 拷贝后索引。
+func chainContainsAny(chain: constant.Chain, names: ArrayList<String>): Bool {
+    let items = chain.Items()
+    var i = 0
+    while (i < items.size) {
+        let item = items[i]
+        var j = 0
+        while (j < names.size) {
+            if (names[j] == item) {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return false
+}
+
+// governReloadedConnections：热重载存量连接治理。
+// 规则变化 ⇒ 旧连接选路依据失效，CloseAll 全断；规则未变 ⇒ CloseIf 只断 Chain 命中
+// 被删除或被替换的非内置代理名的连接（内置名豁免）。
+func governReloadedConnections(staleRules: Array<constant.Rule>, newRules: Array<constant.Rule>,
+    staleProxies: HashMap<String, constant.Proxy>, newProxies: HashMap<String, constant.Proxy>,
+    mgr: statistic.Manager): Unit {
+    if (ruleFingerprint(staleRules) != ruleFingerprint(newRules)) {
+        let n = mgr.CloseAll()
+        if (n > 0) {
+            log.Infoln("closed ${n} connection(s) after rules changed on reload")
+        }
+        return
+    }
+    let affected = ArrayList<String>()
+    let names = staleProxies.keys().toArray()
+    var i = 0
+    while (i < names.size) {
+        let name = names[i]
+        i += 1
+        if (isBuiltinProxyName(name)) {
+            continue
+        }
+        // 同名仍在新配置 ⇒ 被替换；缺失 ⇒ 被删除。本 SDK 无引用恒等比较且 Parse 每次
+        // 重建代理实例，故不存在"同一实例复用"豁免，两类旧代理名都纳入精准断连。
+        let existsInNew = newProxies.contains(name)
+        if (!existsInNew) {
+            log.Debugln("proxy ${name} removed on reload")
+        }
+        affected.add(name)
+    }
+    if (affected.size == 0) {
+        return
+    }
+    let n = mgr.CloseIf({ c: statistic.Tracker =>
+        chainContainsAny(c.Info().Chain, affected)
+    })
+    if (n > 0) {
+        log.Infoln("closed ${n} connection(s) after proxies changed on reload")
+    }
+}
+
+// closeStaleProxies：显式回收本次 reload 被替换/删除的旧 ProxyAdapter。
+// 先转数组再索引 while（不对 HashMap 用 for-in）；单节点 Close 异常只记日志不中断其余回收。
+func closeStaleProxies(staleProxies: HashMap<String, constant.Proxy>, newProxies: HashMap<String, constant.Proxy>): Unit {
+    let names = staleProxies.keys().toArray()
+    var i = 0
+    var closed = 0
+    while (i < names.size) {
+        let name = names[i]
+        i += 1
+        if (isBuiltinProxyName(name)) {
+            continue
+        }
+        // 同名仍在新配置 ⇒ 旧实例已被 Parse 重建的新实例替换；缺失 ⇒ 被删除。两者都应回收旧实例。
+        let existsInNew = newProxies.contains(name)
+        if (existsInNew) {
+            log.Debugln("proxy ${name} replaced on reload")
+        }
+        if (let Some(oldP) <- staleProxies.get(name)) {
+            try {
+                oldP.Close()
+                closed += 1
+            } catch (e: Exception) {
+                log.Warnln("close stale proxy ${name} error: ${e.message}")
+            }
+        }
+    }
+    if (closed > 0) {
+        log.Debugln("closed ${closed} stale proxy adapter(s) after reload")
     }
 }
 

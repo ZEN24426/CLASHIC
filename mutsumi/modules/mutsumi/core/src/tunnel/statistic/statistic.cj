@@ -29,6 +29,11 @@ public interface Tracker {
     func Info(): TrackerInfo
 }
 
+// ClosableTracker：可关闭的 Tracker（TCPTracker/UDPTracker 实现，CloseIf 统一经此收盘）。
+public interface ClosableTracker <: Tracker {
+    func Close(): Unit
+}
+
 // TrackerInfo：单连接统计信息。
 public class TrackerInfo {
     public let UUID: utils.UUID
@@ -143,6 +148,59 @@ public class Manager {
         return Snapshot(downloadTotal.load(), uploadTotal.load(), list.toArray(), mem)
     }
 
+    // CloseIf：先经 Range 收集命中 pred 的 Tracker 到数组，再在回调外逐个关闭
+    // （绝不在 Range 回调内删表）。单个 Close 抛异常不中断其余回收，返回成功关闭数。
+    public func CloseIf(pred: (Tracker) -> Bool): Int64 {
+        let hits = ArrayList<Tracker>()
+        Range({ c: Tracker =>
+            if (pred(c)) {
+                hits.add(c)
+            }
+            true
+        })
+        let arr = hits.toArray()
+        var closed: Int64 = 0
+        var i = 0
+        while (i < arr.size) {
+            try {
+                if (closeTracker(arr[i])) {
+                    closed += 1
+                }
+            } catch (e: Exception) {
+                ()
+            }
+            i += 1
+        }
+        return closed
+    }
+
+    // CloseAll：关闭全部存量连接（热重载规则变化时用），复用 CloseIf。
+    public func CloseAll(): Int64 {
+        return CloseIf({ _: Tracker => true })
+    }
+
+    func closeTracker(t: Tracker): Bool {
+        match (t as ClosableTracker) {
+            case Some(ct) =>
+                ct.Close()
+                return true
+            case None => ()
+        }
+        match (t as constant.Conn) {
+            case Some(cc) =>
+                cc.Close()
+                return true
+            case None => ()
+        }
+        match (t as constant.PacketConn) {
+            case Some(pc) =>
+                pc.Close()
+                return true
+            case None => ()
+        }
+        return false
+    }
+
     public func ResetStatistic(): Unit {
         uploadTemp.store(0)
         uploadBlip.store(0)
@@ -234,7 +292,7 @@ class TrafficAcc {
 
 // ---- TCP tracker ----
 
-public class TCPTracker <: Tracker & constant.Conn & net.SlabConn & net.WriteCloser {
+public class TCPTracker <: Tracker & ClosableTracker & constant.Conn & net.SlabConn & net.WriteCloser {
     let conn: constant.Conn
     let info: TrackerInfo
     let manager: Manager
@@ -436,7 +494,7 @@ public func NewTCPTracker(conn: constant.Conn, manager: Manager, metadata: const
 
 // ---- UDP tracker ----
 
-public class UDPTracker <: Tracker & constant.PacketConn {
+public class UDPTracker <: Tracker & ClosableTracker & constant.PacketConn {
     let conn: constant.PacketConn
     let info: TrackerInfo
     let manager: Manager
