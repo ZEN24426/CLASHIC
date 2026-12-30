@@ -326,9 +326,14 @@ public func HandleUDPToLocal(writeBack: constant.WriteBack, pc: constant.PacketC
             // restore DestinationNAT
             fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
 
-            let (_, err) = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
-            r.Put()
-            if (err.isSome()) {
+            var errOpt: Option<Exception> = None
+            try {
+                let (_, err) = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
+                errOpt = err
+            } finally {
+                r.Put()
+            }
+            if (errOpt.isSome()) {
                 return
             }
         }

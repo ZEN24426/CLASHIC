@@ -18,6 +18,8 @@
 #define QH_TLS_API __attribute__((visibility("default")))
 #endif
 
+#define QH_TLS_MAX_BUF_BYTES ((size_t)4 * 1024 * 1024)
+
 typedef struct {
     uint32_t level;
     uint32_t dir;
@@ -42,8 +44,16 @@ typedef struct qh_tls {
 
 static int grow(unsigned char **p, size_t *cap, size_t need) {
     if (*cap >= need) return 1;
+    if (need > QH_TLS_MAX_BUF_BYTES) return 0;
     size_t n = *cap ? *cap : 4096;
-    while (n < need) n *= 2;
+    while (n < need) {
+        if (n > QH_TLS_MAX_BUF_BYTES / 2) {
+            n = QH_TLS_MAX_BUF_BYTES;
+            break;
+        }
+        n *= 2;
+    }
+    if (n > QH_TLS_MAX_BUF_BYTES) n = QH_TLS_MAX_BUF_BYTES;
     unsigned char *q = (unsigned char *)realloc(*p, n);
     if (!q) return 0;
     *p = q; *cap = n; return 1;
@@ -52,6 +62,8 @@ static int grow(unsigned char **p, size_t *cap, size_t need) {
 static int cb_crypto_send(SSL *s, const unsigned char *buf, size_t len, size_t *consumed, void *arg) {
     (void)s;
     qh_tls *t = (qh_tls *)arg;
+    if (!t) return 0;
+    if (len > QH_TLS_MAX_BUF_BYTES || t->out_len > QH_TLS_MAX_BUF_BYTES - len) return 0;
     if (!grow(&t->out, &t->out_cap, t->out_len + len)) return 0;
     memcpy(t->out + t->out_len, buf, len);
     t->out_len += len;
@@ -207,7 +219,8 @@ QH_TLS_API void *qh_tls_new_server_pem(const char *cert_pem, const char *key_pem
 
 QH_TLS_API int qh_tls_set_transport_params(void *handle, const unsigned char *params, size_t len) {
     qh_tls *t = (qh_tls *)handle;
-    if (!t) return 0;
+    if (!t || !t->ssl) return 0;
+    if (len > 0 && !params) return 0;
     return SSL_set_quic_tls_transport_params(t->ssl, params, len) == 1;
 }
 
@@ -224,7 +237,7 @@ QH_TLS_API int qh_tls_export_keying_material(void *handle, const unsigned char *
 
 QH_TLS_API int qh_tls_handshake(void *handle) {
     qh_tls *t = (qh_tls *)handle;
-    if (!t) return -1;
+    if (!t || !t->ssl) return -1;
     ERR_clear_error();
     int r = SSL_do_handshake(t->ssl);
     if (r == 1) { t->done = 1; return 1; }
@@ -236,14 +249,17 @@ QH_TLS_API int qh_tls_handshake(void *handle) {
 // Feed CRYPTO stream bytes (already reassembled in order) then drive handshake.
 QH_TLS_API int qh_tls_feed(void *handle, const unsigned char *data, size_t len) {
     qh_tls *t = (qh_tls *)handle;
-    if (!t) return -1;
+    if (!t || !t->ssl) return -1;
+    if (len > 0 && !data) return -1;
     if (t->in_off > 0) {
         size_t remain = t->in_len - t->in_off;
-        memmove(t->in, t->in + t->in_off, remain);
-        t->in_len = remain; t->in_off = 0;
+        if (remain > 0) memmove(t->in, t->in + t->in_off, remain);
+        t->in_len = remain;
+        t->in_off = 0;
     }
+    if (len > QH_TLS_MAX_BUF_BYTES || t->in_len > QH_TLS_MAX_BUF_BYTES - len) return -1;
     if (!grow(&t->in, &t->in_cap, t->in_len + len)) return -1;
-    memcpy(t->in + t->in_len, data, len);
+    if (len > 0) memcpy(t->in + t->in_len, data, len);
     t->in_len += len;
     return qh_tls_handshake(t);
 }
@@ -265,7 +281,7 @@ QH_TLS_API int qh_tls_take_crypto(void *handle, unsigned char **out, size_t *out
 QH_TLS_API int qh_tls_take_secret(void *handle, uint32_t *level, uint32_t *dir, unsigned char *secret,
                                  size_t cap, size_t *secret_len) {
     qh_tls *t = (qh_tls *)handle;
-    if (!t || t->secret_count == 0) return 0;
+    if (!t || !level || !dir || !secret || !secret_len || t->secret_count == 0) return 0;
     qh_secret *q = &t->secrets[0];
     if (q->len > cap) return 0;
     *level = q->level; *dir = q->dir; *secret_len = q->len;

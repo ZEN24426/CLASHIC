@@ -1614,11 +1614,29 @@ public class QuicServerConn {
         }
     }
 
+    private func pendingQueuedBytesLocked(): Int64 {
+        var total = connQueued
+        for (f in pendingFrames[2]) {
+            total += Int64(f.size)
+        }
+        if (total < 0) { total = 0 }
+        return total
+    }
+
+    func canQueueFrameBytes(extra: Int64): Bool {
+        if (extra < 0 || extra > MaxClientQueuedBytes) {
+            return false
+        }
+        return pendingQueuedBytesLocked() <= MaxClientQueuedBytes - extra
+    }
+
     public func SendDatagram(data: Array<Byte>): Bool {
         lock.lock()
         try {
             if (closed || appWrite.isNone() || peerDatagramMax <= 0) { return false }
-            pendingFrames[2].add(EncodeDatagramFrame(data, true))
+            let frame = EncodeDatagramFrame(data, true)
+            if (!canQueueFrameBytes(Int64(frame.size))) { return false }
+            pendingFrames[2].add(frame)
             sendPending(2, false)
             return true
         } finally {

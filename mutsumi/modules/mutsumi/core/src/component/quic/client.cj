@@ -497,12 +497,23 @@ public class QuicClient {
             if (closed || appWrite.isNone()) {
                 return false
             }
-            enqueueFrame(2, EncodeDatagramFrame(payload, true))
+            let frame = EncodeDatagramFrame(payload, true)
+            if (!canQueueFrameBytes(Int64(frame.size))) {
+                return false
+            }
+            enqueueFrame(2, frame)
             sendPending(2, false)
             return true
         } finally {
             lock.unlock()
         }
+    }
+
+    func canQueueFrameBytes(extra: Int64): Bool {
+        if (extra < 0 || extra > MaxClientQueuedBytes) {
+            return false
+        }
+        return pendingFrameBytes <= MaxClientQueuedBytes - extra
     }
 
     public func TakeDatagrams(): ArrayList<Array<Byte>> {

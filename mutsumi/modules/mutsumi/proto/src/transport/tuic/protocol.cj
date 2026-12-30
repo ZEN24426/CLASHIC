@@ -247,19 +247,41 @@ class TuicDefragEntry {
 public class TuicDefragMap {
     private let lock: Mutex = Mutex()
     private let entries: HashMap<String, TuicDefragEntry> = HashMap<String, TuicDefragEntry>()
+    private let maxEntries: Int64
 
     public init() {
+        this.maxEntries = 2048
+    }
+
+    public init(maxEntries: Int64) {
+        this.maxEntries = if (maxEntries > 0) { maxEntries } else { 2048 }
+    }
+
+    public func Size(): Int64 {
+        lock.lock()
+        try {
+            return Int64(entries.size)
+        } finally {
+            lock.unlock()
+        }
     }
 
     public func Feed(key: String, p: TuicPacket): Option<TuicPacket> {
         lock.lock()
         try {
+            let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
             var e = entries.get(key)
             if (e.isNone()) {
+                if (Int64(entries.size) >= maxEntries) {
+                    dropOldLocked(now)
+                    if (Int64(entries.size) >= maxEntries) {
+                        return None
+                    }
+                }
                 let ne = TuicDefragEntry()
                 ne.total = p.fragTotal
                 ne.addr = p.addr
-                ne.createdMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                ne.createdMs = now
                 entries.add(key, ne)
                 e = Some(ne)
             }
@@ -303,16 +325,28 @@ public class TuicDefragMap {
         let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
         lock.lock()
         try {
-            let dead = ArrayList<String>()
-            for ((k, v) in entries) {
-                if (now - v.createdMs > 8000) {
-                    dead.add(k)
-                }
-            }
-            for (k in dead) { entries.remove(k) }
+            dropOldLocked(now)
         } finally {
             lock.unlock()
         }
+    }
+
+    private func dropOldLocked(now: Int64): Unit {
+        let dead = ArrayList<String>()
+        let it = entries.iterator()
+        var goOn = true
+        while (goOn) {
+            match (it.next()) {
+                case Some(kv) =>
+                    let (k, v) = kv
+                    if (now - v.createdMs > 8000) {
+                        dead.add(k)
+                    }
+                case None =>
+                    goOn = false
+            }
+        }
+        for (k in dead) { entries.remove(k) }
     }
 }
 

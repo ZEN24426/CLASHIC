@@ -32,9 +32,46 @@ public class TuicClientOptions {
     }
 }
 
+let MaxTuicPacketStreamBytes: Int64 = 65536
+
 class TuicUdpInbox {
     private let lock: Mutex = Mutex()
-    private let items: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+    private var items: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
+    private var head: Int64 = 0
+    private var totalBytes: Int64 = 0
+    private let maxItems: Int64
+    private let maxBytes: Int64
+
+    init() {
+        this.maxItems = 8192
+        this.maxBytes = 8 * 1024 * 1024
+    }
+
+    init(maxItems: Int64, maxBytes: Int64) {
+        this.maxItems = if (maxItems > 0) { maxItems } else { 8192 }
+        this.maxBytes = if (maxBytes > 0) { maxBytes } else { 8 * 1024 * 1024 }
+    }
+
+    private func compactIfNeeded(): Unit {
+        if (head <= 0) {
+            return
+        }
+        if (head >= Int64(items.size)) {
+            items.clear()
+            head = 0
+            return
+        }
+        if (head >= 64 && head * 2 >= Int64(items.size)) {
+            let rest = ArrayList<Array<Byte>>()
+            var i = head
+            while (i < Int64(items.size)) {
+                rest.add(items[i])
+                i += 1
+            }
+            items = rest
+            head = 0
+        }
+    }
 
     func Push(data: Array<Byte>): Unit {
         lock.lock()
@@ -42,6 +79,17 @@ class TuicUdpInbox {
             let copy = Array<Byte>(data.size, repeat: 0)
             for (i in 0..data.size) { copy[i] = data[i] }
             items.add(copy)
+            totalBytes += Int64(copy.size)
+            while (Int64(items.size) - head > maxItems || totalBytes > maxBytes) {
+                if (head >= Int64(items.size)) {
+                    break
+                }
+                let old = items[head]
+                totalBytes -= Int64(old.size)
+                head += 1
+            }
+            if (totalBytes < 0) { totalBytes = 0 }
+            compactIfNeeded()
         } finally {
             lock.unlock()
         }
@@ -50,10 +98,18 @@ class TuicUdpInbox {
     func Pop(): Option<Array<Byte>> {
         lock.lock()
         try {
-            if (items.size == 0) {
+            if (head >= Int64(items.size)) {
+                items.clear()
+                head = 0
+                totalBytes = 0
                 return None
             }
-            return Some(items.remove(at: 0))
+            let out = items[head]
+            head += 1
+            totalBytes -= Int64(out.size)
+            if (totalBytes < 0) { totalBytes = 0 }
+            compactIfNeeded()
+            return Some(out)
         } finally {
             lock.unlock()
         }
@@ -238,11 +294,16 @@ public class TuicUDPConn {
             p.addr = remote
             p.data = frag
             if (let Some(raw) <- SerializeTuicPacket(p)) {
-                if (streamMode) {
-                    let _ = client.SendPacketStream(raw)
+                let ok = if (streamMode) {
+                    client.SendPacketStream(raw)
                 } else {
-                    let _ = client.SendDatagram(raw)
+                    client.SendDatagram(raw)
                 }
+                if (!ok) {
+                    return false
+                }
+            } else {
+                return false
             }
             i += 1
         }
@@ -488,7 +549,18 @@ public class TuicClient {
         while (DateTime.now().toUnixTimeStamp().toMilliseconds() < deadline && !q.IsClosed()) {
             if (let Some(d) <- q.ReadStream(id)) {
                 if (d.size == 0) { break }
+                let remaining = MaxTuicPacketStreamBytes - Int64(buf.size)
+                if (remaining <= 0) { break }
+                if (Int64(d.size) > remaining) {
+                    var i: Int64 = 0
+                    while (i < remaining) {
+                        buf.add(d[i])
+                        i += 1
+                    }
+                    break
+                }
                 for (b in d) { buf.add(b) }
+                if (Int64(buf.size) >= MaxTuicPacketStreamBytes) { break }
             } else {
                 q.WaitRecv(Duration.millisecond * 2)
             }
@@ -564,8 +636,13 @@ public class TuicClient {
                 return None
             }
             var id = nextAssoc
-            while (inboxes.contains(id)) {
+            var attempts: Int64 = 0
+            while (inboxes.contains(id) && attempts < 65536) {
                 id += 1
+                attempts += 1
+            }
+            if (inboxes.contains(id)) {
+                return None
             }
             nextAssoc = id + 1
             let inbox = TuicUdpInbox()

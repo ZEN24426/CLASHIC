@@ -1096,13 +1096,62 @@ class udpLocalCtx {
     }
 }
 
+class udpDialGuard {
+    private let rawPc: constant.PacketConn
+    private let sender: constant.PacketSender
+    private let key: String
+    private var armed: Bool = true
+
+    init(rawPc: constant.PacketConn, sender: constant.PacketSender, key: String) {
+        this.rawPc = rawPc
+        this.sender = sender
+        this.key = key
+    }
+
+    func disarm(): Unit {
+        armed = false
+    }
+
+    func cleanup(): Unit {
+        if (!armed) {
+            return
+        }
+        try {
+            rawPc.Close()
+        } catch (_: Exception) {
+        }
+        try {
+            sender.Close()
+        } catch (_: Exception) {
+        }
+        natTable.Delete(key)
+    }
+}
+
 func runUdpDial(c: udpDialCtx): Unit {
-    let (pcOpt, wbOpt, errOpt) = udpDialBody(c.sender, c.packet, c.metadata, c.key)
-    if (errOpt.isNone()) {
-        c.sender.Process(pcOpt.getOrThrow(), wbOpt.getOrThrow())
-    } else {
-        c.sender.Close()
-        natTable.Delete(c.key)
+    var pcOpt: Option<constant.PacketConn> = None
+    var handedOff = false
+    try {
+        let (pOpt, wbOpt, errOpt) = udpDialBody(c.sender, c.packet, c.metadata, c.key)
+        pcOpt = pOpt
+        if (errOpt.isNone()) {
+            c.sender.Process(pOpt.getOrThrow(), wbOpt.getOrThrow())
+            handedOff = true
+        }
+    } finally {
+        if (!handedOff) {
+            if (let Some(pc) <- pcOpt) {
+                try {
+                    pc.Close()
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                c.sender.Close()
+            } catch (_: Exception) {
+            }
+            natTable.Delete(c.key)
+        }
     }
 }
 
@@ -1199,18 +1248,28 @@ func udpDialBody(sender: constant.PacketSender, packet: constant.PacketAdapter, 
         return (None, None, retryErr)
     }
     let rawPc = rawPcOpt.getOrThrow()
-    logMetadata(m, ruleOpt, rawPc)
+    let guard = udpDialGuard(rawPc, sender, key)
+    var pcOut: Option<constant.PacketConn> = None
+    var wbOut: Option<constant.WriteBackProxy> = None
+    try {
+        logMetadata(m, ruleOpt, rawPc)
 
-    let pc = statistic.NewUDPTracker(rawPc, statistic.DefaultManager, m, ruleOpt, 0, 0, true)
+        let pc = statistic.NewUDPTracker(rawPc, statistic.DefaultManager, m, ruleOpt, 0, 0, true)
 
-    sender.AddMapping(originMetadata, dialMetadata)
-    let oAddrPort = dialMetadata.AddrPort()
-    let writeBackProxy = nat.NewWriteBackProxy(packet)
-    let lc = udpLocalCtx(writeBackProxy, pc, sender, key, oAddrPort)
-    spawn {
-        runUdpLocal(lc)
+        sender.AddMapping(originMetadata, dialMetadata)
+        let oAddrPort = dialMetadata.AddrPort()
+        let writeBackProxy = nat.NewWriteBackProxy(packet)
+        let lc = udpLocalCtx(writeBackProxy, pc, sender, key, oAddrPort)
+        spawn {
+            runUdpLocal(lc)
+        }
+        guard.disarm()
+        pcOut = Some(pc)
+        wbOut = Some(writeBackProxy)
+    } finally {
+        guard.cleanup()
     }
-    return (Some(pc), Some(writeBackProxy), None)
+    return (pcOut, wbOut, None)
 }
 
 // ---- TCP ----
