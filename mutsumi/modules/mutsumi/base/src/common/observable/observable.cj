@@ -3,10 +3,68 @@ package mutsumi_base.common.observable
 import std.collection.ArrayList
 import std.sync.{AtomicInt64, Mutex, Condition}
 
+public let DEFAULT_MAX_OBSERVABLE_QUEUE: Int64 = 1024
+
+// BoundedQueue：头游标 + 延迟压缩的有界 FIFO 队列（O(1) 均摊入出队，队满丢弃最旧条目防慢消费者 OOM）。
+class BoundedQueue<T> {
+    private var items: ArrayList<T> = ArrayList<T>()
+    private var head: Int64 = 0
+    private let maxSize: Int64
+
+    init(maxSize: Int64) {
+        this.maxSize = if (maxSize > 0) { maxSize } else { DEFAULT_MAX_OBSERVABLE_QUEUE }
+    }
+
+    func len(): Int64 {
+        return items.size - head
+    }
+
+    func push(item: T): Unit {
+        if (items.size - head >= maxSize) {
+            head += 1
+        }
+        items.add(item)
+        compactIfNeeded()
+    }
+
+    func pop(): Option<T> {
+        if (head >= items.size) {
+            return None
+        }
+        let it = items[head]
+        head += 1
+        if (head == items.size) {
+            items.clear()
+            head = 0
+        } else {
+            compactIfNeeded()
+        }
+        return Some(it)
+    }
+
+    private func compactIfNeeded(): Unit {
+        if (head == items.size) {
+            items.clear()
+            head = 0
+            return
+        }
+        if (head >= 64 && head * 2 >= items.size) {
+            let next = ArrayList<T>()
+            var i = head
+            while (i < items.size) {
+                next.add(items[i])
+                i += 1
+            }
+            items = next
+            head = 0
+        }
+    }
+}
+
 public class Iterable<T> {
     private let mon: Mutex = Mutex()
     private let cid: Condition
-    private let items: ArrayList<T> = ArrayList<T>()
+    private let items: BoundedQueue<T>
     private var closed: Bool = false
     // 订阅者计数：Add 只在确实有人听的时候才进 monitor。无订阅者的日志热路径由
     // 「取锁 + 入队 + 唤醒泵线程」降为一次原子读（规范 §3.3 零锁遥测）。
@@ -23,6 +81,14 @@ public class Iterable<T> {
     }
 
     public init() {
+        this.items = BoundedQueue<T>(DEFAULT_MAX_OBSERVABLE_QUEUE)
+        mon.lock()
+        cid = mon.condition()
+        mon.unlock()
+    }
+
+    public init(maxSize: Int64) {
+        this.items = BoundedQueue<T>(maxSize)
         mon.lock()
         cid = mon.condition()
         mon.unlock()
@@ -38,7 +104,7 @@ public class Iterable<T> {
             mon.unlock()
             return
         }
-        items.add(item)
+        items.push(item)
         cid.notify()
         mon.unlock()
     }
@@ -58,38 +124,38 @@ public class Iterable<T> {
 
     public func Take(): Option<T> {
         mon.lock()
-        while (items.size == 0 && !closed) {
+        while (items.len() == 0 && !closed) {
             cid.wait()
         }
-        if (items.size == 0) {
-            mon.unlock()
-            return None
-        }
-        let it = items.remove(at: 0)
+        let it = items.pop()
         mon.unlock()
-        return Some(it)
+        return it
     }
 
     public func Poll(): Option<T> {
         mon.lock()
-        if (items.size == 0) {
-            mon.unlock()
-            return None
-        }
-        let it = items.remove(at: 0)
+        let it = items.pop()
         mon.unlock()
-        return Some(it)
+        return it
     }
 }
 
 public class Subscriber<T> {
     private let mon: Mutex = Mutex()
     private let cid: Condition
-    private let buffer: ArrayList<T> = ArrayList<T>()
+    private let buffer: BoundedQueue<T>
     private var closed: Bool = false
     var retired: Bool = false
 
     init() {
+        this.buffer = BoundedQueue<T>(DEFAULT_MAX_OBSERVABLE_QUEUE)
+        mon.lock()
+        cid = mon.condition()
+        mon.unlock()
+    }
+
+    init(maxSize: Int64) {
+        this.buffer = BoundedQueue<T>(maxSize)
         mon.lock()
         cid = mon.condition()
         mon.unlock()
@@ -101,34 +167,33 @@ public class Subscriber<T> {
             mon.unlock()
             return
         }
-        buffer.add(item)
+        buffer.push(item)
         cid.notify()
         mon.unlock()
     }
 
     func Take(): Option<T> {
         mon.lock()
-        while (buffer.size == 0 && !closed) {
+        while (buffer.len() == 0 && !closed) {
             cid.wait()
         }
-        if (buffer.size == 0) {
-            mon.unlock()
-            return None
-        }
-        let it = buffer.remove(at: 0)
+        let it = buffer.pop()
         mon.unlock()
-        return Some(it)
+        return it
     }
 
     func Poll(): Option<T> {
         mon.lock()
-        if (buffer.size == 0) {
-            mon.unlock()
-            return None
-        }
-        let it = buffer.remove(at: 0)
+        let it = buffer.pop()
         mon.unlock()
-        return Some(it)
+        return it
+    }
+
+    func Len(): Int64 {
+        mon.lock()
+        let n = buffer.len()
+        mon.unlock()
+        return n
     }
 
     func Close(): Unit {

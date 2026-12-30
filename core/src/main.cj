@@ -426,8 +426,9 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
             let snap = statistic.DefaultManager.MakeSnapshot()
             return (route.SnapshotJSONMap(snap), "", "")
         case "closeConnections" =>
-            return (true, "", "")
+            return (closeConnectionsIPC(args), "", "")
         case "resetConnections" =>
+            let _ = statistic.DefaultManager.CloseAll()
             return (true, "", "")
         case "getMemory" =>
             let out = HashMap<String, Any>()
@@ -591,6 +592,73 @@ func changeProxy(args: HashMap<String, Any>): String {
         return err.getOrThrow().message
     }
     return ""
+}
+
+func closeTrackerById(id: String): Bool {
+    if (id == "") {
+        return false
+    }
+    if (let Some(t) <- statistic.DefaultManager.Get(id)) {
+        if (let Some(ct) <- (t as statistic.ClosableTracker)) {
+            ct.Close()
+            return true
+        }
+        if (let Some(cc) <- (t as constant.Conn)) {
+            cc.Close()
+            return true
+        }
+        if (let Some(pc) <- (t as constant.PacketConn)) {
+            pc.Close()
+            return true
+        }
+    }
+    return false
+}
+
+func closeConnectionsIPC(args: Option<Any>): Bool {
+    match (args) {
+        case Some(x) =>
+            if (let Some(s) <- (x as String)) {
+                if (s != "") {
+                    return closeTrackerById(s)
+                }
+                let _ = statistic.DefaultManager.CloseAll()
+                return true
+            }
+            if (let Some(m) <- (x as HashMap<String, Any>)) {
+                let singleId = strOf(m.get("id"))
+                if (singleId != "") {
+                    return closeTrackerById(singleId)
+                }
+                if (let Some(rawIds) <- m.get("ids")) {
+                    if (let Some(ids) <- (rawIds as ArrayList<Any>)) {
+                        for (item in ids) {
+                            let cid = strOf(Some(item))
+                            if (cid != "") {
+                                let _ = closeTrackerById(cid)
+                            }
+                        }
+                        return true
+                    }
+                }
+                let _ = statistic.DefaultManager.CloseAll()
+                return true
+            }
+            if (let Some(ids) <- (x as ArrayList<Any>)) {
+                for (item in ids) {
+                    let cid = strOf(Some(item))
+                    if (cid != "") {
+                        let _ = closeTrackerById(cid)
+                    }
+                }
+                return true
+            }
+            let _ = statistic.DefaultManager.CloseAll()
+            return true
+        case None =>
+            let _ = statistic.DefaultManager.CloseAll()
+            return true
+    }
 }
 
 func trafficJSON(up: Int64, down: Int64): Any {

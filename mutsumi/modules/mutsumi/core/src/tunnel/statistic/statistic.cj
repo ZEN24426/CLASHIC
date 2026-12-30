@@ -10,7 +10,7 @@ package mutsumi_core.tunnel.statistic
 //   - TrackerInfo 的原子字段直接暴露 AtomicInt64。
 
 import std.collection.ArrayList
-import std.sync.AtomicInt64
+import std.sync.{AtomicBool, AtomicInt64}
 import std.time.DateTime
 
 import mutsumi_base.common.atomic
@@ -145,7 +145,8 @@ public class Manager {
             list.add(c.Info())
             true
         })
-        return Snapshot(downloadTotal.load(), uploadTotal.load(), list.toArray(), mem)
+        let currentMem = Memory()
+        return Snapshot(downloadTotal.load(), uploadTotal.load(), list.toArray(), currentMem)
     }
 
     // CloseIf：先经 Range 收集命中 pred 的 Tracker 到数组，再在回调外逐个关闭
@@ -297,6 +298,7 @@ public class TCPTracker <: Tracker & ClosableTracker & constant.Conn & net.SlabC
     let info: TrackerInfo
     let manager: Manager
     let acc: TrafficAcc
+    let closed: AtomicBool = AtomicBool(false)
     // 内层整链都堆外合格才走快路径；记账仍在本层，绝不因提速丢掉流量统计。
     let slabInner: Option<net.SlabConn>
 
@@ -412,6 +414,9 @@ public class TCPTracker <: Tracker & ClosableTracker & constant.Conn & net.SlabC
     }
 
     public func Close(): Unit {
+        if (!closed.compareAndSwap(false, true)) {
+            return
+        }
         acc.flush()
         manager.Leave(this)
         conn.Close()
@@ -499,6 +504,7 @@ public class UDPTracker <: Tracker & ClosableTracker & constant.PacketConn {
     let info: TrackerInfo
     let manager: Manager
     let acc: TrafficAcc
+    let closed: AtomicBool = AtomicBool(false)
 
     init(conn: constant.PacketConn, manager: Manager, info: TrackerInfo, pushToManager: Bool) {
         this.conn = conn
@@ -534,6 +540,9 @@ public class UDPTracker <: Tracker & ClosableTracker & constant.PacketConn {
     }
 
     public func Close(): Unit {
+        if (!closed.compareAndSwap(false, true)) {
+            return
+        }
         acc.flush()
         manager.Leave(this)
         conn.Close()
