@@ -123,6 +123,7 @@ public class Tuic <: Base {
     private let option: TuicOption
     private let mu: Mutex = Mutex()
     private var client: Option<tuic.TuicClient> = None
+    private var closed: Bool = false
 
     init(baseOpt: BaseOption, option: TuicOption) {
         super(baseOpt)
@@ -131,14 +132,17 @@ public class Tuic <: Base {
 
     private func ensureClient(): tuic.TuicClient {
         mu.lock()
-        if (let Some(c) <- client) {
-            if (c.IsAlive()) {
-                mu.unlock()
-                return c
-            }
-            client = None
-        }
         try {
+            if (closed) {
+                throw Exception("tuic adapter closed")
+            }
+            if (let Some(c) <- client) {
+                if (c.IsAlive()) {
+                    return c
+                }
+                c.Close()
+                client = None
+            }
             let opts = tuic.TuicClientOptions()
             opts.server = option.Server
             opts.port = UInt16(option.Port)
@@ -164,6 +168,7 @@ public class Tuic <: Base {
             let c = tuic.TuicClient(opts)
             let err = c.Connect()
             if (err.isSome()) {
+                c.Close()
                 throw Exception("tuic connect: ${err.getOrThrow().message}")
             }
             client = Some(c)
@@ -200,6 +205,22 @@ public class Tuic <: Base {
         let info = super.ProxyInfo()
         info.DialerProxy = option.Basic.DialerProxy
         return info
+    }
+
+    public func Close(): Unit {
+        var c: Option<tuic.TuicClient> = None
+        mu.lock()
+        try {
+            closed = true
+            c = client
+            client = None
+        } finally {
+            mu.unlock()
+        }
+        if (let Some(h) <- c) {
+            h.Close()
+        }
+        super.Close()
     }
 }
 

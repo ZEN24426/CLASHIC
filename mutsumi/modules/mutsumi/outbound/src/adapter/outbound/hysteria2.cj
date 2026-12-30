@@ -198,6 +198,7 @@ public class Hysteria2 <: Base {
     private let option: Hysteria2Option
     private let mu: Mutex = Mutex()
     private var client: Option<hy.Hysteria2Client> = None
+    private var closed: Bool = false
 
     init(baseOpt: BaseOption, option: Hysteria2Option) {
         super(baseOpt)
@@ -206,67 +207,72 @@ public class Hysteria2 <: Base {
 
     private func ensureClient(): hy.Hysteria2Client {
         mu.lock()
-        if (let Some(c) <- client) {
-            if (c.IsAlive()) {
-                mu.unlock()
-                return c
-            }
-            client = None
-        }
         try {
-        let opts = hy.Hysteria2Options()
-        opts.server = option.Server
-        opts.port = UInt16(option.Port)
-        opts.sni = option.SNI
-        opts.password = option.Password
-        opts.skipVerify = option.SkipCertVerify
-        if (option.ALPN.size > 0) {
-            opts.alpn = option.ALPN[0]
-        }
-        if (option.Obfs == "salamander") {
-            opts.obfsType = "salamander"
-            opts.obfsPassword = option.ObfsPassword
-        } else if (option.Obfs == "gecko") {
-            opts.obfsType = "gecko"
-            opts.obfsPassword = option.ObfsPassword
-            opts.geckoMinPacket = option.ObfsMinPacketSize
-            opts.geckoMaxPacket = option.ObfsMaxPacketSize
-        } else {
-            opts.obfsPassword = ""
-        }
-        opts.downMbps = parseBandwidth(option.Down)
-        opts.upMbps = parseBandwidth(option.Up)
-        if (option.Ports != "") {
-            opts.ports = hy.ParsePorts(option.Ports)
-            if (opts.ports.size == 0) {
-                opts.ports.add(UInt16(option.Port))
+            if (closed) {
+                throw Exception("hysteria2 adapter closed")
             }
-        }
-        opts.hopIntervalMs = parseHopInterval(option.HopInterval)
-        let c = hy.Hysteria2Client(opts)
-        var ipText = option.Server
-        var literal = true
-        try {
-            let ip = snet.IPAddress.parse(option.Server)
-            ipText = ip.toString()
-        } catch (_: Exception) {
-            literal = false
-        }
-        if (!literal) {
-            let (ip, rerr) = resolver.ResolveIP(context.Background(), option.Server)
-            if (rerr.isSome()) {
-                throw Exception("hysteria2 resolve ${option.Server}: ${rerr.getOrThrow().message}")
+            if (let Some(c) <- client) {
+                if (c.IsAlive()) {
+                    return c
+                }
+                c.Close()
+                client = None
             }
-            ipText = ip.toString()
-        }
-        let addr = snet.IPSocketAddress(snet.IPAddress.parse(ipText), UInt16(option.Port))
-        let cerr = c.Connect(addr)
-        if (cerr.isSome()) {
-            Warnln("hysteria2 connect: ${c.LastError()}")
-            throw Exception("hysteria2 connect: ${c.LastError()}")
-        }
-        client = Some(c)
-        return c
+            let opts = hy.Hysteria2Options()
+            opts.server = option.Server
+            opts.port = UInt16(option.Port)
+            opts.sni = option.SNI
+            opts.password = option.Password
+            opts.skipVerify = option.SkipCertVerify
+            if (option.ALPN.size > 0) {
+                opts.alpn = option.ALPN[0]
+            }
+            if (option.Obfs == "salamander") {
+                opts.obfsType = "salamander"
+                opts.obfsPassword = option.ObfsPassword
+            } else if (option.Obfs == "gecko") {
+                opts.obfsType = "gecko"
+                opts.obfsPassword = option.ObfsPassword
+                opts.geckoMinPacket = option.ObfsMinPacketSize
+                opts.geckoMaxPacket = option.ObfsMaxPacketSize
+            } else {
+                opts.obfsPassword = ""
+            }
+            opts.downMbps = parseBandwidth(option.Down)
+            opts.upMbps = parseBandwidth(option.Up)
+            if (option.Ports != "") {
+                opts.ports = hy.ParsePorts(option.Ports)
+                if (opts.ports.size == 0) {
+                    opts.ports.add(UInt16(option.Port))
+                }
+            }
+            opts.hopIntervalMs = parseHopInterval(option.HopInterval)
+            let c = hy.Hysteria2Client(opts)
+            var ipText = option.Server
+            var literal = true
+            try {
+                let ip = snet.IPAddress.parse(option.Server)
+                ipText = ip.toString()
+            } catch (_: Exception) {
+                literal = false
+            }
+            if (!literal) {
+                let (ip, rerr) = resolver.ResolveIP(context.Background(), option.Server)
+                if (rerr.isSome()) {
+                    c.Close()
+                    throw Exception("hysteria2 resolve ${option.Server}: ${rerr.getOrThrow().message}")
+                }
+                ipText = ip.toString()
+            }
+            let addr = snet.IPSocketAddress(snet.IPAddress.parse(ipText), UInt16(option.Port))
+            let cerr = c.Connect(addr)
+            if (cerr.isSome()) {
+                c.Close()
+                Warnln("hysteria2 connect: ${c.LastError()}")
+                throw Exception("hysteria2 connect: ${c.LastError()}")
+            }
+            client = Some(c)
+            return c
         } finally {
             mu.unlock()
         }
@@ -304,10 +310,15 @@ public class Hysteria2 <: Base {
     }
 
     public func Close(): Unit {
+        var c: Option<hy.Hysteria2Client> = None
         mu.lock()
-        let c = client
-        client = None
-        mu.unlock()
+        try {
+            closed = true
+            c = client
+            client = None
+        } finally {
+            mu.unlock()
+        }
         if (let Some(h) <- c) {
             h.Close()
         }

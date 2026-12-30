@@ -64,6 +64,7 @@ public class TuicTCPConn <: cnet.Conn {
     private let qc: quic.QuicClient
     private let id: Int64
     private var pending: Array<Byte> = Array<Byte>(0, repeat: 0)
+    private let lock: Mutex = Mutex()
     private var closed: Bool = false
     private let localV: cnet.Addr
     private let remoteV: cnet.Addr
@@ -75,6 +76,28 @@ public class TuicTCPConn <: cnet.Conn {
         this.localV = TuicAddrV(local)
         this.remoteV = TuicAddrV(remote)
         this.pending = initial
+    }
+
+    private func isClosed(): Bool {
+        lock.lock()
+        try {
+            return closed
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private func markClosed(): Bool {
+        lock.lock()
+        try {
+            if (closed) {
+                return false
+            }
+            closed = true
+            return true
+        } finally {
+            lock.unlock()
+        }
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -89,13 +112,13 @@ public class TuicTCPConn <: cnet.Conn {
             return (n, None)
         }
         while (true) {
-            if (closed || qc.IsClosed()) {
+            if (isClosed() || qc.IsClosed()) {
                 return (0, Some(cnet.EOFException()))
             }
             match (qc.ReadStream(id)) {
                 case Some(data) =>
                     if (data.size == 0) {
-                        closed = true
+                        let _ = markClosed()
                         return (0, Some(cnet.EOFException()))
                     }
                     let n = min(Int64(data.size), length)
@@ -112,7 +135,7 @@ public class TuicTCPConn <: cnet.Conn {
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        if (closed) {
+        if (isClosed()) {
             return (0, Some(Exception("tuic stream closed")))
         }
         let copy = Array<Byte>(length, repeat: 0)
@@ -124,8 +147,7 @@ public class TuicTCPConn <: cnet.Conn {
     }
 
     public func Close(): Unit {
-        if (!closed) {
-            closed = true
+        if (markClosed()) {
             qc.CloseStream(id)
         }
     }
@@ -166,13 +188,22 @@ public class TuicUDPConn {
 
     @OverflowWrapping
     public func Send(payload: Array<Byte>): Bool {
-        if (closed) {
+        lock.lock()
+        var pid: UInt16 = 0
+        var alreadyClosed = false
+        try {
+            if (closed) {
+                alreadyClosed = true
+            } else {
+                pid = pktId
+                pktId += 1
+            }
+        } finally {
+            lock.unlock()
+        }
+        if (alreadyClosed) {
             return false
         }
-        lock.lock()
-        let pid = pktId
-        pktId += 1
-        lock.unlock()
         let maxPayload = client.MaxDatagramPayload()
         let streamMode = client.RelayMode() == "quic"
         let chunks = Int64((Int64(payload.size) + maxPayload - 1) / maxPayload)
@@ -219,7 +250,14 @@ public class TuicUDPConn {
     }
 
     public func Receive(): Option<Array<Byte>> {
-        if (closed) {
+        lock.lock()
+        var alreadyClosed = false
+        try {
+            alreadyClosed = closed
+        } finally {
+            lock.unlock()
+        }
+        if (alreadyClosed) {
             return None
         }
         return inbox.Pop()
@@ -230,8 +268,17 @@ public class TuicUDPConn {
     }
 
     public func Close(): Unit {
-        if (!closed) {
-            closed = true
+        lock.lock()
+        var first = false
+        try {
+            if (!closed) {
+                closed = true
+                first = true
+            }
+        } finally {
+            lock.unlock()
+        }
+        if (first) {
             client.DropAssoc(assocId)
         }
     }
@@ -243,6 +290,7 @@ public class TuicClient {
     private var qc: Option<quic.QuicClient> = None
     private var closed: Bool = false
     private var pollStarted: Bool = false
+    private var generation: Int64 = 0
     private let inboxes: HashMap<UInt16, TuicUdpInbox> = HashMap<UInt16, TuicUdpInbox>()
     private let defrag: TuicDefrag = TuicDefrag()
     private var nextAssoc: UInt16 = 1
@@ -281,6 +329,7 @@ public class TuicClient {
         qopts.handshakeTimeoutMs = options.requestTimeoutMs
         let q = quic.QuicClient(qopts)
         if (let Some(e) <- q.Dial(IPSocketAddress(IPAddress.parse(ipText), options.port))) {
+            q.Close()
             return Some(e)
         }
         // TUIC v5 token：TLS exporter(label=uuid, context=password, 32B)
@@ -300,16 +349,22 @@ public class TuicClient {
             q.Close()
             return Some(Exception("tuic: auth write failed"))
         }
+        let gen = installSession(q)
+        spawn { pollLoop(q, gen) }
+        return None
+    }
+
+    private func installSession(q: quic.QuicClient): Int64 {
         lock.lock()
         try {
+            generation += 1
             qc = Some(q)
             closed = false
             pollStarted = true
+            return generation
         } finally {
             lock.unlock()
         }
-        spawn { pollLoop(q) }
-        return None
     }
 
     public func MaxDatagramPayload(): Int64 {
@@ -322,8 +377,12 @@ public class TuicClient {
 
     public func SendPacketStream(raw: Array<Byte>): Bool {
         lock.lock()
-        let qOpt = qc
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        try {
+            qOpt = qc
+        } finally {
+            lock.unlock()
+        }
         match (qOpt) {
             case Some(q) =>
                 let sid = q.OpenUniStream()
@@ -335,8 +394,12 @@ public class TuicClient {
 
     public func SendDatagram(raw: Array<Byte>): Bool {
         lock.lock()
-        let qOpt = qc
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        try {
+            qOpt = qc
+        } finally {
+            lock.unlock()
+        }
         match (qOpt) {
             case Some(q) => return q.SendDatagram(raw)
             case None => return false
@@ -345,9 +408,14 @@ public class TuicClient {
 
     public func IsAlive(): Bool {
         lock.lock()
-        let qOpt = qc
-        let done = closed
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        var done = false
+        try {
+            qOpt = qc
+            done = closed
+        } finally {
+            lock.unlock()
+        }
         if (done) { return false }
         match (qOpt) {
             case Some(q) => return !q.IsClosed()
@@ -355,36 +423,63 @@ public class TuicClient {
         }
     }
 
-    private func pollLoop(q: quic.QuicClient): Unit {
-        lastHeartbeatMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
-        while (true) {
-            lock.lock()
-            let done = closed
+    private func finishPoll(gen: Int64, q: quic.QuicClient): Unit {
+        lock.lock()
+        try {
+            if (generation == gen) {
+                closed = true
+                qc = None
+                try { inboxes.clear() } catch (_: Exception) {}
+            }
+        } finally {
             lock.unlock()
-            if (done || q.IsClosed()) {
-                break
-            }
-            q.PollBlocking()
-            for (dg in q.TakeDatagrams()) {
-                handleDatagram(dg)
-            }
-            var uniCount: Int64 = 0
-            while (uniCount < 64) {
-                let uniOpt = q.AcceptUniStream()
-                if (uniOpt.isNone()) { break }
-                uniCount += 1
-                readPacketStream(q, uniOpt.getOrThrow())
-            }
-            let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            if (now - lastDefragMs > 2000) {
-                lastDefragMs = now
-                defrag.DropOld()
-            }
-            if (options.heartbeatMs > 0 && now - lastHeartbeatMs >= options.heartbeatMs) {
-                lastHeartbeatMs = now
-                let _ = q.SendDatagram([UInt8(TuicVersion), UInt8(0x04)])
-            }
         }
+        q.Close()
+    }
+
+    private func pollLoop(q: quic.QuicClient, gen: Int64): Unit {
+        lastHeartbeatMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        try {
+            while (true) {
+                lock.lock()
+                var done = false
+                try {
+                    done = closed
+                } finally {
+                    lock.unlock()
+                }
+                if (done || q.IsClosed()) {
+                    break
+                }
+                q.PollBlocking()
+                for (dg in q.TakeDatagrams()) {
+                    handleDatagram(dg)
+                }
+                var uniCount: Int64 = 0
+                while (uniCount < 64) {
+                    let uniOpt = q.AcceptUniStream()
+                    if (uniOpt.isNone()) { break }
+                    uniCount += 1
+                    readPacketStream(q, uniOpt.getOrThrow())
+                }
+                let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+                if (now - lastDefragMs > 2000) {
+                    lastDefragMs = now
+                    defrag.DropOld()
+                }
+                if (options.heartbeatMs > 0 && now - lastHeartbeatMs >= options.heartbeatMs) {
+                    lastHeartbeatMs = now
+                    let _ = q.SendDatagram([UInt8(TuicVersion), UInt8(0x04)])
+                }
+            }
+        } catch (_: Exception) {
+            finishPoll(gen, q)
+            return
+        } catch (_: Error) {
+            finishPoll(gen, q)
+            return
+        }
+        finishPoll(gen, q)
     }
 
     private func readPacketStream(q: quic.QuicClient, id: Int64): Unit {
@@ -421,8 +516,12 @@ public class TuicClient {
 
     public func WaitRecv(timeout: Duration): Unit {
         lock.lock()
-        let qOpt = qc
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        try {
+            qOpt = qc
+        } finally {
+            lock.unlock()
+        }
         if (let Some(q) <- qOpt) {
             q.WaitRecv(timeout)
         }
@@ -430,8 +529,12 @@ public class TuicClient {
 
     public func DialTCP(host: String, port: UInt16): Option<cnet.Conn> {
         lock.lock()
-        let qOpt = qc
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        try {
+            qOpt = qc
+        } finally {
+            lock.unlock()
+        }
         let q = match (qOpt) {
             case Some(v) => v
             case None => return None
@@ -457,7 +560,7 @@ public class TuicClient {
     public func OpenUDP(remote: String): Option<TuicUDPConn> {
         lock.lock()
         try {
-            if (qc.isNone()) {
+            if (closed || qc.isNone()) {
                 return None
             }
             var id = nextAssoc
@@ -475,9 +578,13 @@ public class TuicClient {
 
     func DropAssoc(assocId: UInt16): Unit {
         lock.lock()
-        let qOpt = qc
-        inboxes.remove(assocId)
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        try {
+            qOpt = qc
+            inboxes.remove(assocId)
+        } finally {
+            lock.unlock()
+        }
         if (let Some(q) <- qOpt) {
             let frame = ArrayList<Byte>()
             frame.add(TuicVersion)
@@ -491,11 +598,15 @@ public class TuicClient {
 
     public func Close(): Unit {
         lock.lock()
-        let qOpt = qc
-        closed = true
-        qc = None
-        try { inboxes.clear() } catch (_: Exception) {}
-        lock.unlock()
+        var qOpt: Option<quic.QuicClient> = None
+        try {
+            qOpt = qc
+            closed = true
+            qc = None
+            try { inboxes.clear() } catch (_: Exception) {}
+        } finally {
+            lock.unlock()
+        }
         if (let Some(q) <- qOpt) {
             q.Close()
         }

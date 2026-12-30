@@ -40,11 +40,34 @@ public class Hysteria2TCPConn {
     private let readBuf: Array<Byte> = Array<Byte>(65536, repeat: 0)
     private var responseParsed: Bool = false
     private var fin: Bool = false
+    private let lock: Mutex = Mutex()
     private var closed: Bool = false
 
     init(client: Hysteria2Client, streamId: Int64) {
         this.client = client
         this.streamId = streamId
+    }
+
+    private func isClosed(): Bool {
+        lock.lock()
+        try {
+            return closed
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    private func markClosed(): Bool {
+        lock.lock()
+        try {
+            if (closed) {
+                return false
+            }
+            closed = true
+            return true
+        } finally {
+            lock.unlock()
+        }
     }
 
     private func fill(): Unit {
@@ -66,10 +89,10 @@ public class Hysteria2TCPConn {
 
     // 首个服务器数据前有 TCPResponse 头；解析后返回剩余载荷。
     public func Read(): Option<Array<Byte>> {
-        if (closed) {
+        if (isClosed()) {
             return Some(Array<Byte>(0, repeat: 0))
         }
-        while (!closed) {
+        while (!isClosed()) {
             if (responseParsed && buffer.Size() == 0) {
                 // 响应头已解析后的热路径：直接读进复用缓冲，零分配返回临时视图。
                 if (let Some(n) <- client.Quic().ReadStreamInto(streamId, readBuf)) {
@@ -87,7 +110,7 @@ public class Hysteria2TCPConn {
                         let (ok, msg, payload) = parsed
                         if (!ok) {
                             client.setError("tcp request rejected: ${msg}")
-                            closed = true
+                            let _ = markClosed()
                             return Some(Array<Byte>(0, repeat: 0))
                         }
                         // payload 已是头之后的独立数组，直接回队，省掉旧代码逐字节的 remain 重建。
@@ -123,17 +146,16 @@ public class Hysteria2TCPConn {
     }
 
     public func Write(data: Array<Byte>): Bool {
-        if (closed) {
+        if (isClosed()) {
             return false
         }
         return client.Quic().WriteStream(streamId, data, false)
     }
 
     public func Close(): Unit {
-        if (!closed) {
+        if (markClosed()) {
             let _ = client.Quic().WriteStream(streamId, Array<Byte>(0, repeat: 0), true)
             client.Quic().CloseStream(streamId)
-            closed = true
         }
     }
 }
@@ -257,6 +279,7 @@ public class Hysteria2Client {
     private let connMux: Mutex = Mutex()
     private var quic: Option<QuicClient> = None
     private var auth: Option<H3Client> = None
+    private var generation: Int64 = 0
     private var serverUdpEnabled: Bool = false
     private var lastError: String = ""
     private var portIndex: Int64 = 0
@@ -309,6 +332,7 @@ public class Hysteria2Client {
         let derr = qc.Dial(serverAddr)
         if (derr.isSome()) {
             lastError = qc.LastError()
+            qc.Close()
             return derr
         }
         let h3 = H3Client(qc)
@@ -325,16 +349,19 @@ public class Hysteria2Client {
         let idOpt = h3.Request(headers)
         if (idOpt.isNone()) {
             lastError = "auth request failed"
+            qc.Close()
             return Some(Exception(lastError))
         }
         let resp = h3.ReadResponse(idOpt.getOrThrow(), Int64(5000))
         if (resp.isNone()) {
             lastError = "auth timeout"
+            qc.Close()
             return Some(Exception(lastError))
         }
         let r = resp.getOrThrow()
         if (r.status != StatusAuthOK) {
             lastError = "auth rejected: ${r.status}"
+            qc.Close()
             return Some(Exception(lastError))
         }
         var respRx: Int64 = 0
@@ -362,10 +389,7 @@ public class Hysteria2Client {
         } else if (actualTx > 0) {
             qc.SetBrutalRate(actualTx)
         }
-        connMux.lock()
-        quic = Some(qc)
-        auth = Some(h3)
-        connMux.unlock()
+        let gen = installSession(qc, h3)
         // 后台收包/ACK：空闲时也持续驱动 QUIC，避免 ACK 饥饿导致 PTO/RTT 膨胀。
         // 这里用阻塞式驱动而不是 Poll()+固定 2ms sleep：阻塞期间线程停在 socket 的
         // receiveTimeout 上（不持状态锁、不空转抢锁），有包时立刻处理，没包时让出 CPU。
@@ -375,12 +399,50 @@ public class Hysteria2Client {
             while (!qc.IsClosed()) {
                 try {
                     qc.PollBlocking()
+                } catch (_: Exception) {
+                    qc.Close()
                 } catch (_: Error) {
-                    // 单次驱动的运行时错误不应终止收包循环。
+                    qc.Close()
                 }
             }
+            cleanupQuic(gen, qc)
         }
         return None
+    }
+
+    private func installSession(q: QuicClient, h3: H3Client): Int64 {
+        connMux.lock()
+        try {
+            generation += 1
+            quic = Some(q)
+            auth = Some(h3)
+            return generation
+        } finally {
+            connMux.unlock()
+        }
+    }
+
+    private func cleanupQuic(gen: Int64, q: QuicClient): Unit {
+        connMux.lock()
+        var current = false
+        try {
+            current = generation == gen
+            if (current) {
+                quic = None
+                auth = None
+            }
+        } finally {
+            connMux.unlock()
+        }
+        if (current) {
+            udpMux.lock()
+            try {
+                udpInboxes.clear()
+            } finally {
+                udpMux.unlock()
+            }
+        }
+        q.Close()
     }
 
     public func Quic(): QuicClient {

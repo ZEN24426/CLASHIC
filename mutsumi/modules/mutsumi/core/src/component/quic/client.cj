@@ -151,20 +151,26 @@ public class QuicClient {
     }
 
     public func IsClosed(): Bool {
+        var didClose = false
+        var result = false
         lock.lock()
         try {
             if (closed) {
-                return true
+                result = true
+            } else if (lastRecvMs > 0 && DateTime.now().toUnixTimeStamp().toMilliseconds() - lastRecvMs > 15000) {
+                // 服务端 10s keepalive + 30s idle；15s 无任何数据报即视为失效，触发适配层重连。
+                closeLocked()
+                didClose = true
+                result = true
             }
-            // 服务端 10s keepalive + 30s idle；15s 无任何数据报即视为失效，触发适配层重连。
-            if (lastRecvMs > 0 && DateTime.now().toUnixTimeStamp().toMilliseconds() - lastRecvMs > 15000) {
-                closed = true
-                return true
-            }
-            return false
         } finally {
             lock.unlock()
         }
+        if (didClose) {
+            recvWake.signal()
+            sendWake.signal()
+        }
+        return result
     }
 
     public func DcidLen(): Int64 {
@@ -207,6 +213,7 @@ public class QuicClient {
         let tlsClient = QuicTlsClient(options.serverName, options.alpn, options.verify)
         if (!tlsClient.Valid()) {
             lastError = "tls bridge init failed"
+            this.Close()
             return Some(Exception(lastError))
         }
         tls = Some(tlsClient)
@@ -220,6 +227,7 @@ public class QuicClient {
         transportParams = params.Encode()
         if (!tlsClient.SetTransportParams(transportParams)) {
             lastError = "transport params rejected"
+            this.Close()
             return Some(Exception(lastError))
         }
         let bindHost = if (server.address.toString().contains(":")) { "::" } else { "0.0.0.0" }
@@ -227,11 +235,13 @@ public class QuicClient {
         if (sOpt.isNone()) {
             let e = sErr.getOrThrow()
             lastError = "udp socket: ${e.message}"
+            this.Close()
             return Some(e)
         }
         sock = sOpt
         if (tlsClient.Handshake() < 0) {
             lastError = "tls handshake: ${tlsClient.LastError()}"
+            this.Close()
             return Some(Exception(lastError))
         }
         let ch = tlsClient.TakeCrypto()
@@ -248,6 +258,7 @@ public class QuicClient {
         }
         if (!handshakeDone) {
             lastError = if (lastError != "") { lastError } else { "handshake timeout" }
+            this.Close()
             return Some(Exception(lastError))
         }
         return None
@@ -322,18 +333,23 @@ public class QuicClient {
         serverAddr = addr
     }
 
+    // 调用方须持有 lock。
+    private func closeLocked(): Unit {
+        closed = true
+        if (let Some(s) <- sock) {
+            s.Close()
+            sock = None
+        }
+        if (let Some(t) <- tls) {
+            t.Close()
+            tls = None
+        }
+    }
+
     public func Close(): Unit {
         lock.lock()
         try {
-            closed = true
-            if (let Some(s) <- sock) {
-                s.Close()
-                sock = None
-            }
-            if (let Some(t) <- tls) {
-                t.Close()
-                tls = None
-            }
+            closeLocked()
         } finally {
             lock.unlock()
         }
@@ -425,13 +441,17 @@ public class QuicClient {
 
     public func ExportKeyingMaterial(label: Array<Byte>, context: Array<Byte>,
         length: Int64): Option<Array<Byte>> {
-        // tls 由收包线程在锁内改写，快照后在锁外做导出（叶锁不嵌套）。
         lock.lock()
-        let t = this.tls
-        lock.unlock()
-        match (t) {
-            case Some(x) => return x.ExportKeyingMaterial(label, context, length)
-            case None => return None
+        try {
+            if (closed) {
+                return None
+            }
+            match (this.tls) {
+                case Some(x) => return x.ExportKeyingMaterial(label, context, length)
+                case None => return None
+            }
+        } finally {
+            lock.unlock()
         }
     }
 

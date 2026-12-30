@@ -4,6 +4,7 @@ package mutsumi_core.component.quic
 // TLS 1.3 由 OpenSSL 完成；QUIC 报文/帧/流由本包实现。
 
 import std.collection.ArrayList
+import std.sync.Mutex
 import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool,
     SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
@@ -90,179 +91,251 @@ public class TlsSecret {
 }
 
 public open class QuicTlsSession {
+    private let mu: Mutex = Mutex()
+    private var closed: Bool = false
     protected var handle: CPointer<Unit> = CPointer<Unit>()
 
     protected init() {
     }
 
+    // 调用方须持有 mu。
+    private func releaseHandleLocked(): Unit {
+        if (!handle.isNull()) {
+            unsafe { qh_tls_free(handle) }
+            handle = CPointer<Unit>()
+        }
+    }
+
+    protected func installHandle(h: CPointer<Unit>): Unit {
+        mu.lock()
+        try {
+            releaseHandleLocked()
+            handle = h
+            closed = false
+        } finally {
+            mu.unlock()
+        }
+    }
+
     public func Valid(): Bool {
-        return !handle.isNull()
+        mu.lock()
+        try {
+            return !closed && !handle.isNull()
+        } finally {
+            mu.unlock()
+        }
     }
 
     public func SetTransportParams(params: Array<Byte>): Bool {
-        if (handle.isNull()) {
-            return false
+        mu.lock()
+        try {
+            if (closed || handle.isNull()) {
+                return false
+            }
+            let r = quicPinned(params, { p => unsafe {
+                qh_tls_set_transport_params(handle, p, UIntNative(params.size))
+            } })
+            return r == 1
+        } finally {
+            mu.unlock()
         }
-        let r = quicPinned(params, { p => unsafe {
-            qh_tls_set_transport_params(handle, p, UIntNative(params.size))
-        } })
-        return r == 1
     }
 
     public func Handshake(): Int32 {
-        if (handle.isNull()) {
-            return -1
+        mu.lock()
+        try {
+            if (closed || handle.isNull()) {
+                return -1
+            }
+            return unsafe { qh_tls_handshake(handle) }
+        } finally {
+            mu.unlock()
         }
-        return unsafe { qh_tls_handshake(handle) }
     }
 
     public func Feed(data: Array<Byte>): Int32 {
-        if (handle.isNull()) {
-            return -1
+        mu.lock()
+        try {
+            if (closed || handle.isNull()) {
+                return -1
+            }
+            return quicPinned(data, { p => unsafe {
+                qh_tls_feed(handle, p, UIntNative(data.size))
+            } })
+        } finally {
+            mu.unlock()
         }
-        return quicPinned(data, { p => unsafe {
-            qh_tls_feed(handle, p, UIntNative(data.size))
-        } })
     }
 
     // RFC 5705 / TLS 1.3 exporter（TUIC v5 token 用）。
     public func ExportKeyingMaterial(label: Array<Byte>, context: Array<Byte>, length: Int64): Option<Array<Byte>> {
-        if (handle.isNull() || length <= 0 || length > LargeSlabSize) {
-            return None
-        }
-        let out = Array<Byte>(length, repeat: 0)
-        let ctx = if (context.size > 0) { context } else { Array<Byte>(1, repeat: 0) }
-        let smallOut = length <= SmallSlabSize
-        let outSlab = if (smallOut) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+        mu.lock()
         try {
-            let r = quicPinned(label, { lp =>
-                quicPinned(ctx, { cp => unsafe {
-                    qh_tls_export_keying_material(handle, lp, UIntNative(label.size),
-                        cp, UIntNative(context.size), 1, outSlab.ptr, UIntNative(length))
-                } })
-            })
-            if (r != 0) {
+            if (closed || handle.isNull() || length <= 0 || length > LargeSlabSize) {
                 return None
             }
-            CopyRawToArray(outSlab.ptr, out, 0, length)
-            return Some(out)
+            let out = Array<Byte>(length, repeat: 0)
+            let ctx = if (context.size > 0) { context } else { Array<Byte>(1, repeat: 0) }
+            let smallOut = length <= SmallSlabSize
+            let outSlab = if (smallOut) { SmallSlabPool.Borrow() } else { LargeSlabPool.Borrow() }
+            try {
+                let r = quicPinned(label, { lp =>
+                    quicPinned(ctx, { cp => unsafe {
+                        qh_tls_export_keying_material(handle, lp, UIntNative(label.size),
+                            cp, UIntNative(context.size), 1, outSlab.ptr, UIntNative(length))
+                    } })
+                })
+                if (r == 0) {
+                    return None
+                }
+                CopyRawToArray(outSlab.ptr, out, 0, length)
+                return Some(out)
+            } finally {
+                if (smallOut) { SmallSlabPool.Release(outSlab) } else { LargeSlabPool.Release(outSlab) }
+            }
         } finally {
-            if (smallOut) { SmallSlabPool.Release(outSlab) } else { LargeSlabPool.Release(outSlab) }
+            mu.unlock()
         }
     }
 
     public func TakeCrypto(): Array<Byte> {
-        if (handle.isNull()) {
-            return Array<Byte>(0, repeat: 0)
-        }
-        let slab = TinySlabPool.Borrow()
-        var ptr = CPointer<UInt8>()
-        var len: Int64 = 0
-        var ok: Int32 = 0
+        mu.lock()
         try {
-            let pOut = CPointer<CPointer<UInt8>>(slab.ptr)
-            let pLen = unsafe { CPointer<UIntNative>(slab.ptr + 8) }
-            unsafe {
-                pOut.write(CPointer<UInt8>())
-                pLen.write(UIntNative(0))
+            if (closed || handle.isNull()) {
+                return Array<Byte>(0, repeat: 0)
             }
-            ok = unsafe { qh_tls_take_crypto(handle, pOut, pLen) }
-            ptr = unsafe { pOut.read() }
-            len = Int64(unsafe { pLen.read() })
+            var out = Array<Byte>(0, repeat: 0)
+            let slab = TinySlabPool.Borrow()
+            var ptr = CPointer<UInt8>()
+            var len: Int64 = 0
+            var ok: Int32 = 0
+            try {
+                let pOut = CPointer<CPointer<UInt8>>(slab.ptr)
+                let pLen = unsafe { CPointer<UIntNative>(slab.ptr + 8) }
+                unsafe {
+                    pOut.write(CPointer<UInt8>())
+                    pLen.write(UIntNative(0))
+                }
+                ok = unsafe { qh_tls_take_crypto(handle, pOut, pLen) }
+                ptr = unsafe { pOut.read() }
+                len = Int64(unsafe { pLen.read() })
+                if (ok != 0 && !ptr.isNull() && len > 0) {
+                    out = Array<Byte>(len, repeat: 0)
+                    for (i in 0..len) {
+                        out[i] = unsafe { ptr.read(i) }
+                    }
+                }
+            } finally {
+                TinySlabPool.Release(slab)
+                if (!ptr.isNull()) {
+                    unsafe { qh_tls_free_crypto(ptr) }
+                    ptr = CPointer<UInt8>()
+                }
+            }
+            return out
         } finally {
-            TinySlabPool.Release(slab)
+            mu.unlock()
         }
-        if (ok == 0 || ptr.isNull() || len == 0) {
-            if (!ptr.isNull()) {
-                unsafe { qh_tls_free_crypto(ptr) }
-            }
-            return Array<Byte>(0, repeat: 0)
-        }
-        let out = Array<Byte>(len, repeat: 0)
-        for (i in 0..len) {
-            out[i] = unsafe { ptr.read(i) }
-        }
-        unsafe { qh_tls_free_crypto(ptr) }
-        return out
     }
 
     public func TakeSecrets(): ArrayList<TlsSecret> {
-        let out = ArrayList<TlsSecret>()
-        if (handle.isNull()) {
-            return out
-        }
-        let slab = TinySlabPool.Borrow()
+        mu.lock()
         try {
-            let pLevel = unsafe { CPointer<UInt32>(slab.ptr + 64) }
-            let pDir = unsafe { CPointer<UInt32>(slab.ptr + 68) }
-            let pLen = unsafe { CPointer<UIntNative>(slab.ptr + 72) }
-            while (true) {
-                unsafe { pLen.write(UIntNative(0)) }
-                let ok = unsafe {
-                    qh_tls_take_secret(handle, pLevel, pDir, slab.ptr, UIntNative(64), pLen)
-                }
-                if (ok == 0) {
-                    break
-                }
-                let len = Int64(unsafe { pLen.read() })
-                let level = unsafe { pLevel.read() }
-                let dir = unsafe { pDir.read() }
-                let data = Array<Byte>(len, repeat: 0)
-                if (len > 0) {
-                    CopyRawToArray(slab.ptr, data, 0, len)
-                }
-                out.add(TlsSecret(level, dir, data))
+            let out = ArrayList<TlsSecret>()
+            if (closed || handle.isNull()) {
+                return out
             }
+            let slab = TinySlabPool.Borrow()
+            try {
+                let pLevel = unsafe { CPointer<UInt32>(slab.ptr + 64) }
+                let pDir = unsafe { CPointer<UInt32>(slab.ptr + 68) }
+                let pLen = unsafe { CPointer<UIntNative>(slab.ptr + 72) }
+                while (true) {
+                    unsafe { pLen.write(UIntNative(0)) }
+                    let ok = unsafe {
+                        qh_tls_take_secret(handle, pLevel, pDir, slab.ptr, UIntNative(64), pLen)
+                    }
+                    if (ok == 0) {
+                        break
+                    }
+                    let len = Int64(unsafe { pLen.read() })
+                    let level = unsafe { pLevel.read() }
+                    let dir = unsafe { pDir.read() }
+                    let data = Array<Byte>(len, repeat: 0)
+                    if (len > 0) {
+                        CopyRawToArray(slab.ptr, data, 0, len)
+                    }
+                    out.add(TlsSecret(level, dir, data))
+                }
+            } finally {
+                TinySlabPool.Release(slab)
+            }
+            return out
         } finally {
-            TinySlabPool.Release(slab)
+            mu.unlock()
         }
-        return out
     }
 
     public func TakePeerTransportParams(): Option<Array<Byte>> {
-        if (handle.isNull()) {
-            return None
-        }
-        let slab = TinySlabPool.Borrow()
-        var ptr = CPointer<UInt8>()
-        var len: Int64 = 0
-        var ok: Int32 = 0
+        mu.lock()
         try {
-            let pOut = CPointer<CPointer<UInt8>>(slab.ptr)
-            let pLen = unsafe { CPointer<UIntNative>(slab.ptr + 8) }
-            unsafe {
-                pOut.write(CPointer<UInt8>())
-                pLen.write(UIntNative(0))
+            if (closed || handle.isNull()) {
+                return None
             }
-            ok = unsafe { qh_tls_take_peer_params(handle, pOut, pLen) }
-            ptr = unsafe { pOut.read() }
-            len = Int64(unsafe { pLen.read() })
+            var out: Option<Array<Byte>> = None
+            let slab = TinySlabPool.Borrow()
+            var ptr = CPointer<UInt8>()
+            var len: Int64 = 0
+            var ok: Int32 = 0
+            try {
+                let pOut = CPointer<CPointer<UInt8>>(slab.ptr)
+                let pLen = unsafe { CPointer<UIntNative>(slab.ptr + 8) }
+                unsafe {
+                    pOut.write(CPointer<UInt8>())
+                    pLen.write(UIntNative(0))
+                }
+                ok = unsafe { qh_tls_take_peer_params(handle, pOut, pLen) }
+                ptr = unsafe { pOut.read() }
+                len = Int64(unsafe { pLen.read() })
+                if (ok != 0 && !ptr.isNull() && len > 0) {
+                    let data = Array<Byte>(len, repeat: 0)
+                    for (i in 0..len) {
+                        data[i] = unsafe { ptr.read(i) }
+                    }
+                    out = Some(data)
+                }
+            } finally {
+                TinySlabPool.Release(slab)
+                if (!ptr.isNull()) {
+                    unsafe { qh_tls_free_crypto(ptr) }
+                    ptr = CPointer<UInt8>()
+                }
+            }
+            return out
         } finally {
-            TinySlabPool.Release(slab)
+            mu.unlock()
         }
-        if (ok == 0 || ptr.isNull() || len == 0) {
-            if (!ptr.isNull()) {
-                unsafe { qh_tls_free_crypto(ptr) }
-            }
-            return None
-        }
-        let out = Array<Byte>(len, repeat: 0)
-        for (i in 0..len) {
-            out[i] = unsafe { ptr.read(i) }
-        }
-        unsafe { qh_tls_free_crypto(ptr) }
-        return Some(out)
     }
 
     public func IsDone(): Bool {
-        return !handle.isNull() && unsafe { qh_tls_is_done(handle) == 1 }
+        mu.lock()
+        try {
+            return !closed && !handle.isNull() && unsafe { qh_tls_is_done(handle) == 1 }
+        } finally {
+            mu.unlock()
+        }
     }
 
     public func AlertCode(): Int32 {
-        if (handle.isNull()) {
-            return 0
+        mu.lock()
+        try {
+            if (closed || handle.isNull()) {
+                return 0
+            }
+            return unsafe { qh_tls_alert_code(handle) }
+        } finally {
+            mu.unlock()
         }
-        return unsafe { qh_tls_alert_code(handle) }
     }
 
     public func LastError(): String {
@@ -274,9 +347,12 @@ public open class QuicTlsSession {
     }
 
     public func Close(): Unit {
-        if (!handle.isNull()) {
-            unsafe { qh_tls_free(handle) }
-            handle = CPointer<Unit>()
+        mu.lock()
+        try {
+            closed = true
+            releaseHandleLocked()
+        } finally {
+            mu.unlock()
         }
     }
 }
@@ -285,15 +361,18 @@ public class QuicTlsClient <: QuicTlsSession {
     public init(serverName: String, alpn: String, verify: Bool) {
         super()
         let sn = unsafe { LibC.mallocCString(serverName) }
-        let ap = unsafe { LibC.mallocCString(alpn) }
-        let h = unsafe {
-            qh_tls_new_client(sn, ap, if (verify) { 1 } else { 0 })
+        try {
+            let ap = unsafe { LibC.mallocCString(alpn) }
+            try {
+                this.handle = unsafe {
+                    qh_tls_new_client(sn, ap, if (verify) { 1 } else { 0 })
+                }
+            } finally {
+                unsafe { free(ap) }
+            }
+        } finally {
+            unsafe { free(sn) }
         }
-        unsafe {
-            free(sn)
-            free(ap)
-        }
-        this.handle = h
     }
 }
 
@@ -307,37 +386,59 @@ public class QuicTlsServer <: QuicTlsSession {
 
     private func InitPem(certPem: String, keyPem: String, alpn: String,
         clientCaPem: String, requireClientCert: Bool): Unit {
+        var h = CPointer<Unit>()
         let cert = unsafe { LibC.mallocCString(certPem) }
-        let key = unsafe { LibC.mallocCString(keyPem) }
-        let ap = unsafe { LibC.mallocCString(alpn) }
-        let ca = unsafe { LibC.mallocCString(clientCaPem) }
-        let h = unsafe {
-            qh_tls_new_server_pem(cert, key, ap, ca, if (requireClientCert) { 1 } else { 0 })
+        try {
+            let key = unsafe { LibC.mallocCString(keyPem) }
+            try {
+                let ap = unsafe { LibC.mallocCString(alpn) }
+                try {
+                    let ca = unsafe { LibC.mallocCString(clientCaPem) }
+                    try {
+                        h = unsafe {
+                            qh_tls_new_server_pem(cert, key, ap, ca, if (requireClientCert) { 1 } else { 0 })
+                        }
+                    } finally {
+                        unsafe { free(ca) }
+                    }
+                } finally {
+                    unsafe { free(ap) }
+                }
+            } finally {
+                unsafe { free(key) }
+            }
+        } finally {
+            unsafe { free(cert) }
         }
-        unsafe {
-            free(cert)
-            free(key)
-            free(ap)
-            free(ca)
-        }
-        this.handle = h
+        installHandle(h)
     }
 
     public init(certFile: String, keyFile: String, alpn: String, clientCaFile: String,
         requireClientCert: Bool) {
         super()
+        var h = CPointer<Unit>()
         let cert = unsafe { LibC.mallocCString(certFile) }
-        let key = unsafe { LibC.mallocCString(keyFile) }
-        let ap = unsafe { LibC.mallocCString(alpn) }
-        let ca = unsafe { LibC.mallocCString(clientCaFile) }
-        let h = unsafe {
-            qh_tls_new_server(cert, key, ap, ca, if (requireClientCert) { 1 } else { 0 })
-        }
-        unsafe {
-            free(cert)
-            free(key)
-            free(ap)
-            free(ca)
+        try {
+            let key = unsafe { LibC.mallocCString(keyFile) }
+            try {
+                let ap = unsafe { LibC.mallocCString(alpn) }
+                try {
+                    let ca = unsafe { LibC.mallocCString(clientCaFile) }
+                    try {
+                        h = unsafe {
+                            qh_tls_new_server(cert, key, ap, ca, if (requireClientCert) { 1 } else { 0 })
+                        }
+                    } finally {
+                        unsafe { free(ca) }
+                    }
+                } finally {
+                    unsafe { free(ap) }
+                }
+            } finally {
+                unsafe { free(key) }
+            }
+        } finally {
+            unsafe { free(cert) }
         }
         this.handle = h
     }

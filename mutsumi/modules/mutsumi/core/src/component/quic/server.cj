@@ -521,7 +521,12 @@ public class QuicServerConn {
 
     func MarkClosed(): Unit {
         lock.lock()
-        try { closed = true } finally { lock.unlock() }
+        try {
+            closed = true
+            tls.Close()
+        } finally {
+            lock.unlock()
+        }
         // 连接关闭后两侧等待者都应立刻退出，而不是各自睡满 2ms。
         recvWake.signal()
         sendWake.signal()
@@ -688,6 +693,7 @@ public class QuicServerConn {
                 feedCrypto(level, f.offset, CopyBytes(f.data))
             } else if (f.kind == FrameConnectionClose || f.kind == FrameConnectionCloseApp) {
                 closed = true
+                tls.Close()
                 return
             } else if (f.kind >= FrameStream && f.kind <= 0x0f) {
                 onStreamFrame(f)
@@ -847,6 +853,7 @@ public class QuicServerConn {
                     let r = tls.Feed(buf)
                     if (r < 0) {
                         closed = true
+                        tls.Close()
                         return
                     }
                 }
@@ -1265,6 +1272,7 @@ public class QuicServerConn {
             let idle = min(options.maxIdleTimeoutMs, peerIdleMs)
             if (lastRecvMs > 0 && ((idle > 0 && now - lastRecvMs > idle) || (now - lastRecvMs > 60000))) {
                 closed = true
+                tls.Close()
                 return
             }
             var level: Int64 = 0
@@ -1382,7 +1390,15 @@ public class QuicServerConn {
     // RFC 5705 / TLS 1.3 exporter（TUIC v5 token 用）。
     public func ExportKeyingMaterial(label: Array<Byte>, context: Array<Byte>,
         length: Int64): Option<Array<Byte>> {
-        return this.tls.ExportKeyingMaterial(label, context, length)
+        lock.lock()
+        try {
+            if (closed) {
+                return None
+            }
+            return this.tls.ExportKeyingMaterial(label, context, length)
+        } finally {
+            lock.unlock()
+        }
     }
 
     public func AcceptUniStream(): Option<Int64> {
@@ -1626,6 +1642,7 @@ public class QuicServerConn {
         lock.lock()
         try {
             closed = true
+            tls.Close()
         } finally {
             lock.unlock()
         }
