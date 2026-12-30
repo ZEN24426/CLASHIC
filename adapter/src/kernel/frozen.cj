@@ -8,8 +8,8 @@ public class KernelFrozenFace {
     public static let Commit: String = "55db8fa100db4b253849e8fce553c7778b98d6c9"
     public static let CommitShort: String = "55db8fa"
     public static let Tag: String = "v1.0.0"
-    // 9 模块均为 cjc-version 1.0.6 / output-type static / -O2，无 [target.*] 段。
-    public static let CjcVersion: String = "1.0.6"
+    // 11 模块均为 cjc-version 1.2.1 / output-type static / -O2，含 [target.*] 段。
+    public static let CjcVersion: String = "1.2.1"
     public static let Modules: Array<String> = [
         "mortis_ctl",
         "mutsumi_base",
@@ -20,12 +20,15 @@ public class KernelFrozenFace {
         "mutsumi_outbound",
         "mutsumi_proto",
         "mutsumi_schema",
+        "raana_clash",
+        "raana_pal",
     ]
-    // QuicTLS 桥的 C 符号面：mutsumi_core/component/quic/tls_bridge.cj 声明 15 条，
-    // third_party/quictls/{,ohos/}libquictlsbridge.so 实测导出集与此逐符号相等。
+    // QuicTLS 桥的 C 符号面：mutsumi_core/component/quic/tls_bridge.cj 声明 16 条，
+    // libquictlsbridge.so 导出集须与此逐符号相等。
     // 桥重编后必须复跑 diff（scripts/verify-bridge.sh）。
     public static let QhTlsSymbols: Array<String> = [
         "qh_tls_new_client",
+        "qh_tls_new_client_with_ca",
         "qh_tls_new_server",
         "qh_tls_new_server_pem",
         "qh_tls_set_transport_params",

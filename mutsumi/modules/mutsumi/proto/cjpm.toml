@@ -13,12 +13,12 @@ mutsumi_log = { path = "../log" }
 
 [target.x86_64-unknown-linux-gnu]
 compile-option = "-O2 --lto=thin -s"
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4 --gc-sections"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L../third_party/quictls -l:libquictlsbridge.so -rpath=${CLASHIC_QUICTLS_RPATH} --gc-sections"
 
 [target.x86_64-w64-mingw32]
 compile-option = "-O2"
-link-option = "-lssl -lcrypto -lws2_32 -liphlpapi"
+link-option = "-lssl -lcrypto -lquictlsbridge -lws2_32 -liphlpapi"
 
 [target.aarch64-linux-android31]
 compile-option = "-O2"
-link-option = "-lssl -lcrypto -ldl -lm -z max-page-size=16384"
+link-option = "-lssl -lcrypto -lquictlsbridge -ldl -lm -z max-page-size=16384"
