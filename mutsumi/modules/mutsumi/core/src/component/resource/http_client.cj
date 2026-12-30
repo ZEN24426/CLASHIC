@@ -24,6 +24,14 @@ import mutsumi_core.tunnel
 
 let maxRedirects: Int64 = 10
 let maxHeaderBytes: Int64 = 64 * 1024
+public let DEFAULT_MAX_HTTP_RESPONSE_BYTES: Int64 = 64 * 1024 * 1024
+
+func effectiveSizeLimit(sizeLimit: Int64): Int64 {
+    if (sizeLimit > 0) {
+        return sizeLimit
+    }
+    return DEFAULT_MAX_HTTP_RESPONSE_BYTES
+}
 
 // 对齐上游 component/http/http.go:75：资源下载用的 http.Transport 带
 // TLSHandshakeTimeout=10s。本端握手原先只继承 dialFor 里那条请求级 deadline
@@ -86,8 +94,10 @@ func readHttpLine(r: io.Reader, budget: ArrayList<Int64>): (String, Option<Excep
 
 // dialFor：proxy 为空 → dialer 直连；否则 proxydialer.NewByName（Proxy 名）。
 func dialFor(proxyName: String, network: String, address: String,
-    timeoutMs: Int64): (Option<net.Conn>, Option<Exception>) {
-    let ctx = context.Background()
+    timeoutMs: Int64, ctx: context.Context): (Option<net.Conn>, Option<Exception>) {
+    if (ctx.Done()) {
+        return (None, Some(ctx.Err() ?? context.CanceledError))
+    }
     if (proxyName != "") {
         let d: constant.Dialer = proxydialer.NewByName(proxyName, tunnel.Tunnel)
         let c = try {
@@ -154,10 +164,13 @@ func resolveRedirect(base: url.URL, loc: String): String {
     return "${scheme}://${hostPort}${dir}${loc}"
 }
 
-// readChunked：chunked body 解码；limit>0 时截断。
-func readChunked(r: io.Reader, limit: Int64, budget: ArrayList<Int64>): (Array<Byte>, Option<Exception>) {
+// readChunked：chunked body 解码；严格执行 limit 上限与 ctx 取消。
+func readChunked(r: io.Reader, limit: Int64, budget: ArrayList<Int64>, ctx: context.Context): (Array<Byte>, Option<Exception>) {
     let out = ArrayList<Byte>()
     while (true) {
+        if (ctx.Done()) {
+            return (Array<Byte>(0, repeat: 0), Some(ctx.Err() ?? context.CanceledError))
+        }
         let (sizeLine, lerr) = readHttpLine(r, budget)
         if (lerr.isSome()) {
             return (Array<Byte>(0, repeat: 0), lerr)
@@ -172,6 +185,9 @@ func readChunked(r: io.Reader, limit: Int64, budget: ArrayList<Int64>): (Array<B
             return (Array<Byte>(0, repeat: 0), Some(Exception("http: invalid chunk size")))
         }
         let size = sizeOpt.getOrThrow()
+        if (size < 0) {
+            return (Array<Byte>(0, repeat: 0), Some(Exception("http: invalid chunk size")))
+        }
         if (size == 0) {
             // trailer 至空行
             while (true) {
@@ -182,25 +198,16 @@ func readChunked(r: io.Reader, limit: Int64, budget: ArrayList<Int64>): (Array<B
             }
             return (out.toArray(), None)
         }
-        var toRead = size
-        if (limit > 0 && Int64(out.size) + toRead > limit) {
-            toRead = limit - Int64(out.size)
+        if (limit > 0 && Int64(out.size) + size > limit) {
+            return (Array<Byte>(0, repeat: 0), Some(Exception("http: response body exceeds limit (${Int64(out.size) + size} > ${limit})")))
         }
-        if (toRead > 0) {
-            let chunk = Array<Byte>(toRead, repeat: 0)
-            let (_, rerr) = io.ReadFull(r, chunk, 0, toRead)
-            if (rerr.isSome()) {
-                return (Array<Byte>(0, repeat: 0), rerr)
-            }
-            for (b in chunk) {
-                out.add(b)
-            }
+        let chunk = Array<Byte>(size, repeat: 0)
+        let (_, rerr) = io.ReadFull(r, chunk, 0, size)
+        if (rerr.isSome()) {
+            return (Array<Byte>(0, repeat: 0), rerr)
         }
-        // 已达上限：消费该 chunk 剩余字节以对齐帧（随后 CRLF + 终止）
-        let rest = size - toRead
-        if (rest > 0) {
-            let sink = Array<Byte>(rest, repeat: 0)
-            let _ = io.ReadFull(r, sink, 0, rest)
+        for (b in chunk) {
+            out.add(b)
         }
         // chunk 尾 CRLF
         let crlf = Array<Byte>(2, repeat: 0)
@@ -208,31 +215,55 @@ func readChunked(r: io.Reader, limit: Int64, budget: ArrayList<Int64>): (Array<B
         if (cerr.isSome()) {
             return (Array<Byte>(0, repeat: 0), cerr)
         }
-        if (limit > 0 && Int64(out.size) >= limit) {
-            return (out.toArray(), None)
-        }
     }
     return (Array<Byte>(0, repeat: 0), Some(Exception("http: unreachable")))
 }
 
-// readToEOF：无长度 body（读到 EOF），限长截断。
-func readToEOF(r: io.Reader, limit: Int64): (Array<Byte>, Option<Exception>) {
+// readExactChunked：按 Content-Length 分块增量读取，避免一次性预分配大数组，并响应 ctx 取消。
+func readExactChunked(r: io.Reader, totalLen: Int64, ctx: context.Context): (Array<Byte>, Option<Exception>) {
+    let out = ArrayList<Byte>()
+    let buf = Array<Byte>(8192, repeat: 0)
+    var rem = totalLen
+    while (rem > 0) {
+        if (ctx.Done()) {
+            return (Array<Byte>(0, repeat: 0), Some(ctx.Err() ?? context.CanceledError))
+        }
+        let want = if (rem > Int64(buf.size)) { Int64(buf.size) } else { rem }
+        let (n, err) = r.Read(buf, 0, want)
+        if (n > 0) {
+            for (i in 0..n) {
+                out.add(buf[i])
+            }
+            rem -= n
+        }
+        if (err.isSome()) {
+            if (rem == 0 && err.getOrThrow() is io.EOFException) {
+                return (out.toArray(), None)
+            }
+            return (Array<Byte>(0, repeat: 0), err)
+        }
+        if (n == 0 && rem > 0) {
+            return (Array<Byte>(0, repeat: 0), Some(io.EOFException()))
+        }
+    }
+    return (out.toArray(), None)
+}
+
+// readToEOF：无长度 body（读到 EOF），严格执行 limit 上限与 ctx 取消。
+func readToEOF(r: io.Reader, limit: Int64, ctx: context.Context): (Array<Byte>, Option<Exception>) {
     let out = ArrayList<Byte>()
     let buf = Array<Byte>(8192, repeat: 0)
     while (true) {
+        if (ctx.Done()) {
+            return (Array<Byte>(0, repeat: 0), Some(ctx.Err() ?? context.CanceledError))
+        }
         let (n, err) = r.Read(buf, 0, buf.size)
         if (n > 0) {
-            var take = n
-            if (limit > 0 && Int64(out.size) + take > limit) {
-                take = limit - Int64(out.size)
+            if (limit > 0 && Int64(out.size) + n > limit) {
+                return (Array<Byte>(0, repeat: 0), Some(Exception("http: response body exceeds limit (${Int64(out.size) + n} > ${limit})")))
             }
-            if (take > 0) {
-                for (i in 0..take) {
-                    out.add(buf[i])
-                }
-            }
-            if (limit > 0 && Int64(out.size) >= limit) {
-                return (out.toArray(), None)
+            for (i in 0..n) {
+                out.add(buf[i])
             }
         }
         if (err.isSome()) {
@@ -266,16 +297,21 @@ func writeAllConn(conn: net.Conn, data: Array<Byte>): Option<Exception> {
 
 // httpGet：执行一次 GET（含重定向）；失败抛异常。
 public func httpGet(urlStr: String, headers: HashMap<String, String>, timeout: Duration,
-    sizeLimit: Int64, proxyName: String, allowNotModified!: Bool = false): HttpResponse {
+    sizeLimit: Int64, proxyName: String, allowNotModified!: Bool = false,
+    ctx!: context.Context = context.Background()): HttpResponse {
     var current = urlStr
     let timeoutMs = timeout.toMilliseconds()
+    let effectiveLimit = effectiveSizeLimit(sizeLimit)
     for (_ in 0..(maxRedirects + 1)) {
+        if (ctx.Done()) {
+            throw ctx.Err() ?? context.CanceledError
+        }
         let u = url.Parse(current)
         let (scheme, host, port, path) = targetOf(u)
         if (scheme != "http" && scheme != "https") {
             throw Exception("http: unsupported scheme: ${scheme}")
         }
-        let (cOpt, derr) = dialFor(proxyName, "tcp", "${host}:${port}", timeoutMs)
+        let (cOpt, derr) = dialFor(proxyName, "tcp", "${host}:${port}", timeoutMs, ctx)
         if (derr.isSome() || cOpt.isNone()) {
             if (derr.isSome()) {
                 throw derr.getOrThrow()
@@ -370,13 +406,13 @@ public func httpGet(urlStr: String, headers: HashMap<String, String>, timeout: D
             match (respHeaders.get("transfer-encoding")) {
                 case Some(te) =>
                     if (te.toAsciiLower().contains("chunked")) {
-                        let (b, berr) = readChunked(conn, sizeLimit, budget)
+                        let (b, berr) = readChunked(conn, effectiveLimit, budget, ctx)
                         if (berr.isSome()) {
                             throw berr.getOrThrow()
                         }
                         body = b
                     } else {
-                        let (b, berr) = readToEOF(conn, sizeLimit)
+                        let (b, berr) = readToEOF(conn, effectiveLimit, ctx)
                         if (berr.isSome()) {
                             throw berr.getOrThrow()
                         }
@@ -389,18 +425,17 @@ public func httpGet(urlStr: String, headers: HashMap<String, String>, timeout: D
                             if (clOpt.isNone() || clOpt.getOrThrow() < 0) {
                                 throw Exception("http: invalid content-length")
                             }
-                            var len = clOpt.getOrThrow()
-                            if (sizeLimit > 0 && len > sizeLimit) {
-                                len = sizeLimit
+                            let len = clOpt.getOrThrow()
+                            if (len > effectiveLimit) {
+                                throw Exception("http: response body exceeds limit (${len} > ${effectiveLimit})")
                             }
-                            let buf = Array<Byte>(len, repeat: 0)
-                            let (_, rerr) = io.ReadFull(conn, buf, 0, len)
+                            let (b, rerr) = readExactChunked(conn, len, ctx)
                             if (rerr.isSome()) {
                                 throw rerr.getOrThrow()
                             }
-                            body = buf
+                            body = b
                         case None =>
-                            let (b, berr) = readToEOF(conn, sizeLimit)
+                            let (b, berr) = readToEOF(conn, effectiveLimit, ctx)
                             if (berr.isSome()) {
                                 throw berr.getOrThrow()
                             }

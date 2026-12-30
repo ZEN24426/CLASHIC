@@ -26,6 +26,8 @@ import mutsumi_log.log.{Infoln, Warnln, Debugln, Errorln}
 // DefaultHttpTimeout 对齐上游常量（HTTP 车辆启用后使用）。
 public let DefaultHttpTimeout: Duration = Duration.second * 20
 
+private let tmpWriteSeq = AtomicInt64(0)
+
 // BundleFile：读 bundle 内文件全部字节的闭包（异常抛出）。七zip 未移植，调用方传 None。
 public type BundleFile = () -> Array<Byte>
 
@@ -42,13 +44,33 @@ public func SetETag(b: Bool): Unit {
     etagEnabled = b
 }
 
-// safeWrite：父目录不存在则递归创建（0755），整文件写回（0666）。
-private func safeWrite(path: String, buf: Array<Byte>): Unit {
+// safeWrite：父目录不存在则递归创建；先写同目录唯一临时文件并 flush，再原子重命名覆盖目标文件。
+func safeWrite(path: String, buf: Array<Byte>): Unit {
     let dir = parentDir(path)
     if (dir != "" && !fs.exists(dir)) {
         fs.Directory.create(dir, recursive: true)
     }
-    fs.File.writeTo(path, buf)
+    let seq = tmpWriteSeq.fetchAdd(1)
+    let tmpPath = "${path}.tmp.${seq}"
+    try {
+        let f = fs.File(tmpPath, fs.OpenMode.Write)
+        try {
+            f.write(buf)
+            f.flush()
+        } finally {
+            f.close()
+        }
+        fs.rename(tmpPath, to: path, overwrite: true)
+    } catch (e: Exception) {
+        if (fs.exists(tmpPath)) {
+            try {
+                fs.remove(tmpPath)
+            } catch (_: Exception) {
+                ()
+            }
+        }
+        throw e
+    }
 }
 
 private func parentDir(path: String): String {
@@ -136,7 +158,7 @@ public class HTTPVehicle <: P.Vehicle {
         safeWrite(pathV, buf)
     }
 
-    public func Read(_: Context, oldHash: HashType): (Array<Byte>, HashType) {
+    public func Read(ctx: Context, oldHash: HashType): (Array<Byte>, HashType) {
         let etagOn = ETag()
         let reqHeader = HashMap<String, String>()
         for (k in headerV.keys()) {
@@ -154,7 +176,7 @@ public class HTTPVehicle <: P.Vehicle {
                     ()
             }
         }
-        let resp = httpGet(urlV, reqHeader, timeoutV, sizeLimitV, proxyV, allowNotModified: etagOn)
+        let resp = httpGet(urlV, reqHeader, timeoutV, sizeLimitV, proxyV, allowNotModified: etagOn, ctx: ctx)
         if (etagOn && setInm && resp.StatusCode == 304) {
             return (Array<Byte>(0, repeat: 0), oldHash)
         }
@@ -226,15 +248,23 @@ public class Fetcher<V> {
     // Initial 本地文件 → bundle → remote 依次回退。
     // None 表示内容未变（hash 命中）；Some(v) 为解析产物；全部失败抛最后一个错误。
     public func Initial(): Option<V> {
-        // 本地文件存在优先
+        // 本地文件存在优先；空文件或损坏内容记录告警并容错回退到 bundle / remote
         if (fs.exists(vehicleV.Path())) {
-            let buf = fs.File.readFrom(vehicleV.Path())
-            let modTime = fileModTime(vehicleV.Path())
-            let r = loadBuf(buf, MakeHash(buf), false)
-            updatedAtV = modTime
-            if (r.isSome()) {
-                startPullLoop(false)
-                return r
+            try {
+                let buf = fs.File.readFrom(vehicleV.Path())
+                if (buf.size == 0) {
+                    Warnln("[Provider] ${nameV} local cache is empty, fallback to remote: ${vehicleV.Path()}")
+                } else {
+                    let modTime = fileModTime(vehicleV.Path())
+                    let r = loadBuf(buf, MakeHash(buf), false)
+                    updatedAtV = modTime
+                    if (r.isSome()) {
+                        startPullLoop(false)
+                        return r
+                    }
+                }
+            } catch (e: Exception) {
+                Warnln("[Provider] ${nameV} local cache load failed (${e.message}), fallback to remote: ${vehicleV.Path()}")
             }
         }
 

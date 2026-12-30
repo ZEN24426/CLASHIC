@@ -243,10 +243,10 @@ public class ProxySetProvider <: P.ProxyProvider {
         let _ = fetcher.Update()
     }
 
-    // Initial implements P.Provider
+    // Initial implements P.Provider（先完成 fetcher 初始化再启动 healthCheck，避免拉取失败遗留空转协程）
     public func Initial(): Unit {
-        bp.Initial()
         let _ = fetcher.Initial()
+        bp.Initial()
         // cachefile 订阅信息读取：[-]（component/profile 未移植）
         closeProviderConnections(Name())
     }
@@ -289,6 +289,7 @@ public class ProxySetProvider <: P.ProxyProvider {
     public func Close(): Unit {
         bp.Close()
         fetcher.Close()
+        let _ = fetcher.AwaitStopped()
     }
 
     public func Closed(): Bool {
