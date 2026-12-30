@@ -112,6 +112,9 @@ export class ProfileVault {
     const content = this.readProfile(id);
     if (!content) return { removed: 0, xhttpMatches: 0, byteLen: 0 };
     const raw = utf8Decode(content);
+    // Diagnostic count only (surfaced as xhttpHits in ClashicVpnAbility logs): it never
+    // blocks or rewrites nodes. v2.0.0 kernels advertise this capability via the
+    // boolean "xhttp" field of GET /version (see KernelVersionDto.xhttpSupported).
     const xhttpMatches = (raw.match(/xhttp|splithttp/gi) ?? []).length;
     this.backend.writeActiveCoreConfig(content);
     return { removed: 0, xhttpMatches, byteLen: content.length };

@@ -44,7 +44,7 @@ export struct ClashicSettings {
       Column({ space: 12 }) {
         Column({ space: 2 }) {
           Text('路由模式').fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT)
-          Text('当前仅记录控制面偏好；内核热切换需待桥接暴露 PATCH /configs 接口。')
+          Text('内核运行中即时热切换（PATCH /configs）；未运行时保存偏好，下次启动内核后自动下发。')
             .fontSize(11).fontColor(CLASHIC_MUTED)
         }.width('100%').alignItems(HorizontalAlign.Start)
 

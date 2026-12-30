@@ -35,7 +35,7 @@ export interface ProfileMetadata {
 
 export interface HttpRequest {
   url: string;
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'HEAD';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
   headers: Record<string, string>;
   body: string;
   timeoutMs: number;

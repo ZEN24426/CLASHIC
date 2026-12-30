@@ -37,6 +37,8 @@ static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static void* g_core_dl = NULL;
 static int g_api_ready = 0;
 static mutsumi_api_t g_api;
+/* Optional 11th v2.0.0 symbol (mutsumi_cj_set_dns_servers); NULL on legacy cores. */
+static int32_t (*g_set_dns_servers)(const char* csv) = NULL;
 static mutsumi_handle_t* g_handle = NULL;
 static int g_attached_tun_fd = -1;
 static _Atomic uint64_t g_epoch = 1;
@@ -128,8 +130,11 @@ static int ensure_cangjie_and_api_locked(void)
     }
 
     g_api_ready = 1;
+    /* Optional 11th symbol: resolved best-effort, absence must not block startup. */
+    g_set_dns_servers = dlsym(g_core_dl, "mutsumi_cj_set_dns_servers");
     OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN_CORE, LOG_TAG_BRIDGE,
-        "resolved 10/10 mutsumi_embed.h symbols (ABI v%{public}u)", (unsigned)MUTSUMI_EMBED_ABI_VERSION);
+        "resolved 10/10 mutsumi_embed.h symbols (ABI v%{public}u), optional set_dns_servers %{public}s",
+        (unsigned)MUTSUMI_EMBED_ABI_VERSION, g_set_dns_servers != NULL ? "present" : "absent (legacy core)");
     return 1;
 }
 
@@ -573,6 +578,44 @@ static napi_value StatusJsonAsync(napi_env env, napi_callback_info info)
     return queue_job(env, j, "mutsumi_status_json");
 }
 
+/* Sync bridge for the optional 11th symbol mutsumi_cj_set_dns_servers.
+ * Empty csv clears the system DNS servers (cabi contract: NULL/blank => clear).
+ * Returns the kernel rc; -1 means the symbol is unavailable (legacy core) or the
+ * runtime failed to initialize. */
+#define CLASHIC_DNS_CSV_MAX 4096
+
+static napi_value SetDnsServers(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] = { NULL };
+    size_t len = 0;
+    if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 1 ||
+        napi_get_value_string_utf8(env, args[0], NULL, 0, &len) != napi_ok || len > CLASHIC_DNS_CSV_MAX) {
+        napi_throw_type_error(env, NULL, "invalid setDnsServers arguments");
+        return NULL;
+    }
+    char* csv = NULL;
+    if (len > 0) {
+        csv = read_utf8_arg(env, args[0], CLASHIC_DNS_CSV_MAX, NULL);
+        if (csv == NULL) {
+            napi_throw_type_error(env, NULL, "invalid setDnsServers arguments");
+            return NULL;
+        }
+    }
+    int32_t rc = -1;
+    pthread_mutex_lock(&g_state_mu);
+    if (ensure_cangjie_and_api_locked() && g_set_dns_servers != NULL) {
+        rc = g_set_dns_servers(csv);
+    }
+    pthread_mutex_unlock(&g_state_mu);
+    free(csv);
+    OH_LOG_Print(LOG_APP, rc == -1 ? LOG_WARN : LOG_INFO, LOG_DOMAIN_CORE, LOG_TAG_BRIDGE,
+        "setDnsServers rc=%{public}d csvBytes=%{public}u", rc, (unsigned)len);
+    napi_value out = NULL;
+    if (napi_create_int32(env, rc, &out) != napi_ok) return NULL;
+    return out;
+}
+
 static napi_value UnsupportedAsync(napi_env env, napi_callback_info info)
 {
     (void)info;
@@ -612,6 +655,7 @@ static napi_value Init(napi_env env, napi_value exports)
         {"stopCheckedAsync", NULL, StopCheckedAsync, NULL, NULL, NULL, napi_default, NULL},
         {"onNetworkChangedAsync", NULL, OnNetworkChangedAsync, NULL, NULL, NULL, napi_default, NULL},
         {"statusJsonAsync", NULL, StatusJsonAsync, NULL, NULL, NULL, napi_default, NULL},
+        {"setDnsServers", NULL, SetDnsServers, NULL, NULL, NULL, napi_default, NULL},
         /* Safe no-op compat for unused legacy ArkTS helper modules (zero old symbols). */
         {"checkHealthAtEpochAsync", NULL, UnsupportedAsync, NULL, NULL, NULL, napi_default, NULL},
         {"cancelHealthAtEpochAsync", NULL, UnsupportedAsync, NULL, NULL, NULL, napi_default, NULL},

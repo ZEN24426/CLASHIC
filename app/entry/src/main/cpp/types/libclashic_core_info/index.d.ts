@@ -7,6 +7,7 @@ export const startTunAtEpochAsync: (borrowedFd: number, epoch: string) => Promis
 export const stopCheckedAsync: (epoch: string, timeoutMs: number) => Promise<number>;
 export const onNetworkChangedAsync: () => Promise<number>;
 export const statusJsonAsync: () => Promise<string>;
+export const setDnsServers: (csv: string) => number;
 export const checkHealthAtEpochAsync: (epoch: string, groupIndex: number, timeoutMs: number) => Promise<number>;
 export const cancelHealthAtEpochAsync: (epoch: string) => Promise<number>;
 export const setDisabledNodesAtEpochAsync: (names: ArrayBuffer[], epoch: string) => Promise<number>;
