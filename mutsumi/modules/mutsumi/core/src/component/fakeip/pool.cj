@@ -75,18 +75,37 @@ public class Pool {
         return ipnet
     }
 
-    // CloneFrom 从旧池克隆缓存
+    // CloneFrom 从旧池克隆缓存（先在旧池锁下快照再写入新池，避免双锁死锁与跨网段污染）
     public func CloneFrom(o: Pool) {
-        mux.lock()
         o.mux.lock()
-        o.pstore.CloneTo(pstore)
-        // 仅当两池覆盖相同范围时分配状态才有意义
-        if (o.first == first && o.last == last) {
-            offset = o.offset
-            cycle = o.cycle
+        let sameRange = (o.first == first && o.last == last)
+        if (!sameRange) {
+            o.mux.unlock()
+            return
+        }
+        let oOffset = o.offset
+        let oCycle = o.cycle
+        var snap: Option<MemoryStore> = None
+        if (let Some(ms) <- (o.pstore as MemoryStore)) {
+            let tmp = MemoryStore(ms.size)
+            ms.CloneTo(tmp)
+            snap = Some(tmp)
         }
         o.mux.unlock()
-        mux.unlock()
+
+        mux.lock()
+        try {
+            match (snap) {
+                case Some(s) =>
+                    s.CloneTo(pstore)
+                case None =>
+                    ()
+            }
+            offset = oOffset
+            cycle = oCycle
+        } finally {
+            mux.unlock()
+        }
     }
 
     // get 分配下一个 fake ip（须持锁）
@@ -103,14 +122,19 @@ public class Pool {
         return offset
     }
 
-    // FlushFakeIP 清空池
+    // FlushFakeIP 清空池（持锁保护 pstore 与游标重置）
     public func FlushFakeIP(): Option<Exception> {
-        let err = pstore.FlushFakeIP()
-        if (err.isNone()) {
-            cycle = false
-            offset = first.Prev()
+        mux.lock()
+        try {
+            let err = pstore.FlushFakeIP()
+            if (err.isNone()) {
+                cycle = false
+                offset = first.Prev()
+            }
+            return err
+        } finally {
+            mux.unlock()
         }
-        return err
     }
 
     // StoreState 持久化分配状态（仅 cachefileStore 有意义，本实现 no-op）

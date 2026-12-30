@@ -6,7 +6,8 @@ import std.collection.HashMap
 import mutsumi_base.common.list
 
 public class ArcOption<K, V> where K <: Hashable & Equatable<K> {
-    var maxSize: Int64 = 0
+    var maxSize: Option<Int64> = None
+    var staleReturn: Option<Bool> = None
 
     init() {
     }
@@ -14,8 +15,18 @@ public class ArcOption<K, V> where K <: Hashable & Equatable<K> {
 
 public func WithSize<K, V>(maxSize: Int64): ArcOption<K, V> where K <: Hashable & Equatable<K> {
     let o = ArcOption<K, V>()
-    o.maxSize = maxSize
+    o.maxSize = Some(maxSize)
     return o
+}
+
+public func WithStale<K, V>(stale: Bool): ArcOption<K, V> where K <: Hashable & Equatable<K> {
+    let o = ArcOption<K, V>()
+    o.staleReturn = Some(stale)
+    return o
+}
+
+func nowSec(): Int64 {
+    return DateTime.now().toUnixTimeStamp().toSeconds()
 }
 
 class Entry<K, V> {
@@ -88,6 +99,7 @@ func maxI(a: Int64, b: Int64): Int64 {
 public class ARC<K, V> where K <: Hashable & Equatable<K> {
     var p: Int64 = 0
     var c: Int64 = 0
+    var staleReturn: Bool = false
     var t1: list.List<Entry<K, V>> = list.List<Entry<K, V>>()
     var b1: list.List<Entry<K, V>> = list.List<Entry<K, V>>()
     var t2: list.List<Entry<K, V>> = list.List<Entry<K, V>>()
@@ -98,7 +110,14 @@ public class ARC<K, V> where K <: Hashable & Equatable<K> {
 
     public init(options: Array<ArcOption<K, V>>) {
         for (o in options) {
-            c = o.maxSize
+            match (o.maxSize) {
+                case Some(v) => c = v
+                case None => ()
+            }
+            match (o.staleReturn) {
+                case Some(v) => staleReturn = v
+                case None => ()
+            }
         }
     }
 
@@ -123,6 +142,9 @@ public class ARC<K, V> where K <: Hashable & Equatable<K> {
     }
 
     func setWithExpireInternal(key: K, value: V, expiresSec: Int64): Unit {
+        if (c <= 0) {
+            return
+        }
         mutex.lock()
         let entOpt = cache.get(key)
         match (entOpt) {
@@ -147,6 +169,12 @@ public class ARC<K, V> where K <: Hashable & Equatable<K> {
         let entOpt = cache.get(key)
         match (entOpt) {
             case Some(ent) =>
+                if (!staleReturn && !ent.ghost && ent.expires > 0 && ent.expires <= nowSec()) {
+                    ent.detach()
+                    cache.remove(key)
+                    length -= 1
+                    return None
+                }
                 req(ent)
                 if (ent.ghost) {
                     return None

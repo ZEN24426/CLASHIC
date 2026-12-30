@@ -40,6 +40,23 @@ let DoHDialTimeoutMs: Int64 = 10000
 let dohMaxHeaderBytes: Int64 = 8192
 let dohReadChunkSize: Int64 = 4096
 
+// remainingTimeoutMs 计算 ctx 剩余超时时间（上限 capMs）；已取消/已过期返回 0。
+func remainingTimeoutMs(ctx: context.Context, capMs: Int64): Int64 {
+    if (ctx.Done()) {
+        return 0
+    }
+    if (let Some(dl) <- ctx.Deadline()) {
+        let left = dl.toMilliseconds() - nowMs()
+        if (left <= 0) {
+            return 0
+        }
+        if (left < capMs) {
+            return left
+        }
+    }
+    return capMs
+}
+
 // isH2StreamOnlyError：判断是否为单流级错误（如 RST_STREAM），此类错误不代表
 // 底层 H2 会话已坏，不应连带关闭正在并发复用的健康会话。
 func isH2StreamOnlyError(err: Option<Exception>): Bool {
@@ -264,9 +281,16 @@ public class dnsOverHTTPS <: DnsClient {
             quic.H3Header(":path", reqPath),
             quic.H3Header("accept", "application/dns-message")
         ]
+        if (ctx.Done()) {
+            return None
+        }
+        let readTimeout = remainingTimeoutMs(ctx, 5000)
+        if (readTimeout <= 0) {
+            return None
+        }
         match (client.Request(hs)) {
             case Some(sid) =>
-                match (client.ReadResponse(sid, 5000)) {
+                match (client.ReadResponse(sid, readTimeout)) {
                     case Some(r) =>
                         if (r.status != 200) {
                             return None
@@ -350,7 +374,7 @@ public class dnsOverHTTPS <: DnsClient {
             if (unsupported) {
                 return (None, None)
             }
-            let (connOpt, derr) = self.dialTLSConn(context.Background())
+            let (connOpt, derr) = self.dialTLSConn(ctx)
             if (derr.isSome()) {
                 return (None, derr)
             }
@@ -406,6 +430,9 @@ public class dnsOverHTTPS <: DnsClient {
     }
 
     public func ExchangeContext(ctx: context.Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
+        if (ctx.Done()) {
+            return (None, ctx.Err())
+        }
         // RFC 8484：DNS ID 置 0 最大化 HTTP 缓存友好；应答恢复原值
         // （上游 m.Copy() 防篡改调用方消息；本实现 pack 后立即恢复，等价且免拷贝）
         let id = m.Id
@@ -440,7 +467,11 @@ public class dnsOverHTTPS <: DnsClient {
 
             if (let Some(sess) <- sessOpt) {
                 if (!sess.IsClosed()) {
-                    let (stOpt, body, herr) = sess.Request(dialHost, reqPath, 5000)
+                    let reqTimeout = remainingTimeoutMs(ctx, 5000)
+                    if (reqTimeout <= 0) {
+                        return (None, ctx.Err() ?? context.DeadlineExceededError)
+                    }
+                    let (stOpt, body, herr) = sess.Request(dialHost, reqPath, reqTimeout)
                     if (herr.isNone()) {
                         let st = stOpt.getOrThrow()
                         if (st != 200) {
@@ -461,7 +492,11 @@ public class dnsOverHTTPS <: DnsClient {
                     return (None, dialErr)
                 }
                 if (let Some(sess) <- dialSessOpt) {
-                    let (stOpt, body, herr) = sess.Request(dialHost, reqPath, 5000)
+                    let reqTimeout = remainingTimeoutMs(ctx, 5000)
+                    if (reqTimeout <= 0) {
+                        return (None, ctx.Err() ?? context.DeadlineExceededError)
+                    }
+                    let (stOpt, body, herr) = sess.Request(dialHost, reqPath, reqTimeout)
                     if (herr.isSome()) {
                         if (sess.IsClosed() || !isH2StreamOnlyError(herr)) {
                             evictH2SessionIfSame(sess, dialGen)
@@ -498,7 +533,16 @@ public class dnsOverHTTPS <: DnsClient {
             return (None, werr)
         }
 
-        conn.SetReadDeadline(nowMs() + 5000)
+        if (ctx.Done()) {
+            conn.Close()
+            return (None, ctx.Err())
+        }
+        let readTimeout = remainingTimeoutMs(ctx, 5000)
+        if (readTimeout <= 0) {
+            conn.Close()
+            return (None, ctx.Err() ?? context.DeadlineExceededError)
+        }
+        conn.SetReadDeadline(nowMs() + readTimeout)
         let (_, body, rerr) = readDoHHttp1Response(conn, addr)
         conn.Close()
         if (rerr.isSome()) {

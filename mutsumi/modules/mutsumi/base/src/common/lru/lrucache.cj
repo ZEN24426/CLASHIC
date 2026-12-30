@@ -229,7 +229,8 @@ public class LruCache<K, V> where K <: Hashable & Equatable<K> {
         while (goOn) {
             match (cur) {
                 case Some(el) =>
-                    n.cache.add(el.Value.key, n.lruList.PushBack(el.Value))
+                    let copied = Entry<K, V>(el.Value.key, el.Value.value, el.Value.expires)
+                    n.cache.add(copied.key, n.lruList.PushBack(copied))
                     cur = el.Next()
                 case None =>
                     goOn = false
