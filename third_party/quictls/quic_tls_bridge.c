@@ -148,7 +148,49 @@ static int qh_is_ip_literal(const char *raw, char *out, size_t out_cap) {
     return 0;
 }
 
-QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, int verify) {
+static int qh_load_ca_pem_into_ctx(SSL_CTX *ctx, const char *ca_pem, size_t ca_pem_len) {
+    if (!ctx || !ca_pem || ca_pem_len == 0 || ca_pem_len > QH_TLS_MAX_BUF_BYTES) {
+        return -1;
+    }
+    BIO *bio = BIO_new_mem_buf(ca_pem, (int)ca_pem_len);
+    if (!bio) {
+        return -1;
+    }
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    if (!store) {
+        BIO_free(bio);
+        return -1;
+    }
+    ERR_clear_error();
+    int loaded = 0;
+    for (;;) {
+        X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+        if (!cert) {
+            break;
+        }
+        int r = X509_STORE_add_cert(store, cert);
+        X509_free(cert);
+        if (r == 1) {
+            loaded++;
+        } else {
+            unsigned long e = ERR_peek_last_error();
+            if (ERR_GET_REASON(e) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                ERR_clear_error();
+                loaded++;
+            } else {
+                BIO_free(bio);
+                ERR_clear_error();
+                return -1;
+            }
+        }
+    }
+    BIO_free(bio);
+    ERR_clear_error();
+    return loaded > 0 ? 0 : -1;
+}
+
+QH_TLS_API void *qh_tls_new_client_with_ca(const char *server_name, const char *alpn, int verify,
+                                            const char *ca_pem, size_t ca_pem_len) {
     qh_tls *t = (qh_tls *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     t->ctx = SSL_CTX_new(TLS_client_method());
@@ -164,6 +206,13 @@ QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, in
         const char *ca_file = getenv("SSL_CERT_FILE");
         if (ca_file && *ca_file) {
             (void)SSL_CTX_load_verify_locations(t->ctx, ca_file, NULL);
+        }
+        if (ca_pem && ca_pem_len > 0) {
+            if (qh_load_ca_pem_into_ctx(t->ctx, ca_pem, ca_pem_len) < 0) {
+                SSL_CTX_free(t->ctx);
+                free(t);
+                return NULL;
+            }
         }
     } else {
         SSL_CTX_set_verify(t->ctx, SSL_VERIFY_NONE, NULL);
@@ -195,6 +244,10 @@ QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, in
         SSL_free(t->ssl); SSL_CTX_free(t->ctx); free(t); return NULL;
     }
     return t;
+}
+
+QH_TLS_API void *qh_tls_new_client(const char *server_name, const char *alpn, int verify) {
+    return qh_tls_new_client_with_ca(server_name, alpn, verify, NULL, 0);
 }
 
 QH_TLS_API void *qh_tls_new_server(const char *cert_file, const char *key_file, const char *alpn,

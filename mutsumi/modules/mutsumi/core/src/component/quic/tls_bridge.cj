@@ -12,6 +12,10 @@ import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlab
 foreign func qh_tls_new_client(serverName: CString, alpn: CString, verify: Int32): CPointer<Unit>
 
 @C
+foreign func qh_tls_new_client_with_ca(serverName: CString, alpn: CString, verify: Int32,
+    caPem: CPointer<UInt8>, caPemLen: UIntNative): CPointer<Unit>
+
+@C
 foreign func qh_tls_new_server(certFile: CString, keyFile: CString, alpn: CString,
     clientCaFile: CString, requireClientCert: Int32): CPointer<Unit>
 
@@ -355,17 +359,56 @@ public open class QuicTlsSession {
             mu.unlock()
         }
     }
+    public static func newClient(serverName: String, alpn: String, verify: Bool): QuicTlsClient {
+        return newClientWithCa(serverName, alpn, verify, "")
+    }
+
+    public static func newClientWithCa(serverName: String, alpn: String, verify: Bool,
+        caPem: String): QuicTlsClient {
+        let maxCaBytes: Int64 = 4 * 1024 * 1024
+        let caBytes = caPem.toArray()
+        if (verify && Int64(caBytes.size) > maxCaBytes) {
+            throw Exception("quic tls: CA PEM too large (${caBytes.size} > ${maxCaBytes})")
+        }
+        let client = QuicTlsClient(serverName, alpn, verify, caPem)
+        if (!client.Valid()) {
+            throw Exception("quic tls: failed to create client TLS session (invalid CA PEM or OpenSSL error)")
+        }
+        return client
+    }
 }
 
 public class QuicTlsClient <: QuicTlsSession {
     public init(serverName: String, alpn: String, verify: Bool) {
+        this(serverName, alpn, verify, "")
+    }
+
+    public init(serverName: String, alpn: String, verify: Bool, caPem: String) {
         super()
+        let verifyFlag: Int32 = if (verify) { 1 } else { 0 }
+        let caBytes = if (verify && caPem.size > 0) { caPem.toArray() } else { Array<Byte>(0, repeat: 0) }
+        let maxCaBytes: Int64 = 4 * 1024 * 1024
+        if (Int64(caBytes.size) > maxCaBytes) {
+            this.handle = CPointer<Unit>()
+            return
+        }
         let sn = unsafe { LibC.mallocCString(serverName) }
         try {
             let ap = unsafe { LibC.mallocCString(alpn) }
             try {
-                this.handle = unsafe {
-                    qh_tls_new_client(sn, ap, if (verify) { 1 } else { 0 })
+                if (caBytes.size > 0) {
+                    let raw = unsafe { acquireArrayRawData(caBytes) }
+                    try {
+                        this.handle = unsafe {
+                            qh_tls_new_client_with_ca(sn, ap, verifyFlag, raw.pointer, UIntNative(caBytes.size))
+                        }
+                    } finally {
+                        unsafe { releaseArrayRawData(raw) }
+                    }
+                } else {
+                    this.handle = unsafe {
+                        qh_tls_new_client_with_ca(sn, ap, verifyFlag, CPointer<UInt8>(), UIntNative(0))
+                    }
                 }
             } finally {
                 unsafe { free(ap) }

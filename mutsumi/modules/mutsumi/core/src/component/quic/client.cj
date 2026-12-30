@@ -13,6 +13,7 @@ import std.time.DateTime
 
 import mutsumi_base.common.crypto.{blake2b, cryptoRand}
 import mutsumi_base.common.pool.{LargeSlabPool, CopyRawToArray}
+import mutsumi_core.component.ca
 
 // 与 TransportParams 中通告的初始窗口一致（QUIC 流量控制上限）。
 let AppStreamWindow: Int64 = 4 * 1024 * 1024
@@ -210,9 +211,12 @@ public class QuicClient {
             congestion.ConfigureBrutal(options.brutalRateBps)
             setSendRateLocked(options.brutalRateBps)
         }
-        let tlsClient = QuicTlsClient(options.serverName, options.alpn, options.verify)
-        if (!tlsClient.Valid()) {
-            lastError = "tls bridge init failed"
+        let mergedCaPem = if (options.verify) { ca.GetGlobalCaPem() } else { "" }
+        let tlsClient: QuicTlsClient
+        try {
+            tlsClient = QuicTlsSession.newClientWithCa(options.serverName, options.alpn, options.verify, mergedCaPem)
+        } catch (e: Exception) {
+            lastError = "tls bridge init failed: ${e.message}"
             this.Close()
             return Some(Exception(lastError))
         }
