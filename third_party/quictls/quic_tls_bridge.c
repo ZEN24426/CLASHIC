@@ -229,7 +229,12 @@ QH_TLS_API void *qh_tls_new_client_with_ca(const char *server_name, const char *
             }
         } else {
             SSL_set_tlsext_host_name(t->ssl, server_name);
-            if (verify) SSL_set1_host(t->ssl, server_name);
+            if (verify) {
+                X509_VERIFY_PARAM *vpm = SSL_get0_param(t->ssl);
+                if (!vpm || X509_VERIFY_PARAM_set1_host(vpm, server_name, 0) != 1) {
+                    SSL_free(t->ssl); SSL_CTX_free(t->ctx); free(t); return NULL;
+                }
+            }
         }
     }
     if (alpn && *alpn) {

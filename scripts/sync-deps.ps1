@@ -1,6 +1,8 @@
-﻿# sync-deps.ps1 - Windows mirror of scripts/sync-deps.sh
+# sync-deps.ps1 - Windows mirror of scripts/sync-deps.sh
 # Updates the # <<<CLASHIC-KERNEL-BEGIN>>> blocks in adapter/cjpm.toml and core/cjpm.toml
 # from $env:CLASHIC_KERNEL_ROOT (or adapter/kernel.path).
+# Supports v2 nested module layout (mutsumi/modules/{mortis/ctl,mutsumi/*,raana/*})
+# as well as legacy flat layout (modules/mutsumi_core).
 # Does NOT touch native/cjpm.toml, app/, app-cj/, or sync-deps.sh.
 param(
     [switch]$Check
@@ -8,37 +10,70 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$Kernel = $env:CLASHIC_KERNEL_ROOT
-if (-not $Kernel) {
+$RawKernel = $env:CLASHIC_KERNEL_ROOT
+$KernelIsRelative = $false
+if (-not $RawKernel) {
     $lines = Get-Content -Encoding UTF8 (Join-Path $Root "adapter\kernel.path")
     foreach ($l in $lines) {
         $t = $l.Trim()
         if ($t -and -not $t.StartsWith("#")) {
-            $Kernel = $t
+            $RawKernel = $t
             break
         }
     }
 }
-$Kernel = $Kernel.Trim().Replace('\', '/').TrimEnd('/')
+$RawKernel = $RawKernel.Trim().Replace('\', '/').TrimEnd('/')
+if ([System.IO.Path]::IsPathRooted($RawKernel)) {
+    $Kernel = $RawKernel
+} else {
+    $Kernel = (Join-Path $Root $RawKernel).Replace('\', '/').TrimEnd('/')
+    if (-not $env:CLASHIC_KERNEL_ROOT) {
+        $KernelIsRelative = $true
+    }
+}
 
-if (-not (Test-Path (Join-Path $Kernel "modules\mutsumi_core"))) {
-    throw "mutsumi kernel root invalid or missing modules/mutsumi_core: $Kernel"
+if (Test-Path (Join-Path $Kernel "modules\mutsumi\core")) {
+    $Layout = "v2"
+    $Mods = @(
+        "mortis_ctl", "mutsumi_base", "mutsumi_contract", "mutsumi_core",
+        "mutsumi_inbound", "mutsumi_log", "mutsumi_outbound", "mutsumi_proto",
+        "mutsumi_schema", "raana_clash", "raana_pal"
+    )
+} elseif (Test-Path (Join-Path $Kernel "modules\mutsumi_core")) {
+    $Layout = "legacy"
+    $Mods = @(
+        "mortis_ctl", "mutsumi_base", "mutsumi_contract", "mutsumi_core",
+        "mutsumi_inbound", "mutsumi_log", "mutsumi_outbound", "mutsumi_proto", "mutsumi_schema"
+    )
+} else {
+    throw "mutsumi kernel root invalid or missing modules: $Kernel"
 }
 if ($Kernel -match '/miaomeng($|/)') {
     throw "Refusing to point CLASHIC at legacy miaomeng repo: $Kernel"
 }
 
-$Mods = @(
-    "mortis_ctl", "mutsumi_base", "mutsumi_contract", "mutsumi_core",
-    "mutsumi_inbound", "mutsumi_log", "mutsumi_outbound", "mutsumi_proto", "mutsumi_schema"
-)
+$DepRef = if ($KernelIsRelative) { "../$RawKernel" } else { $Kernel }
+
+function Get-ModPath([string]$m) {
+    if ($Layout -eq "v2") {
+        switch -Wildcard ($m) {
+            "mortis_ctl"  { return "$DepRef/modules/mortis/ctl" }
+            "raana_clash" { return "$DepRef/modules/raana/clash" }
+            "raana_pal"   { return "$DepRef/modules/raana/pal" }
+            "mutsumi_*"   { return "$DepRef/modules/mutsumi/$($m.Substring(8))" }
+        }
+    }
+    return "$DepRef/modules/$m"
+}
+
 $Begin = "# <<<CLASHIC-KERNEL-BEGIN>>>"
 $End = "# <<<CLASHIC-KERNEL-END>>>"
 
 $blockLines = New-Object System.Collections.Generic.List[string]
-$blockLines.Add("$Begin 本块由 scripts/sync-deps.ps1 按 CLASHIC_KERNEL_ROOT 生成，勿手改")
+$blockLines.Add("$Begin 本块由 scripts/sync-deps.sh 按 adapter/kernel.path 生成，勿手改")
 foreach ($m in $Mods) {
-    $blockLines.Add("$m = { path = `"$Kernel/modules/$m`" }")
+    $mp = Get-ModPath $m
+    $blockLines.Add("$m = { path = `"$mp`" }")
 }
 $blockLines.Add($End)
 $NewBlock = ($blockLines -join "`n")
@@ -72,4 +107,4 @@ foreach ($toml in $Targets) {
         }
     }
 }
-Write-Output "SYNCDEPS: OK kernel=$Kernel modules=$($Mods.Count) changed=$Changed"
+Write-Output "SYNCDEPS: OK layout=$Layout kernel=$Kernel modules=$($Mods.Count) changed=$Changed"

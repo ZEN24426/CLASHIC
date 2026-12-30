@@ -1,10 +1,16 @@
 package clashiccore
 
+@When[os == "Windows"]
 import std.convert.*
+@When[os == "Windows"]
 import std.net.{IPAddress, IPSocketAddress, SocketTimeoutException, TcpSocket}
+@When[os == "Windows"]
 import std.sync.Mutex
+@When[os == "Windows"]
 import std.time.DateTime
+@When[os == "Windows"]
 import mutsumi_base.common.net as mnet
+@When[os == "Windows"]
 import mutsumi_base.common.netip
 
 @When[os == "Windows"]

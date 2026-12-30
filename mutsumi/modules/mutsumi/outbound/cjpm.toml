@@ -15,7 +15,7 @@ mutsumi_schema = { path = "../schema" }
 
 [target.x86_64-unknown-linux-gnu]
 compile-option = "-O2 --lto=thin -s"
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/home/zen/MiaoMeng/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/third_party/quictls --gc-sections"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L../third_party/quictls -l:libquictlsbridge.so -rpath=${CLASHIC_QUICTLS_RPATH} --gc-sections"
 
 [target.x86_64-w64-mingw32]
 compile-option = "-O2"

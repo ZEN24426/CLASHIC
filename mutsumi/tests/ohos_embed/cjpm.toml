@@ -18,4 +18,4 @@ mutsumi_proto = { path = "../../modules/mutsumi/proto" }
 mutsumi_schema = { path = "../../modules/mutsumi/schema" }
 
 [target.x86_64-unknown-linux-gnu]
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/home/zen/MiaoMeng/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/third_party/quictls"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L../../../third_party/quictls -l:libquictlsbridge.so -rpath=${CLASHIC_QUICTLS_RPATH}"

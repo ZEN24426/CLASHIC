@@ -133,6 +133,7 @@ public func parseCgroupMemoryLimitBytes(raw: String): UInt64 {
 
 // GetSelfRssBytes：本进程真实 RSS（字节）。优先 /proc/self/status 的 VmRSS（kB，免疫页大小），
 // 缺失/解析为 0 时才回退 /proc/self/statm（resident 页数 × pageSize）。Windows/无 /proc → 0。
+@When[os != "Windows"]
 public func GetSelfRssBytes(): UInt64 {
     let status = readFileOrEmpty("/proc/self/status")
     if (status.size > 0) {
@@ -157,6 +158,7 @@ public func GetSelfRssBytes(): UInt64 {
 
 // GetOsMemoryLimit：进程可用内存上限（字节）。取 min(cgroup 硬上限, 宿主 MemTotal)；
 // 无容器上限时返回宿主 MemTotal；非 Linux 或读取失败安全返回 0。
+@When[os != "Windows"]
 public func GetOsMemoryLimit(): UInt64 {
     let hostTotal = parseMemTotalBytes(readFileOrEmpty("/proc/meminfo"))
     var cgLimit = parseCgroupMemoryLimitBytes(readFileOrEmpty("/sys/fs/cgroup/memory.max"))
