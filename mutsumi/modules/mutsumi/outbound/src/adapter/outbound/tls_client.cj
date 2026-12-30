@@ -21,7 +21,7 @@ import mutsumi_core.component.tls
 func wrapTLSClient(c: net.Conn, serverName: String, skipVerify: Bool,
     alpn: ArrayList<String>, nameCertVerify!: String = "", certPem!: String = "",
     keyPem!: String = "", fingerprint!: String = "",
-    maxVersion!: Int64 = 0): (net.Conn, Option<Exception>) {
+    maxVersion!: Int64 = 0, caPem!: String = ""): (net.Conn, Option<Exception>) {
     let cfg = tls.TLSConfig()
     cfg.ServerName = serverName
     cfg.InsecureSkipVerify = skipVerify
@@ -30,6 +30,9 @@ func wrapTLSClient(c: net.Conn, serverName: String, skipVerify: Bool,
     cfg.KeyPem = keyPem
     cfg.Fingerprint = fingerprint
     cfg.MaxVersion = maxVersion
+    if (caPem != "") {
+        cfg.CaPem = caPem
+    }
     for (p in alpn) {
         cfg.NextProtos.add(p)
     }

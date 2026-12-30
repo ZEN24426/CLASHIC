@@ -84,6 +84,9 @@ foreign func ERR_clear_error(): Unit
 foreign func ERR_get_error(): UIntNative
 
 @C
+foreign func ERR_peek_last_error(): UIntNative
+
+@C
 foreign func ERR_error_string_n(e: UIntNative, buf: CPointer<UInt8>, len: UIntNative): Unit
 
 @C

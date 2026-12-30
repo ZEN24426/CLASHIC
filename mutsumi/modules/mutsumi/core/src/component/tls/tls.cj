@@ -30,6 +30,7 @@ import mutsumi_base.common.net
 import mutsumi_base.common.netip
 import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, RelaySlabPool,
     TinySlabSize, SmallSlabSize, LargeSlabSize, RawSlab, CopyArrayToRaw, CopyRawToArray}
+import mutsumi_core.component.ca
 
 // TLSConfig：对照 vmess.TLSConfig.ToStdConfig 的 std 三要素 + 服务端证书对。
 public class TLSConfig {
@@ -1136,6 +1137,20 @@ func buildAlpnKey(protos: ArrayList<String>): String {
     return out
 }
 
+func effectiveCaPem(localCaPem: String): String {
+    let globalPem = ca.GetGlobalCaPem()
+    if (globalPem == "") {
+        return localCaPem
+    }
+    if (localCaPem == "") {
+        return globalPem
+    }
+    if (globalPem.endsWith("\n")) {
+        return globalPem + localCaPem
+    }
+    return globalPem + "\n" + localCaPem
+}
+
 func buildClientCtxKey(config: TLSConfig, hasFpPin: Bool): String {
     let verifyMode = if (hasFpPin) {
         "fp"
@@ -1147,7 +1162,7 @@ func buildClientCtxKey(config: TLSConfig, hasFpPin: Bool): String {
         "peer"
     }
     let caHash = if (verifyMode == "ncv" || verifyMode == "peer") {
-        sha256Hex(config.CaPem)
+        sha256Hex(effectiveCaPem(config.CaPem))
     } else {
         ""
     }
@@ -1204,8 +1219,9 @@ func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<
         unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, CPointer<Unit>()) }
     } else if (config.NameCertVerify != "") {
         unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, CPointer<Unit>()) }
-        if (config.CaPem != "") {
-            let caErr = loadCaPem(ctx, config.CaPem)
+        let effCa = effectiveCaPem(config.CaPem)
+        if (effCa != "") {
+            let caErr = loadCaPem(ctx, effCa)
             if (caErr.isSome()) {
                 unsafe { SSL_CTX_free(ctx) }
                 return (CPointer<Unit>(), caErr)
@@ -1217,8 +1233,9 @@ func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<
         unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, CPointer<Unit>()) }
     } else {
         unsafe { SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, CPointer<Unit>()) }
-        if (config.CaPem != "") {
-            let caErr = loadCaPem(ctx, config.CaPem)
+        let effCa = effectiveCaPem(config.CaPem)
+        if (effCa != "") {
+            let caErr = loadCaPem(ctx, effCa)
             if (caErr.isSome()) {
                 unsafe { SSL_CTX_free(ctx) }
                 return (CPointer<Unit>(), caErr)
@@ -1630,34 +1647,61 @@ func finishSetup(ctx: CPointer<Unit>, ownsCtx: Bool, ssl: CPointer<Unit>, conn: 
 
 // ===== PEM/ALPN 装载 =====
 
-// 自定义 CA PEM → X509_STORE（支持多证书 PEM 连续装载）
+private let OPENSSL_ERR_SYSTEM_FLAG: UIntNative = 0x80000000
+private let OPENSSL_ERR_REASON_MASK: UIntNative = 0x7FFFFF
+private let OPENSSL_X509_R_CERT_ALREADY_IN_HASH_TABLE: UIntNative = 101
+
+func isCertAlreadyInHashTable(errCode: UIntNative): Bool {
+    if (errCode == 0 || (errCode & OPENSSL_ERR_SYSTEM_FLAG) != 0) {
+        return false
+    }
+    return (errCode & OPENSSL_ERR_REASON_MASK) == OPENSSL_X509_R_CERT_ALREADY_IN_HASH_TABLE
+}
+
+// 自定义 CA PEM → X509_STORE（支持多证书 PEM 连续装载，容忍重复证书并清理 OpenSSL 错误队列）
 func loadCaPem(ctx: CPointer<Unit>, caPem: String): Option<Exception> {
     let bytes = caPem.toArray()
     if (Int64(bytes.size) > LargeSlabSize) {
         return Some(Exception("tls: CA PEM too large (${bytes.size} > ${LargeSlabSize})"))
     }
+    if (ctx.isNull()) {
+        return Some(Exception("tls: null SSL_CTX for CA PEM"))
+    }
+    unsafe { ERR_clear_error() }
     let ok = pinned(bytes, { p =>
         let bio = unsafe { BIO_new_mem_buf(p, Int32(bytes.size)) }
         if (bio.isNull()) {
             false
         } else {
             let store = unsafe { SSL_CTX_get_cert_store(ctx) }
-            var any = false
-            while (true) {
-                let x509 = unsafe { PEM_read_bio_X509(bio, CPointer<Unit>(), CPointer<Unit>(), CPointer<Unit>()) }
-                if (x509.isNull()) {
-                    break
+            if (store.isNull()) {
+                let _ = unsafe { BIO_free(bio) }
+                false
+            } else {
+                var any = false
+                while (true) {
+                    let x509 = unsafe { PEM_read_bio_X509(bio, CPointer<Unit>(), CPointer<Unit>(), CPointer<Unit>()) }
+                    if (x509.isNull()) {
+                        break
+                    }
+                    let r = unsafe { X509_STORE_add_cert(store, x509) }
+                    unsafe { X509_free(x509) }
+                    if (r == 1) {
+                        any = true
+                    } else {
+                        let e = unsafe { ERR_peek_last_error() }
+                        if (isCertAlreadyInHashTable(e)) {
+                            any = true
+                            unsafe { ERR_clear_error() }
+                        }
+                    }
                 }
-                let r = unsafe { X509_STORE_add_cert(store, x509) }
-                unsafe { X509_free(x509) }
-                if (r == 1) {
-                    any = true
-                }
+                let _ = unsafe { BIO_free(bio) }
+                any
             }
-            let _ = unsafe { BIO_free(bio) }
-            any
         }
     })
+    unsafe { ERR_clear_error() }
     if (!ok) {
         return Some(Exception("tls: failed to parse CA PEM"))
     }
