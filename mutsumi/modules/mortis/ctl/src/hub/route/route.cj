@@ -338,7 +338,7 @@ func authentication(secret: String): Middleware {
     return { next: Handler =>
         { w: ResponseWriter, req: Request =>
             // Browser websocket not support custom header
-            if (req.Header.Get("Upgrade") == "websocket" && req.Query().Get("token") != "") {
+            if (isWebSocketUpgrade(req) && req.Query().Get("token") != "") {
                 let token = req.Query().Get("token")
                 if (!safeEqual(token, secret)) {
                     w.WriteHeader(401)
@@ -710,11 +710,27 @@ func hello(w: ResponseWriter, req: Request): Unit {
     renderJSON(w, req, m)
 }
 
+public func EnsureNDJSONLine(data: String): String {
+    if (data.endsWith("\n")) {
+        return data
+    }
+    return data + "\n"
+}
+
+public func ResolveEffectiveLogLevel(levelParam: String): Option<log.LogLevel> {
+    let text = if (levelParam == "") { log.Level().toString() } else { levelParam }
+    try {
+        return Some(log.ParseLogLevel(text))
+    } catch (_: Exception) {
+        return None
+    }
+}
+
 func traffic(w: ResponseWriter, req: Request): Unit {
     var wsConn: Option<net.Conn> = None
     var wsW: Option<WsWriter> = None
     var wsStop: AtomicBool = AtomicBool(false)
-    if (req.Header.Get("Upgrade") == "websocket") {
+    if (isWebSocketUpgrade(req)) {
         wsConn = wsUpgrade(req, w)
         if (wsConn.isNone()) {
             return
@@ -739,7 +755,7 @@ func traffic(w: ResponseWriter, req: Request): Unit {
         let (upTotal, downTotal) = t.Total()
         let data = json.Marshal(Traffic(up, down, upTotal, downTotal))
         let err = if (wsConn.isNone()) {
-            w.WriteString(data)
+            w.WriteString(EnsureNDJSONLine(data))
             w.Flush()
             None<Exception>
         } else {
@@ -759,7 +775,7 @@ func memoryHandler(w: ResponseWriter, req: Request): Unit {
     var wsConn: Option<net.Conn> = None
     var wsW: Option<WsWriter> = None
     var wsStop: AtomicBool = AtomicBool(false)
-    if (req.Header.Get("Upgrade") == "websocket") {
+    if (isWebSocketUpgrade(req)) {
         wsConn = wsUpgrade(req, w)
         if (wsConn.isNone()) {
             return
@@ -788,7 +804,7 @@ func memoryHandler(w: ResponseWriter, req: Request): Unit {
         }
         let data = json.Marshal(MemoryUsage(inuse, t.MemoryLimit()))
         let err = if (wsConn.isNone()) {
-            w.WriteString(data)
+            w.WriteString(EnsureNDJSONLine(data))
             w.Flush()
             None<Exception>
         } else {
@@ -805,26 +821,22 @@ func memoryHandler(w: ResponseWriter, req: Request): Unit {
 }
 
 func getLogs(w: ResponseWriter, req: Request): Unit {
-    var levelText = req.Query().Get("level")
-    if (levelText == "") {
-        levelText = "info"
-    }
     let formatText = req.Query().Get("format")
     var isStructured: Bool = false
     if (formatText == "structured") {
         isStructured = true
     }
-    let level = try {
-        log.ParseLogLevel(levelText)
-    } catch (e: Exception) {
+    let levelOpt = ResolveEffectiveLogLevel(req.Query().Get("level"))
+    if (levelOpt.isNone()) {
         w.WriteHeader(400)
         renderJSON(w, req, ErrBadRequest)
         return
     }
+    let level = levelOpt.getOrThrow()
     var wsConn: Option<net.Conn> = None
     var wsW: Option<WsWriter> = None
     var wsStop: AtomicBool = AtomicBool(false)
-    if (req.Header.Get("Upgrade") == "websocket") {
+    if (isWebSocketUpgrade(req)) {
         wsConn = wsUpgrade(req, w)
         if (wsConn.isNone()) {
             return
@@ -872,7 +884,7 @@ func getLogs(w: ResponseWriter, req: Request): Unit {
                 json.Marshal(LogStructured(timeOnlyNow(), newLevel, logM.Payload))
             }
             let err = if (wsConn.isNone()) {
-                w.WriteString(data)
+                w.WriteString(EnsureNDJSONLine(data))
                 w.Flush()
                 None<Exception>
             } else {

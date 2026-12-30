@@ -134,8 +134,53 @@ func sendSnapshotOnce(w: WsWriter): Option<Exception> {
     return w.Text(json.Marshal(snapshotToMap(snapshot)).toArray())
 }
 
+public let MIN_CONN_WS_INTERVAL_MS: Int64 = 100
+public let MAX_CONN_WS_INTERVAL_MS: Int64 = 60000
+
+public func IsWebSocketUpgradeHeader(upgrade: String): Bool {
+    return lowerASCII(trimSpace(upgrade)) == "websocket"
+}
+
+func isWebSocketUpgrade(req: Request): Bool {
+    return IsWebSocketUpgradeHeader(req.Header.Get("Upgrade"))
+}
+
+// NormalizeConnectionWSInterval：校验并钳位 WS /connections?interval= 参数至 [100, 60000]ms。
+public func NormalizeConnectionWSInterval(intervalStr: String): Option<Int64> {
+    if (intervalStr == "") {
+        return Some(1000)
+    }
+    let t = Int64.tryParse(intervalStr)
+    if (t.isNone()) {
+        return None
+    }
+    var v = t.getOrThrow()
+    if (v <= 0) {
+        return None
+    }
+    if (v < MIN_CONN_WS_INTERVAL_MS) {
+        v = MIN_CONN_WS_INTERVAL_MS
+    } else if (v > MAX_CONN_WS_INTERVAL_MS) {
+        v = MAX_CONN_WS_INTERVAL_MS
+    }
+    return Some(v)
+}
+
+func sleepCancelable(req: Request, totalMs: Int64): Bool {
+    var rem = totalMs
+    while (rem > 0) {
+        if (req.IsCancelled()) {
+            return false
+        }
+        let step = if (rem > 50) { 50 } else { rem }
+        sleep(Duration.millisecond * step)
+        rem -= step
+    }
+    return !req.IsCancelled()
+}
+
 func getConnections(w: ResponseWriter, r: Request): Unit {
-    if (!(r.Header.Get("Upgrade") == "websocket")) {
+    if (!isWebSocketUpgrade(r)) {
         let snapshot = statistic.DefaultManager.MakeSnapshot()
         renderJSON(w, r, snapshotToMap(snapshot))
         return
@@ -143,23 +188,13 @@ func getConnections(w: ResponseWriter, r: Request): Unit {
 
     // interval 校验必须在 wsUpgrade 之前：101 之后响应已交给裸连接，再写 400 既写不出去，
     // 也会把接管来的连接与读腿一起漏在手里。
-    let intervalStr = r.Query().Get("interval")
-    var interval: Int64 = 1000
-    if (intervalStr != "") {
-        let t = Int64.tryParse(intervalStr)
-        if (t.isNone()) {
-            w.WriteHeader(400)
-            renderJSON(w, r, ErrBadRequest)
-            return
-        }
-        interval = t.getOrThrow()
-        // 非正间隔会让 sleep 抛异常：那时连接已被 Hijack，异常会漏掉 fd 与读腿。
-        if (interval <= 0) {
-            w.WriteHeader(400)
-            renderJSON(w, r, ErrBadRequest)
-            return
-        }
+    let intervalOpt = NormalizeConnectionWSInterval(r.Query().Get("interval"))
+    if (intervalOpt.isNone()) {
+        w.WriteHeader(400)
+        renderJSON(w, r, ErrBadRequest)
+        return
     }
+    let interval = intervalOpt.getOrThrow()
 
     let conn = wsUpgrade(r, w)
     if (conn.isNone()) {
@@ -181,7 +216,9 @@ func getConnections(w: ResponseWriter, r: Request): Unit {
         if (r.IsCancelled()) {
             break
         }
-        sleep(Duration.millisecond * interval)
+        if (!sleepCancelable(r, interval)) {
+            break
+        }
         if (sendSnapshotOnce(wsW).isSome()) {
             break
         }
@@ -199,10 +236,11 @@ func closeConnection(w: ResponseWriter, r: Request): Unit {
     renderNoContent(w, r)
 }
 
+public func CloseAllActiveConnections(): Int64 {
+    return statistic.DefaultManager.CloseAll()
+}
+
 func closeAllConnections(w: ResponseWriter, r: Request): Unit {
-    statistic.DefaultManager.Range({ c: statistic.Tracker =>
-        trackerClose(c)
-        true
-    })
+    let _ = CloseAllActiveConnections()
     renderNoContent(w, r)
 }
