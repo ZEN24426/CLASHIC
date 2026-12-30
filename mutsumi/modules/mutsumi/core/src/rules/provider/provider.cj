@@ -473,6 +473,11 @@ public func RulesParse(buf: Array<Byte>, strategy: RuleStrategy, format: P.RuleF
                     continue
                 }
                 if (headStr == "") {
+                    // 快速识别标准 payload: / rules: 头，其余情形回退完整 YAML 探测
+                    if (trimLine == "payload:" || trimLine == "rules:") {
+                        headStr = line + "\n"
+                        continue
+                    }
                     // 寻找 payload 头
                     headBuf.append(line)
                     headBuf.append("\n")
@@ -485,8 +490,13 @@ public func RulesParse(buf: Array<Byte>, strategy: RuleStrategy, format: P.RuleF
                     continue
                 }
 
-                // 解析 payload 体
-                str = extractYamlRule(headStr + line + "\n")
+                // 解析 payload 体（快速行扫描优先，复杂/转义行回退完整 YAML 解码）
+                match (fastExtractYamlListItem(line)) {
+                    case Some(fastVal) =>
+                        str = fastVal
+                    case None =>
+                        str = extractYamlRule(headStr + line + "\n")
+                }
             case _ =>
                 throw IllegalArgumentException(ErrInvalidFormatMsg)
         }
@@ -562,6 +572,100 @@ func hasYamlPayloadHead(test: String): Bool {
     } catch (_: Exception) {
         return false
     }
+}
+
+// fastExtractYamlListItem：轻量提取 YAML payload 列表项（单引号/无转义双引号/纯文本）；
+// 遇转义、块标量、锚点/流式语法或异常行返回 None 以回退完整 YAML 解析。
+func fastExtractYamlListItem(line: String): Option<String> {
+    let t = line.trimAscii()
+    if (t.size < 2 || t[0] != b'-' || (t[1] != b' ' && t[1] != b'\t')) {
+        return None
+    }
+    let val = t[2..t.size].trimAscii()
+    if (val.size == 0) {
+        return Some("")
+    }
+    let first = val[0]
+    if (first == b'\'') {
+        // 单引号字符串：查找闭合单引号；若含 '' 转义则回退 YAML 解码
+        var endIdx: Int64 = -1
+        var i: Int64 = 1
+        while (i < val.size) {
+            if (val[i] == b'\'') {
+                if (i + 1 < val.size && val[i + 1] == b'\'') {
+                    return None
+                }
+                endIdx = i
+                break
+            }
+            i += 1
+        }
+        if (endIdx < 0) {
+            return None
+        }
+        let rest = val[(endIdx + 1)..val.size]
+        if (rest.size > 0) {
+            let rTrim = rest.trimAscii()
+            if (rTrim.size > 0 && (rTrim[0] != b'#' || (rest[0] != b' ' && rest[0] != b'\t'))) {
+                return None
+            }
+        }
+        return Some(val[1..endIdx])
+    }
+    if (first == b'"') {
+        // 双引号字符串：含反斜杠转义则回退 YAML 解码
+        var endIdx: Int64 = -1
+        var i: Int64 = 1
+        while (i < val.size) {
+            let b = val[i]
+            if (b == b'\\') {
+                return None
+            }
+            if (b == b'"') {
+                endIdx = i
+                break
+            }
+            i += 1
+        }
+        if (endIdx < 0) {
+            return None
+        }
+        let rest = val[(endIdx + 1)..val.size]
+        if (rest.size > 0) {
+            let rTrim = rest.trimAscii()
+            if (rTrim.size > 0 && (rTrim[0] != b'#' || (rest[0] != b' ' && rest[0] != b'\t'))) {
+                return None
+            }
+        }
+        return Some(val[1..endIdx])
+    }
+    // 纯文本标量：剔除空白后跟的 # 行尾注释，遇特殊 YAML 语法字符回退
+    var endLen = val.size
+    var i: Int64 = 0
+    while (i < val.size) {
+        let b = val[i]
+        if (b == b'#' && i > 0 && (val[i - 1] == b' ' || val[i - 1] == b'\t')) {
+            endLen = i
+            break
+        }
+        if (b == b'|' || b == b'>' || b == b'[' || b == b']' || b == b'{' || b == b'}' ||
+            b == b'&' || b == b'*' || b == b'!' || b == b'%' || b == b'@' || b == b'`' ||
+            b == b'\\' || b == b'\'' || b == b'"') {
+            return None
+        }
+        if (b == b':' && i + 1 < val.size && (val[i + 1] == b' ' || val[i + 1] == b'\t')) {
+            return None
+        }
+        i += 1
+    }
+    let clean = val[0..endLen].trimAscii()
+    if (clean.size == 0) {
+        return Some("")
+    }
+    if (clean[0] == b'#' || clean[0] == b'?') {
+        return None
+    }
+    return Some(clean)
 }
 
 // extractYamlRule：提取 payload[0]（或 rules[0]），无则返回 ""。

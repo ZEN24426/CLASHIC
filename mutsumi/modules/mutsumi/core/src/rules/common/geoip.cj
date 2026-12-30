@@ -11,6 +11,15 @@ import mutsumi_core.component.mmdb
 import mutsumi_core.component.geodata.router
 import mutsumi_contract.constant
 import mutsumi_log.log.{Errorln, Infoln}
+import std.sync.AtomicOptionReference
+
+class CachedIPMatcher {
+    let matcher: router.IPMatcher
+
+    init(matcher: router.IPMatcher) {
+        this.matcher = matcher
+    }
+}
 
 // appendGeoIP：Go append(metadata.SrcGeoIP, country) 的 Option 等价。
 func appendGeoIP(cur: Option<Array<String>>, country: String): Array<String> {
@@ -29,6 +38,7 @@ public class GEOIP <: constant.Rule & constant.IpMatcher {
     private let adapterV: String
     private let noResolveIP: Bool
     private let isSourceIP: Bool
+    let cachedIPMatcher: AtomicOptionReference<CachedIPMatcher> = AtomicOptionReference<CachedIPMatcher>()
 
     init(country: String, adapter: String, isSrc: Bool, noResolveIP: Bool) {
         this.country = country
@@ -173,9 +183,15 @@ public class GEOIP <: constant.Rule & constant.IpMatcher {
     }
 
     func getIPMatcher(): (Option<router.IPMatcher>, Option<Exception>) {
+        if (let Some(holder) <- cachedIPMatcher.load()) {
+            return (Some(holder.matcher), None)
+        }
         let (matcher, err) = geodata.LoadGeoIPMatcher(country)
         if (err.isSome()) {
             return (None, Some(IllegalStateException("[GeoIP] ${err.getOrThrow().message}")))
+        }
+        if (let Some(m) <- matcher) {
+            cachedIPMatcher.store(Some(CachedIPMatcher(m)))
         }
         return (matcher, None)
     }

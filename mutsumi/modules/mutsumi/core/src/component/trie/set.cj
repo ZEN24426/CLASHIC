@@ -58,7 +58,7 @@ public class DomainSet {
         let useStr = !hasNonAscii
         var nodeId: Int64 = 0
         var bmIdx: Int64 = 0
-        let stack = ArrayList<(Int64, Int64)>() // (bmIdx, index)
+        var stackOpt: Option<ArrayList<(Int64, Int64)>> = None // 延迟分配：仅遇通配分支时创建
         var i: Int64 = 0
         while (i < keyLen) {
             var restart = true
@@ -74,46 +74,48 @@ public class DomainSet {
                     if (getBit(labelBitmap, bmIdx) != 0) {
                         // 本节点标签耗尽：回溯 wildcard 栈
                         var jumped = false
-                        while (stack.size > 0) {
-                            let cur = stack.get(stack.size - 1).getOrThrow()
-                            stack.remove((stack.size - 1)..stack.size)
-                            // 回退 wildcard，找下一节点
-                            let nextNodeId = countZeros(labelBitmap, ranks, cur[0] + 1)
-                            var j = cur[1]
-                            while (j < keyLen) {
-                                let cj = if (useStr) {
-                                    revLowerAtStr(key, j)
-                                } else {
-                                    revLowerAt(kbOpt.getOrThrow(), j)
+                        if (let Some(stack) <- stackOpt) {
+                            while (stack.size > 0) {
+                                let cur = stack.get(stack.size - 1).getOrThrow()
+                                stack.remove((stack.size - 1)..stack.size)
+                                // 回退 wildcard，找下一节点
+                                let nextNodeId = countZeros(labelBitmap, ranks, cur[0] + 1)
+                                var j = cur[1]
+                                while (j < keyLen) {
+                                    let cj = if (useStr) {
+                                        revLowerAtStr(key, j)
+                                    } else {
+                                        revLowerAt(kbOpt.getOrThrow(), j)
+                                    }
+                                    if (cj == DOMAIN_STEP_BYTE) {
+                                        break
+                                    }
+                                    j += 1
                                 }
-                                if (cj == DOMAIN_STEP_BYTE) {
+                                if (j == keyLen) {
+                                    if (getBit(leaves, nextNodeId) != 0) {
+                                        // wildcard 吃尽剩余 key 抵达终止节点
+                                        return true
+                                    }
+                                    // 该节点非终止且此 wildcard 分支无剩余输入，尝试其余保存的 wildcard
+                                    continue
+                                }
+                                var nextBmIdx = selectIthOne(labelBitmap, ranks, selects, nextNodeId - 1) + 1
+                                var dotFound = false
+                                while (getBit(labelBitmap, nextBmIdx) == 0) {
+                                    if (labels[nextBmIdx - nextNodeId] == DOMAIN_STEP_BYTE) {
+                                        bmIdx = nextBmIdx
+                                        nodeId = nextNodeId
+                                        i = j
+                                        dotFound = true
+                                        break
+                                    }
+                                    nextBmIdx += 1
+                                }
+                                if (dotFound) {
+                                    jumped = true
                                     break
                                 }
-                                j += 1
-                            }
-                            if (j == keyLen) {
-                                if (getBit(leaves, nextNodeId) != 0) {
-                                    // wildcard 吃尽剩余 key 抵达终止节点
-                                    return true
-                                }
-                                // 该节点非终止且此 wildcard 分支无剩余输入，尝试其余保存的 wildcard
-                                continue
-                            }
-                            var nextBmIdx = selectIthOne(labelBitmap, ranks, selects, nextNodeId - 1) + 1
-                            var dotFound = false
-                            while (getBit(labelBitmap, nextBmIdx) == 0) {
-                                if (labels[nextBmIdx - nextNodeId] == DOMAIN_STEP_BYTE) {
-                                    bmIdx = nextBmIdx
-                                    nodeId = nextNodeId
-                                    i = j
-                                    dotFound = true
-                                    break
-                                }
-                                nextBmIdx += 1
-                            }
-                            if (dotFound) {
-                                jumped = true
-                                break
                             }
                         }
                         if (jumped) {
@@ -126,7 +128,14 @@ public class DomainSet {
                     if (lbl == COMPLEX_WILDCARD_BYTE) {
                         return true
                     } else if (lbl == WILDCARD_BYTE) {
-                        stack.add((bmIdx, i))
+                        match (stackOpt) {
+                            case Some(stack) =>
+                                stack.add((bmIdx, i))
+                            case None =>
+                                let stack = ArrayList<(Int64, Int64)>()
+                                stack.add((bmIdx, i))
+                                stackOpt = Some(stack)
+                        }
                     } else if (lbl == c) {
                         break
                     }
@@ -141,9 +150,14 @@ public class DomainSet {
                         // 全部输入在终止节点耗尽
                         return true
                     }
-                    if (stack.size == 0) {
-                        // 非终止节点无剩余输入，也无保存的 wildcard 分支
-                        return false
+                    match (stackOpt) {
+                        case Some(stack) =>
+                            if (stack.size == 0) {
+                                // 非终止节点无剩余输入，也无保存的 wildcard 分支
+                                return false
+                            }
+                        case None =>
+                            return false
                     }
                     bmIdx = selectIthOne(labelBitmap, ranks, selects, nodeId)
                     restart = true // goto RESTART（i 不变）

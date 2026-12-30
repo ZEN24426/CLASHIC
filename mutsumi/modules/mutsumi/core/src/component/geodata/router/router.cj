@@ -102,6 +102,18 @@ public func NewSuccinctMatcherGroup(domains: Array<Domain>): (DomainMatcher, Opt
     return (SuccinctDomainMatcher(builder.Build(), otherMatchers.toArray(), domains.size), None)
 }
 
+// isAllAsciiLower 快速判断字符串是否全为小写/非大写 ASCII，命中时免除 ToLower 分配。
+func isAllAsciiLower(s: String): Bool {
+    let n = s.size
+    for (i in 0..n) {
+        let b = s[i]
+        if (b >= 0x80 || (b >= 65 && b <= 90)) {
+            return false
+        }
+    }
+    return true
+}
+
 // V2rayDomainMatcher 对齐 v2rayDomainMatcher。
 public class V2rayDomainMatcher <: DomainMatcher {
     private let matchers: strmatcher.MphMatcherGroup
@@ -113,7 +125,8 @@ public class V2rayDomainMatcher <: DomainMatcher {
     }
 
     public func ApplyDomain(domain: String): Bool {
-        return matchers.Match(ToLower(domain)).size > 0
+        let target = if (isAllAsciiLower(domain)) { domain } else { ToLower(domain) }
+        return matchers.Match(target).size > 0
     }
 
     public func Count(): Int64 {

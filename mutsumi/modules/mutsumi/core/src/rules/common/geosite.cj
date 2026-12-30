@@ -6,10 +6,20 @@ import mutsumi_core.component.geodata
 import mutsumi_core.component.geodata.router
 import mutsumi_contract.constant
 import mutsumi_log.log.{Errorln, Infoln}
+import std.sync.AtomicOptionReference
+
+class CachedDomainMatcher {
+    let matcher: router.DomainMatcher
+
+    init(matcher: router.DomainMatcher) {
+        this.matcher = matcher
+    }
+}
 
 public class GEOSITE <: constant.Rule & constant.DomainMatcher {
     private let country: String
     private let adapterV: String
+    let cachedMatcher: AtomicOptionReference<CachedDomainMatcher> = AtomicOptionReference<CachedDomainMatcher>()
 
     init(country: String, adapter: String) {
         this.country = country
@@ -45,9 +55,15 @@ public class GEOSITE <: constant.Rule & constant.DomainMatcher {
     }
 
     public func GetDomainMatcher(): (Option<router.DomainMatcher>, Option<Exception>) {
+        if (let Some(holder) <- cachedMatcher.load()) {
+            return (Some(holder.matcher), None)
+        }
         let (matcher, err) = geodata.LoadGeoSiteMatcher(country)
         if (err.isSome()) {
             return (None, Some(IllegalStateException("load GeoSite data error, ${err.getOrThrow().message}")))
+        }
+        if (let Some(m) <- matcher) {
+            cachedMatcher.store(Some(CachedDomainMatcher(m)))
         }
         return (matcher, None)
     }
