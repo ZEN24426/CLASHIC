@@ -1,28 +1,34 @@
 [package]
-cjc-version = "1.0.6"
+cjc-version = "1.2.1"
 name = "clashiccore"
-description = "CLASHIC Linux core host (Unix socket JSON IPC) over the mutsumi kernel"
-version = "0.1.0"
+description = "CLASHIC core host (Unix socket / TCP JSON IPC or --standalone) over the mutsumi kernel"
+version = "2.0.0"
 output-type = "executable"
-compile-option = "-O2"
 
 [dependencies]
 clashic_adapter = { path = "../adapter" }
 # <<<CLASHIC-KERNEL-BEGIN>>> 本块由 scripts/sync-deps.sh 按 adapter/kernel.path 生成，勿手改
-mortis_ctl = { path = "/home/zen/MiaoMeng/mutsumi/modules/mortis_ctl" }
-mutsumi_base = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_base" }
-mutsumi_contract = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_contract" }
-mutsumi_core = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_core" }
-mutsumi_inbound = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_inbound" }
-mutsumi_log = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_log" }
-mutsumi_outbound = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_outbound" }
-mutsumi_proto = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_proto" }
-mutsumi_schema = { path = "/home/zen/MiaoMeng/mutsumi/modules/mutsumi_schema" }
+mortis_ctl = { path = "../mutsumi/modules/mortis/ctl" }
+mutsumi_base = { path = "../mutsumi/modules/mutsumi/base" }
+mutsumi_contract = { path = "../mutsumi/modules/mutsumi/contract" }
+mutsumi_core = { path = "../mutsumi/modules/mutsumi/core" }
+mutsumi_inbound = { path = "../mutsumi/modules/mutsumi/inbound" }
+mutsumi_log = { path = "../mutsumi/modules/mutsumi/log" }
+mutsumi_outbound = { path = "../mutsumi/modules/mutsumi/outbound" }
+mutsumi_proto = { path = "../mutsumi/modules/mutsumi/proto" }
+mutsumi_schema = { path = "../mutsumi/modules/mutsumi/schema" }
+raana_clash = { path = "../mutsumi/modules/raana/clash" }
+raana_pal = { path = "../mutsumi/modules/raana/pal" }
 # <<<CLASHIC-KERNEL-END>>>
 
 # 两项外部依赖由宿主自备（内核仓以纯静态库 workspace 发布，不内置）：
 # QuicTLS C 桥 + OpenSSL 运行库。链接面同样是生成物。
 [target.x86_64-unknown-linux-gnu]
+compile-option = "-O2 --lto=thin"
 # <<<CLASHIC-LINK-BEGIN>>> 本块由 scripts/sync-deps.sh 生成，机器相关（换机或换内核指向后重跑）
-link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/usr/lib -L/home/zen/MiaoMeng/CLASHIC/third_party/quictls -l:libquictlsbridge.so -rpath=/home/zen/MiaoMeng/CLASHIC/third_party/quictls"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 -L/usr/lib -L../third_party/quictls -l:libquictlsbridge.so -rpath=${CLASHIC_QUICTLS_RPATH}"
 # <<<CLASHIC-LINK-END>>>
+
+[target.x86_64-w64-mingw32]
+compile-option = "-O2"
+link-option = "-lssl -lcrypto -lquictlsbridge -lws2_32 -liphlpapi"

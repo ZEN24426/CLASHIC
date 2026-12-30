@@ -1,0 +1,2 @@
+[workspace]
+members = ["modules/mortis/ctl", "modules/mutsumi/base", "modules/mutsumi/contract", "modules/mutsumi/core", "modules/mutsumi/inbound", "modules/mutsumi/log", "modules/mutsumi/outbound", "modules/mutsumi/proto", "modules/mutsumi/schema", "modules/raana/pal", "modules/raana/clash"]

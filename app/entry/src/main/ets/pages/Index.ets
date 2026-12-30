@@ -207,6 +207,7 @@ struct Index {
   @State private busy: boolean = false;
   @State private refreshingId: string = '';
   @State private logLevel: string = 'info';
+  @State private routeMode: string = 'rule';
 
   @State private importSheetVisible: boolean = false;
   @State private importMode: 'menu' | 'url' | 'readme' = 'menu';
@@ -744,6 +745,63 @@ struct Index {
     }
   }
 
+  private activeGroupType(): string {
+    const found = this.controllerGroups.find((g: ControllerProxyInfo): boolean => g.name === this.activeProxyGroup);
+    if (found && found.type && found.type.length > 0) {
+      return found.type;
+    }
+    return 'Selector';
+  }
+
+  @Builder
+  MetricTile(label: string, value: string, highlight: boolean) {
+    Column({ space: 4 }) {
+      Text(label).fontSize(11).fontColor(CLASHIC_MUTED).width('100%')
+      Text(value)
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(highlight ? CLASHIC_BRAND : CLASHIC_TEXT)
+        .width('100%')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .padding(12)
+    .borderRadius(CLASHIC_RADIUS_INNER)
+    .backgroundColor(CLASHIC_TINT)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  HomeStatusGrid() {
+    Column({ space: 10 }) {
+      Text('运行架构与状态').fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT).width('100%')
+      Row({ space: 10 }) {
+        this.MetricTile('数据面内核', 'mutsumi v1.3.1', false)
+        this.MetricTile('控制面', 'mortis (ArkTS)', false)
+      }.width('100%')
+      Row({ space: 10 }) {
+        this.MetricTile('状态机阶段', this.vpnState, true)
+        this.MetricTile('测速代际', `#${this.delayGeneration}`, false)
+      }.width('100%')
+      if (this.activeConfigPath.length > 0) {
+        Column({ space: 3 }) {
+          Text('活动配置路径').fontSize(11).fontColor(CLASHIC_MUTED)
+          Text(this.activeConfigPath).fontSize(12).fontColor(CLASHIC_SECONDARY)
+            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .padding({ top: 2 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%').padding(16)
+    .borderRadius(CLASHIC_RADIUS_CARD)
+    .backgroundColor(CLASHIC_CARD)
+    .border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
+    .alignItems(HorizontalAlign.Start)
+  }
+
   @Builder
   QuickProfileCard() {
     Button({ type: ButtonType.Normal }) {
@@ -855,6 +913,7 @@ struct Index {
           this.ConnectionCard()
           this.ErrorBanner()
           this.QuickProfileCard()
+          this.HomeStatusGrid()
         } else if (tab === CONFIG_TAB) {
           this.PageTitle('配置')
           ClashicConfig({
@@ -877,6 +936,7 @@ struct Index {
             profileReady: this.profiles.length > 0,
             selectorGroups: this.selectorGroups,
             activeGroup: this.activeProxyGroup,
+            activeGroupType: this.activeGroupType(),
             nodes: this.nodes,
             selectedNode: this.selectedNode,
             probeUrl: DEFAULT_PROBE_URL,
@@ -891,14 +951,25 @@ struct Index {
         } else {
           this.PageTitle('设置')
           ClashicSettings({
-            coreVersion: 'mutsumi v1.3.1',
-            activeConfigPath: this.activeConfigPath,
-            vpnState: this.vpnState,
-            delayGeneration: this.delayGeneration,
+            routeMode: this.routeMode,
             logLevel: this.logLevel,
+            hasError: this.lastErrorText.length > 0,
+            onRouteModeChange: (mode: string): void => {
+              this.routeMode = mode;
+              this.showFeedback(`路由模式已设为 ${mode}（待接底层 PATCH /configs）`);
+            },
             onLogLevelChange: (level: string): void => {
               this.logLevel = level;
               this.showFeedback(`日志级别已设为 ${level}`);
+            },
+            onRefreshGroups: (): void => {
+              void this.syncControllerProxies();
+              this.showFeedback('正在刷新策略组与节点');
+            },
+            onClearError: (): void => {
+              ClashicControlClient.clearError();
+              this.syncSnapshot();
+              this.showFeedback('已清除错误状态');
             }
           })
         }

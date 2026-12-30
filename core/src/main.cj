@@ -6,9 +6,9 @@ package clashiccore
 // CLASHIC/docs/nova/socket-doc.md 与 app/research/ohclash/native/core/method.go。
 
 import std.collection.{ArrayList, HashMap}
+import std.env
 import std.fs
-import std.net.{UnixSocket, UnixSocketAddress}
-import std.sync.Mutex
+import std.sync.{AtomicBool, Mutex}
 
 import mutsumi_base.common.context
 import mutsumi_base.common.io
@@ -16,6 +16,7 @@ import mutsumi_schema.common.json
 import mutsumi_base.common.net as mnet
 import mutsumi_base.common.observable
 import mutsumi_base.common.utils
+import mutsumi_base.common.signal
 import mortis_ctl.config
 import mutsumi_contract.constant
 import mortis_ctl.hub.route
@@ -23,9 +24,11 @@ import mutsumi_log.log
 import mutsumi_core.tunnel
 import mutsumi_core.tunnel.statistic
 import mutsumi_outbound.adapter.outboundgroup
-import clashic_adapter.kernel.{GatePolicy, KernelInstance}
+import clashic_adapter.kernel.{GatePolicy, KernelInstance, StartOptions}
 
 let maxFrame: Int64 = 64 * 1024 * 1024
+// CLASHIC_CORE_VERSION：宿主内核版本单一真源，须与 core/cjpm.toml、adapter/cjpm.toml 的 [package] version 对齐。
+let CLASHIC_CORE_VERSION: String = "2.0.0"
 let hostPolicy = GatePolicy(onDevice: false)
 var homeDir = ""
 var cfgOpt: Option<config.Config> = None
@@ -37,22 +40,164 @@ var testURL = "https://www.gstatic.com/generate_204"
 let writeMux = Mutex()
 var logSub: Option<observable.Subscription<log.Event>> = None
 
+// KernelBox lets the standalone startup task publish its KernelInstance to the
+// signal-wait task (spawn cannot capture a mutable local var, so it is boxed here).
+class KernelBox {
+    let mux = Mutex()
+    var k: Option<KernelInstance> = None
+}
+
 main(args: Array<String>): Unit {
+    // 在任何 startup 前把宿主版本与可选构建元数据注入 constant 单一真源，
+    // 让 REST /version 与后续所有读取点同源。构建元数据可由环境变量覆盖，
+    // 特性开关仅在显式设为 0/false 时关闭，否则保持默认开启。
+    var commit = ""
+    var btime = ""
+    if (let Some(v) <- env.getVariable("CLASHIC_BUILD_COMMIT")) {
+        commit = v
+    }
+    if (let Some(v) <- env.getVariable("CLASHIC_BUILD_TIME")) {
+        btime = v
+    }
+    constant.SetHostBuildInfo(CLASHIC_CORE_VERSION, buildTime: btime, buildCommit: commit)
+    if (let Some(v) <- env.getVariable("CLASHIC_FEATURE_XHTTP")) {
+        if (v == "0" || v == "false") {
+            constant.SetFeatureXhttp(false)
+        }
+    }
+    if (args.size >= 2 && args[0] == "--standalone") {
+        runStandalone(args[1])
+        return
+    }
     if (args.size < 1) {
-        println("usage: clashic-core <unix-socket-path | tcp-port>")
+        println("usage: clashic-core <unix-socket-path | tcp-port> | --standalone <config.yaml>")
         return
     }
     let target = args[0]
-    let sock = UnixSocket(UnixSocketAddress(target))
-    try {
-        sock.connect()
-    } catch (e: Exception) {
-        println("clashic-core: connect ${target} failed: ${e.message}")
-        return
+    let connOpt = connectIpc(target)
+    match (connOpt) {
+        case Some(conn) =>
+            loop(conn)
+            conn.Close()
+        case None =>
+            return
     }
-    let conn = mnet.UnixConn(sock, target)
-    loop(conn)
-    conn.Close()
+}
+
+func runStandalone(configPath: String): Unit {
+    // The mutsumi signal module only receives a process-directed SIGINT/SIGTERM when a task is
+    // parked in sigtimedwait ON THE THREAD-GROUP LEADER. signal_unix.cj's header (and the probes
+    // it cites) shows that once the Cangjie main task hits ANY yield point (file IO, kernel start,
+    // sleep) it migrates off the leader and cannot deterministically get back, so a wait loop that
+    // runs after the heavy startup would park on a non-leader thread and miss every signal (measured:
+    // SIGTERM/SIGINT discarded, process hangs). Fix: arm the mask as the very first action (main task
+    // still on the leader), run ALL blocking startup work in a spawned task that publishes its result
+    // through these shared cells, and keep the main task from yielding until it parks in the wait loop.
+    // Ignore() adds the process-wide SIG_IGN guard so a stray delivery to a non-leader thread is
+    // dropped instead of SIG_DFL-killing the core.
+    let sigSet = signal.SignalSet([signal.SIGINT, signal.SIGTERM])
+    let armed = sigSet.valid && sigSet.Block()
+    if (armed) {
+        sigSet.Ignore()
+    }
+    let stBox = KernelBox()
+    let stFailed = AtomicBool(false)
+    spawn {
+        var readOk = false
+        var raw = Array<Byte>(0, repeat: 0)
+        try {
+            raw = fs.File.readFrom(configPath)
+            readOk = true
+        } catch (e: Exception) {
+            println("clashic-core: read config ${configPath} failed: ${e.message}")
+        }
+        if (readOk) {
+            let cleanRaw = if (raw.size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+                raw[3..raw.size]
+            } else {
+                raw
+            }
+            let text = String.fromUtf8(cleanRaw)
+            let dir = fs.Path(configPath).parent.toString()
+            let home = if (dir.size > 0) { dir } else { "." }
+            let k = KernelInstance(home, hardenSandbox: true)
+            let policy = GatePolicy(onDevice: false, forceTunDisable: true)
+            let opts = StartOptions(forceTunDisable: true)
+            let receipt = k.start(text, policy, options: opts)
+            if (!receipt.Ok) {
+                println("clashic-core: start failed: ${receipt.Error}")
+                stFailed.store(true)
+            } else {
+                // Standalone desktop mode uses local external-controller as its control plane.
+                // EmbedController forces route.SetEmbedMode(true) (which returns 405 on
+                // PATCH/PUT /configs), so reopen the controller router with embedMode=false.
+                try {
+                    let (parsedCfg, perr) = config.Parse(cleanRaw)
+                    if (perr.isNone()) {
+                        if (let Some(cfg) <- parsedCfg) {
+                            let rc = route.Config()
+                            rc.Addr = cfg.Controller.ExternalController
+                            rc.TLSAddr = cfg.Controller.ExternalControllerTLS
+                            rc.UnixAddr = cfg.Controller.ExternalControllerUnix
+                            rc.PipeAddr = cfg.Controller.ExternalControllerPipe
+                            rc.RoutingMark = cfg.Controller.ExternalControllerRoutingMark
+                            rc.Secret = cfg.Controller.Secret
+                            rc.Certificate = cfg.TLS.Certificate
+                            rc.PrivateKey = cfg.TLS.PrivateKey
+                            rc.ClientAuthType = cfg.TLS.ClientAuthType
+                            rc.ClientAuthCert = cfg.TLS.ClientAuthCert
+                            rc.EchKey = cfg.TLS.EchKey
+                            rc.DohServer = cfg.Controller.ExternalDohServer
+                            rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
+                            rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
+                            rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
+                            route.SetEmbedMode(false)
+                            route.ReCreateServer(rc)
+                        }
+                    }
+                } catch (_: Exception) {}
+                stBox.mux.lock()
+                stBox.k = Some(k)
+                stBox.mux.unlock()
+                println("clashic-core: standalone started config=${configPath}")
+            }
+        } else {
+            stFailed.store(true)
+        }
+    }
+    // Main task: park on the leader in ~1s slices; nothing here yields between slices so the
+    // wait position stays on the thread-group leader.
+    var shutdown = false
+    while (!shutdown) {
+        if (armed) {
+            match (sigSet.Wait(timeoutNs: 1000000000)) {
+                case Some(sig) =>
+                    if (sig == signal.SIGINT || sig == signal.SIGTERM) {
+                        println("clashic-core: signal=${sig} received, shutting down...")
+                        shutdown = true
+                    }
+                case None =>
+                    if (stFailed.load()) {
+                        shutdown = true
+                    }
+            }
+        } else {
+            sleep(Duration.second)
+            if (stFailed.load()) {
+                shutdown = true
+            }
+        }
+    }
+    stBox.mux.lock()
+    let kOpt = stBox.k
+    stBox.mux.unlock()
+    if (let Some(k) <- kOpt) {
+        let sr = k.stop(timeoutMs: 5000)
+        if (!sr.Ok) {
+            println("clashic-core: standalone stop unverified: ${sr.Error}")
+        }
+    }
+    println("clashic-core: standalone stopped gracefully")
 }
 
 func loop(conn: mnet.Conn): Unit {
@@ -224,7 +369,7 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
             if (re.isSome()) {
                 return (json.Null, "core_error", re.getOrThrow().message)
             }
-            let (_, err) = config.UnmarshalRawConfig(buf)
+            let (_, err) = config.Parse(buf)
             if (err.isSome()) {
                 return (json.Null, "core_error", err.getOrThrow().message)
             }
@@ -281,13 +426,14 @@ func dispatch(conn: mnet.Conn, method: String, argsOpt: Option<Any>): (Any, Stri
             let snap = statistic.DefaultManager.MakeSnapshot()
             return (route.SnapshotJSONMap(snap), "", "")
         case "closeConnections" =>
-            return (true, "", "")
+            return (closeConnectionsIPC(args), "", "")
         case "resetConnections" =>
+            let _ = statistic.DefaultManager.CloseAll()
             return (true, "", "")
         case "getMemory" =>
             let out = HashMap<String, Any>()
             out.add("inuse", Int64(statistic.DefaultManager.Memory()))
-            out.add("oslimit", Int64(0))
+            out.add("oslimit", Int64(statistic.DefaultManager.MemoryLimit()))
             return (out, "", "")
         case "startLog" =>
             if (logSub.isNone()) {
@@ -339,7 +485,7 @@ func setupConfig(args: HashMap<String, Any>): String {
         // 再退到内建默认配置让 listeners 可继续服务，result 串原样回错误。
         let msg = perr.getOrThrow().message
         log.Errorln("config apply failed, falling back to the built-in default - no proxies will be available: ${msg}")
-        let (fallback, ferr) = config.ParseRawConfig(config.DefaultRawConfig())
+        let (fallback, ferr) = config.Parse("{}".toArray())
         if (ferr.isSome()) {
             return msg
         }
@@ -446,6 +592,73 @@ func changeProxy(args: HashMap<String, Any>): String {
         return err.getOrThrow().message
     }
     return ""
+}
+
+func closeTrackerById(id: String): Bool {
+    if (id == "") {
+        return false
+    }
+    if (let Some(t) <- statistic.DefaultManager.Get(id)) {
+        if (let Some(ct) <- (t as statistic.ClosableTracker)) {
+            ct.Close()
+            return true
+        }
+        if (let Some(cc) <- (t as constant.Conn)) {
+            cc.Close()
+            return true
+        }
+        if (let Some(pc) <- (t as constant.PacketConn)) {
+            pc.Close()
+            return true
+        }
+    }
+    return false
+}
+
+func closeConnectionsIPC(args: Option<Any>): Bool {
+    match (args) {
+        case Some(x) =>
+            if (let Some(s) <- (x as String)) {
+                if (s != "") {
+                    return closeTrackerById(s)
+                }
+                let _ = statistic.DefaultManager.CloseAll()
+                return true
+            }
+            if (let Some(m) <- (x as HashMap<String, Any>)) {
+                let singleId = strOf(m.get("id"))
+                if (singleId != "") {
+                    return closeTrackerById(singleId)
+                }
+                if (let Some(rawIds) <- m.get("ids")) {
+                    if (let Some(ids) <- (rawIds as ArrayList<Any>)) {
+                        for (item in ids) {
+                            let cid = strOf(Some(item))
+                            if (cid != "") {
+                                let _ = closeTrackerById(cid)
+                            }
+                        }
+                        return true
+                    }
+                }
+                let _ = statistic.DefaultManager.CloseAll()
+                return true
+            }
+            if (let Some(ids) <- (x as ArrayList<Any>)) {
+                for (item in ids) {
+                    let cid = strOf(Some(item))
+                    if (cid != "") {
+                        let _ = closeTrackerById(cid)
+                    }
+                }
+                return true
+            }
+            let _ = statistic.DefaultManager.CloseAll()
+            return true
+        case None =>
+            let _ = statistic.DefaultManager.CloseAll()
+            return true
+    }
 }
 
 func trafficJSON(up: Int64, down: Int64): Any {

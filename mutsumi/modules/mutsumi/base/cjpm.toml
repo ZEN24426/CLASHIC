@@ -1,0 +1,22 @@
+[package]
+cjc-version = "1.2.1"
+name = "mutsumi_base"
+description = "mutsumi microkernel module mutsumi_base"
+version = "1.0.0"
+output-type = "static"
+
+[dependencies]
+raana_pal = { path = "../../raana/pal" }
+
+
+[target.x86_64-unknown-linux-gnu]
+compile-option = "-O2 --lto=thin -s"
+link-option = "-l:libssl.so.4 -l:libcrypto.so.4 --gc-sections"
+
+[target.x86_64-w64-mingw32]
+compile-option = "-O2"
+link-option = "-lssl -lcrypto -lws2_32 -liphlpapi"
+
+[target.aarch64-linux-android31]
+compile-option = "-O2"
+link-option = "-lssl -lcrypto -ldl -lm -z max-page-size=16384"

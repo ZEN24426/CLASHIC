@@ -23,6 +23,7 @@ export struct ClashicNodes {
   @Prop profileReady: boolean = false;
   @Prop selectorGroups: string[] = [];
   @Prop activeGroup: string = '';
+  @Prop activeGroupType: string = 'Selector';
   @Prop nodes: NodeItemVm[] = [];
   @Prop selectedNode: string = '';
   @Prop probeUrl: string = 'http://www.gstatic.com/generate_204';
@@ -59,44 +60,70 @@ export struct ClashicNodes {
         .backgroundColor(CLASHIC_CARD)
         .border({ width: 0.5, color: CLASHIC_SURFACE_BORDER })
       } else {
-        Column({ space: 10 }) {
-          Row({ space: 10 }) {
-            Column({ space: 2 }) {
-              Text(`共 ${this.nodes.length} 个节点`).fontSize(16).fontWeight(FontWeight.Medium).fontColor(CLASHIC_TEXT)
-              Text(this.selectedNode ? `当前选中：${this.selectedNode}` : '模式：自动选择')
-                .fontSize(12).fontColor(CLASHIC_SECONDARY)
+        // Policy Group Pill Rail (top horizontal scrollable selector)
+        if (this.selectorGroups.length > 0) {
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.selectorGroups, (groupName: string) => {
+                Button(groupName, { type: ButtonType.Capsule })
+                  .height(36)
+                  .padding({ left: 16, right: 16 })
+                  .fontSize(13)
+                  .fontWeight(groupName === this.activeGroup ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(groupName === this.activeGroup ? CLASHIC_BRAND_ON : CLASHIC_TEXT)
+                  .backgroundColor(groupName === this.activeGroup ? CLASHIC_BRAND : CLASHIC_CARD)
+                  .border({
+                    width: 0.5,
+                    color: groupName === this.activeGroup ? CLASHIC_BRAND : CLASHIC_SURFACE_BORDER
+                  })
+                  .onClick((): void => { this.onSelectGroup(groupName); })
+              }, (groupName: string): string => `${groupName}:${groupName === this.activeGroup}`)
+            }.padding({ left: 2, right: 2 })
+          }
+          .width('100%')
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+        }
+
+        // Lightweight Policy Group Control Bar
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Column({ space: 4 }) {
+              Row({ space: 6 }) {
+                Text(this.activeGroupType.length > 0 ? this.activeGroupType : 'Selector')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(CLASHIC_BRAND)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                  .borderRadius(10)
+                  .backgroundColor(CLASHIC_TINT)
+                Text(`${this.nodes.length} 个节点`)
+                  .fontSize(12)
+                  .fontColor(CLASHIC_MUTED)
+              }
+              Text(this.selectedNode.length > 0 ? this.selectedNode : '自动选择')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(CLASHIC_TEXT)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
             Button('刷新', { type: ButtonType.Capsule })
-              .height(36).padding({ left: 12, right: 12 })
+              .height(34).padding({ left: 12, right: 12 })
               .fontSize(12).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
               .onClick((): void => { this.onRefreshGroups(); })
-            Button('测速', { type: ButtonType.Capsule })
-              .height(36).padding({ left: 12, right: 12 })
-              .fontSize(12).fontColor(CLASHIC_BRAND_ON).backgroundColor(CLASHIC_BRAND)
+            Button('一键测速', { type: ButtonType.Capsule })
+              .height(34).padding({ left: 14, right: 14 })
+              .fontSize(12).fontWeight(FontWeight.Medium)
+              .fontColor(CLASHIC_BRAND_ON).backgroundColor(CLASHIC_BRAND)
               .onClick((): void => { this.onTestAll(); })
-          }.width('100%')
-          if (this.selectorGroups.length > 0) {
-            Scroll() {
-              Row({ space: 8 }) {
-                ForEach(this.selectorGroups, (groupName: string) => {
-                  Button(groupName, { type: ButtonType.Capsule })
-                    .height(32)
-                    .padding({ left: 12, right: 12 })
-                    .fontSize(12)
-                    .fontColor(groupName === this.activeGroup ? CLASHIC_BRAND_ON : CLASHIC_TEXT)
-                    .backgroundColor(groupName === this.activeGroup ? CLASHIC_BRAND : CLASHIC_TINT)
-                    .onClick((): void => { this.onSelectGroup(groupName); })
-                }, (groupName: string): string => `${groupName}:${groupName === this.activeGroup}`)
-              }
-            }
-            .width('100%')
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
-          }
-          Text(`默认探针：${this.probeUrl}`)
+          }.width('100%').alignItems(VerticalAlign.Center)
+
+          Text(`探针：${this.probeUrl}`)
             .width('100%').fontSize(11).fontColor(CLASHIC_MUTED)
           if (this.statusMessage.length > 0) {
-            Text(this.statusMessage).width('100%').fontSize(13).fontColor(CLASHIC_SECONDARY)
+            Text(this.statusMessage).width('100%').fontSize(12).fontColor(CLASHIC_SECONDARY)
           }
         }
         .width('100%').padding(14)

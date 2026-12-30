@@ -29,3 +29,13 @@ nohup.out
 build-linux/
 build-win/
 .cjpm-cache/
+platforms/windows/ui_html_gen.h
+platforms/windows/*.exe
+platforms/windows/*.o
+platforms/windows/*.obj
+platforms/android/**/build/
+platforms/android/**/.cxx/
+platforms/android/.gradle/
+platforms/android/local.properties
+platforms/android/app/src/main/jniLibs/
+*.apk
