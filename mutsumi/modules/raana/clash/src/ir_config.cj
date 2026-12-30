@@ -371,6 +371,10 @@ public func UnmarshalClashConfig(buf: Array<Byte>, defaultGeodataMode!: Bool = f
     if (s.forceDomain.size > 0) { cfg.Sniffer.ForceDomain = s.forceDomain }
     if (s.skipDomain.size > 0) { cfg.Sniffer.SkipDomain = s.skipDomain }
 
+    if (ir.tls.CustomTrustCert.size > 0) {
+        cfg.TLS.CustomTrustCert = ir.tls.CustomTrustCert
+    }
+
     for (h in ir.hosts) {
         cfg.Hosts.add(h.domain, h.value)
     }

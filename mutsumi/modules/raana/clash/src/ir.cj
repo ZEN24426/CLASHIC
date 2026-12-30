@@ -102,6 +102,7 @@ public class ClashIR {
     public var dns: DnsIR = DnsIR()
     public var tun: TunIR = TunIR()
     public var sniffer: SnifferIR = SnifferIR()
+    public var tls: TlsIR = TlsIR()
     public var hosts: ArrayList<HostEntryIR> = ArrayList<HostEntryIR>()
     public var warnings: ArrayList<String> = ArrayList<String>()
     public var skippedProxyNames: HashSet<String> = HashSet<String>()

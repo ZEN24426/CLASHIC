@@ -824,6 +824,28 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
             if (val is HashMap<String, Any>) {
                 applySnifferMap(ir.sniffer, (val as HashMap<String, Any>).getOrThrow())
             }
+        } else if (key == "tls") {
+            if (val is HashMap<String, Any>) {
+                let tm = (val as HashMap<String, Any>).getOrThrow()
+                if (let Some(v) <- tm.get("custom-certificates")) {
+                    let tmpList = ArrayList<String>()
+                    appendStringList(tmpList, v)
+                    for (item in tmpList) {
+                        if (item.trimAscii().size > 0) {
+                            ir.tls.CustomTrustCert.add(item)
+                        }
+                    }
+                }
+                if (let Some(v) <- tm.get("custom-certifactes")) {
+                    let tmpList = ArrayList<String>()
+                    appendStringList(tmpList, v)
+                    for (item in tmpList) {
+                        if (item.trimAscii().size > 0) {
+                            ir.tls.CustomTrustCert.add(item)
+                        }
+                    }
+                }
+            }
         } else if (key == "hosts") {
             if (val is HashMap<String, Any>) {
                 for ((hk, hv) in (val as HashMap<String, Any>).getOrThrow()) {
