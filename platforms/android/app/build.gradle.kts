@@ -18,8 +18,8 @@ android {
         applicationId = "com.clashic.android"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-mvp"
+        versionCode = 2
+        versionName = "2.0.0"
 
         val buildTag = System.getenv("CLASHIC_BUILD_TAG")?.takeIf { it.isNotBlank() } ?: runCatching {
             val proc = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
