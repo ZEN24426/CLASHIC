@@ -23,6 +23,42 @@ function Find-FirstExisting {
     return ""
 }
 
+# OpenSSL 3.x and 4.x ship differently named runtime DLLs (libssl-3-x64.dll vs libssl-4-x64.dll),
+# and the two majors must never be mixed, so probe for a same-major pair instead of hardcoding one.
+$OpenSslMajors = @(4, 3)
+
+function Get-OpenSslSearchDirs {
+    param([string[]]$Candidates)
+    $dirs = @()
+    foreach ($d in $Candidates) {
+        if ($d -and -not ($dirs -contains $d) -and (Test-Path -LiteralPath $d)) { $dirs += $d }
+    }
+    return , $dirs
+}
+
+function Find-OpenSslPair {
+    param([string[]]$Dirs)
+    foreach ($major in $OpenSslMajors) {
+        $sslName = "libssl-$($major)-x64.dll"
+        $cryptoName = "libcrypto-$($major)-x64.dll"
+        foreach ($d in $Dirs) {
+            $sslPath = Join-Path $d $sslName
+            $cryptoPath = Join-Path $d $cryptoName
+            if ((Test-Path -LiteralPath $sslPath) -and (Test-Path -LiteralPath $cryptoPath)) {
+                return [pscustomobject]@{
+                    Major      = $major
+                    Dir        = $d
+                    SslName    = $sslName
+                    CryptoName = $cryptoName
+                    SslPath    = $sslPath
+                    CryptoPath = $cryptoPath
+                }
+            }
+        }
+    }
+    return $null
+}
+
 # Resolve Cangjie SDK root
 if (-not $CangjieRoot) {
     $CangjieRoot = Find-FirstExisting @(
@@ -32,13 +68,13 @@ if (-not $CangjieRoot) {
     )
 }
 
-# Resolve OpenSSL DLL directory
-if (-not $OpenSslBinDir) {
-    $sslCandidates = @()
-    if ($ToolchainRoot) { $sslCandidates += (Join-Path $ToolchainRoot "openssl\bin") }
-    $sslCandidates += "C:\Program Files\Git\mingw64\bin"
-    $OpenSslBinDir = Find-FirstExisting $sslCandidates
-}
+# Resolve OpenSSL runtime DLL search dirs and probe for a usable same-major DLL pair
+$sslCandidates = @($OpenSslBinDir)
+if ($ToolchainRoot) { $sslCandidates += (Join-Path $ToolchainRoot "openssl\bin") }
+$sslCandidates += "C:\Program Files\Git\mingw64\bin"
+$OpenSslDirs = Get-OpenSslSearchDirs $sslCandidates
+$OpenSslPair = Find-OpenSslPair $OpenSslDirs
+if ($OpenSslPair) { $OpenSslBinDir = $OpenSslPair.Dir }
 
 # Resolve compiler (clang / msvc)
 $ClangExe = ""
@@ -76,10 +112,17 @@ if ($Compiler -eq "clang") {
 if (-not $ShellOnly) {
     $missing = @()
     if (-not (Test-Path $CoreExe)) { $missing += "core binary: $CoreExe (run cjpm build in core/)" }
+    # quictlsbridge.dll must be the 16-symbol build (exports qh_tls_new_client_with_ca, qh_tls_new_client,
+    # qh_tls_new_server[_pem], qh_tls_set_transport_params, qh_tls_handshake, qh_tls_feed, ...).
+    # An older bridge without qh_tls_new_client_with_ca loads fine but fails the core at TLS client setup,
+    # so rebuild it from third_party/quictls/quic_tls_bridge.c against the same OpenSSL major as above.
     $QuicDll = if ($ToolchainRoot) { Join-Path $ToolchainRoot "quictls\quictlsbridge.dll" } else { "" }
-    if (-not $QuicDll -or -not (Test-Path $QuicDll)) { $missing += "quictlsbridge.dll (pass -ToolchainRoot pointing to dir containing quictls\quictlsbridge.dll)" }
-    if (-not $OpenSslBinDir -or -not (Test-Path (Join-Path $OpenSslBinDir "libssl-3-x64.dll"))) { $missing += "libssl-3-x64.dll (pass -OpenSslBinDir)" }
-    if (-not $OpenSslBinDir -or -not (Test-Path (Join-Path $OpenSslBinDir "libcrypto-3-x64.dll"))) { $missing += "libcrypto-3-x64.dll (pass -OpenSslBinDir)" }
+    if (-not $QuicDll -or -not (Test-Path $QuicDll)) { $missing += "quictlsbridge.dll (pass -ToolchainRoot pointing to dir containing quictls\quictlsbridge.dll; needs the 16-symbol build exporting qh_tls_new_client_with_ca)" }
+    if (-not $OpenSslPair) {
+        $wantNames = ($OpenSslMajors | ForEach-Object { "libssl-$($_)-x64.dll + libcrypto-$($_)-x64.dll (same major)" }) -join ", "
+        $seenDirs = if ($OpenSslDirs.Count -gt 0) { $OpenSslDirs -join ", " } else { "<none of the candidate directories exist>" }
+        $missing += "OpenSSL runtime DLLs: no paired set found. Looked for: $wantNames. Searched directories: $seenDirs. Pass -OpenSslBinDir pointing to the bin\ folder of an OpenSSL 3.x or 4.x x64 install."
+    }
     if ($missing.Count -gt 0) {
         Write-Error ("Missing required artifacts for full package:`n  - " + ($missing -join "`n  - ") + "`nTip: use -ShellOnly to build clashic.exe shell without core/DLLs.")
         exit 1
@@ -120,9 +163,11 @@ if ($ShellOnly) {
 
 # 4. Copy core + required runtime DLLs
 Copy-Item $CoreExe (Join-Path $OutDir "clashic-core.exe") -Force
-Copy-Item (Join-Path $OpenSslBinDir "libssl-3-x64.dll") $OutDir -Force
-Copy-Item (Join-Path $OpenSslBinDir "libcrypto-3-x64.dll") $OutDir -Force
-Copy-Item (Join-Path $ToolchainRoot "quictls\quictlsbridge.dll") $OutDir -Force
+Write-Output "OPENSSL: v$($OpenSslPair.Major).x pair -> $($OpenSslPair.SslName) + $($OpenSslPair.CryptoName) from $($OpenSslPair.Dir)"
+Copy-Item $OpenSslPair.SslPath $OutDir -Force
+Copy-Item $OpenSslPair.CryptoPath $OutDir -Force
+# quictlsbridge.dll: 16-symbol build (see the missing-artifact check above), built against the OpenSSL major just copied
+Copy-Item $QuicDll $OutDir -Force
 
 # 5. Copy Cangjie runtime DLLs needed when running outside SDK envsetup
 if ($CangjieRoot) {

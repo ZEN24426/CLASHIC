@@ -291,7 +291,7 @@ textarea:focus{border-color:var(--brand)}
 let sysOn=false,activeGroup='',proxyMap={},coreCfg={},delayGen=0,lastErr='';
 let nodeDelayErr={},ctrlHostPort='';
 let trafficWs=null,memoryWs=null,trafficRetry=2000,memoryRetry=2000;
-let trafficTimer=null,memoryTimer=null,pageClosing=false;
+let trafficTimer=null,memoryTimer=null,pageClosing=false,memLimit=0;
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2600)}
 function fmtBytes(n){
   const v=Number(n)||0;
@@ -343,6 +343,7 @@ function connectMemoryWs(hp){
   if(pageClosing||!hp)return;
   if(memoryWs){try{memoryWs.onclose=null;memoryWs.close();}catch(e){}memoryWs=null;}
   let ws,frameIdx=0;
+  memLimit=0;
   try{ws=new WebSocket('ws://'+hp+'/memory');}catch(e){return;}
   memoryWs=ws;
   ws.onopen=()=>{memoryRetry=2000;};
@@ -353,7 +354,14 @@ function connectMemoryWs(hp){
       const inuse=Number(d.inuse)||0;
       // Compatibility: mortis/ctl emits inuse=0 on the very first frame
       if(frameIdx===1&&inuse===0)return;
-      document.getElementById('gridMemory').textContent=fmtBytes(inuse);
+      const rawLimit=(d&&d.oslimit!=null)?Number(d.oslimit):0;
+      const oslimit=(Number.isFinite(rawLimit)&&rawLimit>0)?rawLimit:0;
+      if(oslimit>0)memLimit=oslimit;
+      const el=document.getElementById('gridMemory');
+      el.textContent=memLimit>0?(fmtBytes(inuse)+' / '+fmtBytes(memLimit)):fmtBytes(inuse);
+      el.setAttribute('title',memLimit>0
+        ?('内核内存: 已用 '+fmtBytes(inuse)+' · 系统上限 '+fmtBytes(memLimit)+(inuse>memLimit?' · 已超过上限':''))
+        :'内核内存占用（内核未上报 oslimit）');
     }catch(e){}
   };
   ws.onerror=()=>{try{ws.close();}catch(e){}};
@@ -475,6 +483,54 @@ async function patchConfig(patch){
 function setMode(m){patchConfig({mode:m});}
 function setLogLevel(l){patchConfig({'log-level':l});}
 function toggleConfigFlag(k){const p={};p[k]=!coreCfg[k];patchConfig(p);}
+function capFlagText(b){return b===true?'已支持':(b===false?'不支持':'未知')}
+function scalarText(x){
+  if(x===null||x===undefined)return '';
+  if(typeof x==='object')return '';
+  return String(x);
+}
+function componentPairs(raw){
+  const out=[];
+  const push=(s)=>{if(s&&out.length<8)out.push(s)};
+  if(Array.isArray(raw)){
+    for(const item of raw){
+      if(item===null||item===undefined)continue;
+      if(typeof item==='object'){
+        const name=scalarText(item.name)||scalarText(item.key);
+        const val=scalarText(item.version)||scalarText(item.value);
+        if(name&&val)push(name+'='+val);
+        else if(name)push(name);
+        else if(val)push(val);
+      }else push(scalarText(item));
+    }
+    return out;
+  }
+  if(raw&&typeof raw==='object'){
+    for(const k of Object.keys(raw)){
+      const val=scalarText(raw[k]);
+      if(val)push(k+'='+val);
+    }
+  }
+  return out;
+}
+function readSnapshotSchema(v){
+  if(!v||v.snapshot_schema_version===null||v.snapshot_schema_version===undefined)return null;
+  const n=Number(v.snapshot_schema_version);
+  return (Number.isFinite(n)&&n>=0)?n:null;
+}
+function readXhttpCap(v){
+  if(!v||v.xhttp===null||v.xhttp===undefined)return null;
+  return !!v.xhttp;
+}
+function versionCapSummary(v,ver){
+  const parts=['mutsumi v'+ver];
+  parts.push('xhttp: '+capFlagText(readXhttpCap(v)));
+  const snap=readSnapshotSchema(v);
+  parts.push('快照 schema: '+(snap===null?'未知':'v'+snap));
+  const pairs=componentPairs(v?v.components:null);
+  if(pairs.length)parts.push('组件: '+pairs.join(' · '));
+  return parts.join(' | ');
+}
 async function refreshStatus(){
   try{
     const s=await (await fetch('/api/sysproxy')).json();
@@ -498,9 +554,20 @@ async function refreshStatus(){
   }
   try{
     const v=await (await fetch('/api/core/version')).json();
-    const vs=v.version?('v'+v.version):'-';
-    document.getElementById('verText').textContent=vs;
-    document.getElementById('gridVer').textContent='mutsumi '+vs;
+    const ver=(v&&scalarText(v.version).trim())?scalarText(v.version).trim():'2.0.0';
+    const vs='v'+ver;
+    const caps=versionCapSummary(v,ver);
+    const verEl=document.getElementById('verText');
+    verEl.textContent=vs;
+    verEl.setAttribute('title',caps);
+    const gridVerEl=document.getElementById('gridVer');
+    const snap=readSnapshotSchema(v);
+    const xhttp=readXhttpCap(v);
+    const compact=['mutsumi '+vs];
+    if(xhttp!==null)compact.push('xhttp '+(xhttp?'on':'off'));
+    if(snap!==null)compact.push('schema v'+snap);
+    gridVerEl.textContent=compact.join(' · ');
+    gridVerEl.setAttribute('title',caps);
   }catch(e){
     document.getElementById('verText').textContent='offline';
   }
