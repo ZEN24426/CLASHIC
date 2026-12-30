@@ -65,12 +65,16 @@ main(args: Array<String>): Unit {
             constant.SetFeatureXhttp(false)
         }
     }
+    if (args.size >= 1 && args[0] == "mcp") {
+        runMcp(args)
+        return
+    }
     if (args.size >= 2 && args[0] == "--standalone") {
         runStandalone(args[1])
         return
     }
     if (args.size < 1) {
-        println("usage: clashic-core <unix-socket-path | tcp-port> | --standalone <config.yaml>")
+        println("usage: clashic-core <unix-socket-path | tcp-port> | --standalone <config.yaml> | mcp [--controller <url>] [--secret <token>] [--allow-reload]")
         return
     }
     let target = args[0]
