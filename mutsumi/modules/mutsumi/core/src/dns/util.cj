@@ -12,8 +12,17 @@ import std.collection.{ArrayList, HashMap, HashSet}
 import std.time.DateTime
 
 public const MaxMsgSize: Int64 = 65535
+public const MAX_DNS_CACHE_TTL: UInt32 = 86400
 
+const negativeCacheMaxTTL: UInt32 = 60
+const negativeCacheNoSoaTTL: UInt32 = 15
 const serverFailureCacheTTL: UInt32 = 5
+
+// dnsCacheKey 对域名做 ASCII 小写规范化（保留 Qtype/Qclass），用于 singleflight 与缓存键一致。
+func dnsCacheKey(q: dnsmsg.Question): String {
+    let nq = dnsmsg.Question(q.Name.toAsciiLower(), q.Qtype, q.Qclass)
+    return nq.toString()
+}
 
 // wrapSub32 复现 Go uint32 减法回绕语义（Cangjie UInt32 下溢会 panic）
 func wrapSub32(a: UInt32, b: UInt32): UInt32 {
@@ -63,7 +72,7 @@ func updateTTL(records: ArrayList<dnsmsg.RR>, ttl: UInt32): Unit {
 
 // getMsgFromCache 返回缓存消息（副本）；hit 语义：首返回值 Some 即命中
 func getMsgFromCache(c: DnsCache, q: dnsmsg.Question): (Option<dnsmsg.Msg>, Option<DateTime>) {
-    let (msg, expireTime) = c.GetWithExpire(q.toString())
+    let (msg, expireTime) = c.GetWithExpire(dnsCacheKey(q))
     match (msg) {
         case Some(m) =>
             return (Some(m.Copy()), expireTime)
@@ -72,10 +81,11 @@ func getMsgFromCache(c: DnsCache, q: dnsmsg.Question): (Option<dnsmsg.Msg>, Opti
     }
 }
 
-// putMsgToCache 存入缓存（先 Copy）；OPT 记录不入缓存；SERVFAIL TTL=5s
+// putMsgToCache 存入缓存（先 Copy）；OPT 记录不入缓存；
+// SERVFAIL=5s，NXDOMAIN/NODATA 截断到 [1, 60]s（无 SOA 取 15s），正缓存截断 <= 86400s。
 func putMsgToCache(c: DnsCache, q: dnsmsg.Question, msg: dnsmsg.Msg): Unit {
     // skip dns cache for acme challenge
-    if (q.Qtype == dnsmsg.TypeTXT && q.Name.startsWith("_acme-challenge.")) {
+    if (q.Qtype == dnsmsg.TypeTXT && q.Name.toAsciiLower().startsWith("_acme-challenge.")) {
         log.Debugln("[DNS] dns cache ignored because of acme challenge for: ${q.Name}")
         return
     }
@@ -96,6 +106,21 @@ func putMsgToCache(c: DnsCache, q: dnsmsg.Question, msg: dnsmsg.Msg): Unit {
         // [...] a resolver MAY cache a server failure response.
         // If it does so it MUST NOT cache it for longer than five (5) minutes [...]
         ttl = serverFailureCacheTTL
+    } else if (m.Rcode == dnsmsg.RcodeNameError || (m.Rcode == dnsmsg.RcodeSuccess && m.Answer.size == 0)) {
+        var hasSOA = false
+        var soaTTL: UInt32 = 0
+        for (rr in m.Ns) {
+            if (rr.Header().Rrtype == dnsmsg.TypeSOA) {
+                hasSOA = true
+                soaTTL = rr.Header().Ttl
+                break
+            }
+        }
+        if (hasSOA && soaTTL > 0) {
+            ttl = clamp32(soaTTL, 1, negativeCacheMaxTTL)
+        } else {
+            ttl = negativeCacheNoSoaTTL
+        }
     } else {
         // lo.Concat(Answer, Ns, Extra) 的最小 TTL
         var min: UInt32 = UInt32.Max
@@ -121,13 +146,16 @@ func putMsgToCache(c: DnsCache, q: dnsmsg.Question, msg: dnsmsg.Msg): Unit {
         if (any) {
             ttl = min
         }
+        if (ttl > MAX_DNS_CACHE_TTL) {
+            ttl = MAX_DNS_CACHE_TTL
+        }
     }
     if (ttl == 0) {
         return
     }
 
     let expire = DateTime.fromUnixTimeStamp(Duration.millisecond * (nowMs() + Int64(ttl) * 1000))
-    c.SetWithExpire(q.toString(), m, expire)
+    c.SetWithExpire(dnsCacheKey(q), m, expire)
 }
 
 func nowMs(): Int64 {

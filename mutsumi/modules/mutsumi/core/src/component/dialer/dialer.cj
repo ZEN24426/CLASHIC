@@ -21,7 +21,7 @@ import std.convert.*
 import std.net.{IPAddress}
 import std.sync.{AtomicBool, AtomicInt64, Mutex, Condition}
 import std.time.DateTime
-import mutsumi_base.common.context.{Context, CanceledError}
+import mutsumi_base.common.context.{Context, CanceledError, WithCancel}
 import mutsumi_base.common.net.{Conn, PacketConn, Listener, SplitHostPort, JoinHostPort, SysUDPConn, SysPacketConn, NativeUdp, NativeTcp, NetTimeoutException}
 import mutsumi_base.common.netip
 import mutsumi_core.component.resolver
@@ -291,7 +291,7 @@ class ParallelDialState {
     }
 }
 
-// parallelDialContext：全部 IP 并发拨号，取首个成功（对照 Go parallelDialContext）
+// parallelDialContext：全部 IP 并发拨号，取首个成功并立即取消其余落败分支
 func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, port: String, opt: DialerOption): (Option<Conn>, Option<Exception>) {
     if (ips.size == 0) {
         return (None, Some(ErrorNoIpAddress))
@@ -299,12 +299,13 @@ func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, 
     if (ips.size == 1) {
         return dialContext(ctx, network, ips[0], port, opt)
     }
+    let (childCtx, childCancel) = WithCancel(ctx)
     let st = ParallelDialState()
     st.pending = Int64(ips.size)
     for (ip in ips) {
         let target = ip
         spawn {
-            let (conn, err) = dialContext(ctx, network, target, port, opt)
+            let (conn, err) = dialContext(childCtx, network, target, port, opt)
             st.mon.lock()
             if (st.returned) {
                 st.mon.unlock()
@@ -332,12 +333,14 @@ func parallelDialContext(ctx: Context, network: String, ips: Array<netip.Addr>, 
             if (err.isNone()) {
                 st.returned = true
                 st.mon.unlock()
+                childCancel()
                 return (conn, None)
             }
             i += 1
         }
         if (st.pending == 0) {
             st.mon.unlock()
+            childCancel()
             let errs = ArrayList<Exception>()
             for ((_, err) in st.results) {
                 errs.add(err.getOrThrow())
@@ -400,13 +403,14 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
         return dialFn(ctx, network, ipv4s, port, opt)
     }
 
+    let (childCtx, childCancel) = WithCancel(ctx)
     let st = DualStackState()
     st.total = 2
     let deadlinePort = port
 
     let racer = { ipsX: Array<netip.Addr>, isPrimary: Bool =>
         spawn {
-            let (conn, err) = dialFn(ctx, network, ipsX, deadlinePort, opt)
+            let (conn, err) = dialFn(childCtx, network, ipsX, deadlinePort, opt)
             st.mon.lock()
             if (st.returned) {
                 st.mon.unlock()
@@ -444,12 +448,13 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
     var nextTickerMs = nowMs() + fallbackTimeoutMs
     st.mon.lock()
     while (true) {
-        // 主栈成功：关备栈、返回主栈
+        // 主栈成功：关备栈、取消落败分支、返回主栈
         if (st.primaryConn.isSome()) {
             st.returned = true
             let pc = st.primaryConn
             let fc = st.fallbackConn
             st.mon.unlock()
+            childCancel()
             match (fc) {
                 case Some(c) =>
                     spawn {
@@ -465,6 +470,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
             st.returned = true
             let fc = st.fallbackConn
             st.mon.unlock()
+            childCancel()
             return (fc, None)
         }
         // 全部结束：有备栈用备栈，否则聚合错误
@@ -473,6 +479,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
                 st.returned = true
                 let fc = st.fallbackConn
                 st.mon.unlock()
+                childCancel()
                 return (fc, None)
             }
             let errs = ArrayList<Exception>()
@@ -483,7 +490,31 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
                 errs.add(e)
             }
             st.mon.unlock()
+            childCancel()
             return (None, Some(joinErrors(errs)))
+        }
+        // 调用方已取消：立即中止并释放子分支与已连但未返回的连接
+        if (ctx.Done()) {
+            st.returned = true
+            let pc = st.primaryConn
+            let fc = st.fallbackConn
+            st.primaryConn = None
+            st.fallbackConn = None
+            st.mon.unlock()
+            childCancel()
+            match (pc) {
+                case Some(c) =>
+                    spawn { c.Close() }
+                case None =>
+                    ()
+            }
+            match (fc) {
+                case Some(c) =>
+                    spawn { c.Close() }
+                case None =>
+                    ()
+            }
+            return (None, ctx.Err() ?? CanceledError)
         }
         // fallback ticker：到期且有备栈成功则返回备栈
         let now = nowMs()
@@ -492,6 +523,7 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
                 st.returned = true
                 let fc = st.fallbackConn
                 st.mon.unlock()
+                childCancel()
                 return (fc, None)
             }
             nextTickerMs = now + fallbackTimeoutMs
@@ -499,6 +531,9 @@ func dualStackDialContext(ctx: Context, dialFn: DialFunc, network: String, ips: 
         var waitMs = nextTickerMs - now
         if (waitMs < 1) {
             waitMs = 1
+        }
+        if (waitMs > 20) {
+            waitMs = 20
         }
         st.cid.wait(timeout: Duration.millisecond * waitMs)
     }

@@ -12,6 +12,7 @@ import mutsumi_core.component.trie
 import mutsumi_contract.constant
 import mutsumi_log.log
 import std.collection.{ArrayList, HashMap}
+import std.sync.AtomicInt64
 import std.time.DateTime
 
 // RetryCounter 对照 Go exchangeWithoutCache 闭包捕获 var retryNum：
@@ -79,6 +80,7 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
     private var fallbackLazyQuery: Bool = false
     let group: singleflight.Group<Option<dnsmsg.Msg>> = singleflight.Group<Option<dnsmsg.Msg>>()
     let cache: DnsCache
+    let cacheGen: AtomicInt64 = AtomicInt64(0)
     private var policy: Array<DnsPolicy> = Array<DnsPolicy>()
     var defaultResolver: Option<Resolver> = None
 
@@ -121,9 +123,10 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
         if (!this.ipv6) {
             return lookupIP(ctx, host, dnsmsg.TypeA)
         }
+        let (v6Ctx, v6Cancel) = context.WithCancel(ctx)
         let ch = AsyncResult<Array<netip.Addr>>()
         spawn {
-            match (lookupIP(ctx, host, dnsmsg.TypeAAAA)) {
+            match (lookupIP(v6Ctx, host, dnsmsg.TypeAAAA)) {
                 case (ips, None) =>
                     ch.set(ips)
                 case (_, Some(_)) =>
@@ -133,10 +136,12 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
 
         let (ips, err) = lookupIP(ctx, host, dnsmsg.TypeA)
         if (err.isNone()) {
+            v6Cancel()
             return (ips, None)
         }
 
         let ipOpt = ch.wait()
+        v6Cancel()
         match (ipOpt) {
             case Some(ip) =>
                 return (ip, None)
@@ -149,9 +154,10 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
         if (!this.ipv6) {
             return lookupIP(ctx, host, dnsmsg.TypeA)
         }
+        let (v6Ctx, v6Cancel) = context.WithCancel(ctx)
         let ch = AsyncResult<Array<netip.Addr>>()
         spawn {
-            match (lookupIP(ctx, host, dnsmsg.TypeAAAA)) {
+            match (lookupIP(v6Ctx, host, dnsmsg.TypeAAAA)) {
                 case (ips, None) =>
                     ch.set(ips)
                 case (_, Some(_)) =>
@@ -166,8 +172,11 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
             Duration.millisecond * 100
         }
         let (ipv6sOpt, ended) = ch.waitTimeout(waitIPv6)
+        v6Cancel()
         if (!ended) {
-            // 对照 Go select <-waitIPv6.C 分支：超时直接返回（忽略 A 查询错误）
+            if (ips.size == 0 && err.isSome()) {
+                return (Array<netip.Addr>(), err)
+            }
             return (ips, None)
         }
         match (ipv6sOpt) {
@@ -289,6 +298,8 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
     // exchangeWithoutCache 不查缓存的批量 DNS 请求
     func exchangeWithoutCache(ctx: context.Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
         let q = m.Question[0]
+        let key = dnsCacheKey(q)
+        let gen = cacheGen.load()
         let retryMax: Int64 = 3
         let retry = RetryCounter()
         let r = this
@@ -303,7 +314,7 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
                 carrier.Opcode = retry.next()
                 return (Some(carrier), exErr)
             }
-            if (cacheUse) {
+            if (cacheUse && gen == r.cacheGen.load()) {
                 match (result) {
                     case Some(rm) =>
                         putMsgToCache(r.cache, q, rm)
@@ -314,7 +325,7 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
             return (result, None)
         }
 
-        let ch = group.DoChan(q.toString(), fn)
+        let ch = group.DoChan(key, fn)
 
         // 对照 Go select{<-ch, <-ctx.Done()}：轮询取数；ctx 到期时先尝试即时取数，
         // 取不到则启动后台重试监视器并返回 ctx.Err()
@@ -327,11 +338,11 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
                         // dequeue() 阻塞直到 singleflight 出结果
                         let result = ch.remove()
                         let shared = result.Shared
-                        if (result.Err.isSome() && !shared) {
+                        if (result.Err.isSome() && !shared && gen == r.cacheGen.load()) {
                             match (result.Val) {
                                 case Some(Some(carrier)) =>
                                     if (carrier.Opcode < retryMax) {
-                                        r.group.DoChan(q.toString(), fn)
+                                        r.group.DoChan(key, fn)
                                     }
                                 case _ =>
                                     ()
@@ -347,11 +358,11 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
 
         let result = resultOpt.getOrThrow()
         let shared = result.Shared
-        if (result.Err.isSome() && !shared) {
+        if (result.Err.isSome() && !shared && gen == r.cacheGen.load()) {
             match (result.Val) {
                 case Some(Some(carrier)) =>
                     if (carrier.Opcode < retryMax) { // retry
-                        group.DoChan(q.toString(), fn)
+                        group.DoChan(key, fn)
                     }
                 case _ =>
                     ()
@@ -477,8 +488,11 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
         }
 
         var fallbackMsg: Option<AsyncResult<ExchangeResult>> = None
+        var fbCancel: Option<() -> Unit> = None
         if (!fallbackLazyQuery) {
-            fallbackMsg = Some(asyncExchange(ctx, fallback.getOrThrow(), m))
+            let (fbCtx, cancel) = context.WithCancel(ctx)
+            fbCancel = Some(cancel)
+            fallbackMsg = Some(asyncExchange(fbCtx, fallback.getOrThrow(), m))
         }
         let resOpt = msgCh.wait()
         match (resOpt) {
@@ -496,6 +510,9 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
                                     }
                                 }
                                 if (shouldNotFallback) {
+                                    if (let Some(cancel) <- fbCancel) {
+                                        cancel()
+                                    }
                                     return (res.Msg, res.Err) // no need to wait for fallback result
                                 }
                             }
@@ -510,7 +527,11 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
         if (fallbackMsg.isNone()) {
             fallbackMsg = Some(asyncExchange(ctx, fallback.getOrThrow(), m))
         }
-        match (fallbackMsg.getOrThrow().wait()) {
+        let fbRes = fallbackMsg.getOrThrow().wait()
+        if (let Some(cancel) <- fbCancel) {
+            cancel()
+        }
+        match (fbRes) {
             case Some(res) =>
                 return (res.Msg, res.Err)
             case None =>
@@ -568,12 +589,14 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
     }
 
     public func ClearCache(): Unit {
+        let _ = cacheGen.fetchAdd(1)
         cache.Clear()
     }
 
     public func ResetConnection(): Unit {
-        // 网络已变：在途查询走的是旧网络，可能永无应答。先清 in-flight，
+        // 网络已变：先递增缓存代次并清 in-flight，防止旧网络在途响应污染新缓存，
         // 再 reset client（DoH 的 clientMu 可能阻塞），避免新查询加入旧死等。
+        let _ = cacheGen.fetchAdd(1)
         group.Reset()
         for (c in mainClients) {
             c.ResetConnection()
@@ -728,10 +751,10 @@ public struct Config {
     public init() {
     }
 
-    // newCache 构造 DNS 消息缓存（CacheMaxSize 0→4096；"arc"→ARC 否则 Lru+WithStale）
+    // newCache 构造 DNS 消息缓存（CacheMaxSize <= 0 → 4096；"arc"→ARC 否则 Lru+WithStale）
     public func newCache(): DnsCache {
         var size = CacheMaxSize
-        if (size == 0) {
+        if (size <= 0) {
             size = 4096
         }
         if (CacheAlgorithm == "arc") {

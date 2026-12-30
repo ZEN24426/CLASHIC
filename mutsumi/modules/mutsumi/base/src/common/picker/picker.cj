@@ -1,19 +1,22 @@
 package mutsumi_base.common.picker
 
-import std.sync.Mutex
+import std.sync.{Condition, Mutex}
 import mutsumi_base.common.context
-import mutsumi_base.common.utils.WaitGroup
 
 public class Picker<T> {
     let ctx: context.CancelContext
     let mu: Mutex = Mutex()
-    let wg: WaitGroup = WaitGroup()
+    let cond: Condition
+    var pending: Int64 = 0
     var resultOpt: Option<T> = None
     var errOpt: Option<Exception> = None
     var cancelDone: Bool = false
 
     public init(ctx: context.CancelContext) {
         this.ctx = ctx
+        this.mu.lock()
+        this.cond = this.mu.condition()
+        this.mu.unlock()
     }
 
     func cancelInternal(): Unit {
@@ -29,18 +32,51 @@ public class Picker<T> {
         }
     }
 
+    // 首个有效结果到达即刻唤醒返回并取消子 ctx，不死等落败的慢协程。
     public func Wait(): Option<T> {
-        wg.Wait()
-        cancelInternal()
-        return resultOpt
+        while (true) {
+            mu.lock()
+            if (resultOpt.isSome()) {
+                let r = resultOpt
+                mu.unlock()
+                cancelInternal()
+                return r
+            }
+            if (pending == 0) {
+                mu.unlock()
+                cancelInternal()
+                return None
+            }
+            mu.unlock()
+
+            if (ctx.Done()) {
+                cancelInternal()
+                mu.lock()
+                let r = resultOpt
+                mu.unlock()
+                return r
+            }
+
+            mu.lock()
+            if (resultOpt.isNone() && pending > 0) {
+                cond.wait(timeout: Duration.millisecond * 20)
+            }
+            mu.unlock()
+        }
+        return None
     }
 
     public func Error(): Option<Exception> {
-        return errOpt
+        mu.lock()
+        let e = errOpt
+        mu.unlock()
+        return e
     }
 
     public func Go(f: () -> (T, Option<Exception>)): Unit {
-        wg.Add(1)
+        mu.lock()
+        pending += 1
+        mu.unlock()
         spawn {
             try {
                 let (ret, err) = f()
@@ -50,6 +86,7 @@ public class Picker<T> {
                     if (resultOpt.isNone()) {
                         resultOpt = Some(ret)
                         won = true
+                        cond.notifyAll()
                     }
                     mu.unlock()
                     if (won) {
@@ -62,8 +99,19 @@ public class Picker<T> {
                     }
                     mu.unlock()
                 }
+            } catch (ex: Exception) {
+                mu.lock()
+                if (errOpt.isNone()) {
+                    errOpt = Some(ex)
+                }
+                mu.unlock()
             } finally {
-                wg.Done()
+                mu.lock()
+                pending -= 1
+                if (pending == 0) {
+                    cond.notifyAll()
+                }
+                mu.unlock()
             }
         }
     }
