@@ -42,6 +42,7 @@ export class OhosHttpTransport implements HttpTransport {
         'GET': http.RequestMethod.GET,
         'POST': http.RequestMethod.POST,
         'PUT': http.RequestMethod.PUT,
+        'PATCH': http.RequestMethod.PATCH,
         'DELETE': http.RequestMethod.DELETE,
         'HEAD': http.RequestMethod.HEAD
       };

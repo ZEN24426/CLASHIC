@@ -94,6 +94,13 @@ export interface ProxySelectDto {
 export const DEFAULT_CONTROLLER_URL: string = 'http://127.0.0.1:9090';
 export const DEFAULT_CONTROLLER_SECRET: string = 'clashic-mortis';
 
+const PREFS_KEY: string = 'control_prefs.json';
+
+interface ControlPrefs {
+  routeMode?: string;
+  pendingRouteMode?: string;
+}
+
 export interface ControllerProxyInfo {
   name: string;
   type: string;
@@ -123,6 +130,40 @@ export interface DelayGenerationDto {
   generation?: number;
   error?: ControlError | null;
 }
+
+export interface PatchConfigsResultDto {
+  ok: boolean;
+  httpStatus: number;
+  error?: ControlError | null;
+}
+
+export interface RouteModeResultDto {
+  ok: boolean;
+  mode: string;
+  httpStatus: number;
+  error?: ControlError | null;
+}
+
+export interface KernelVersionDto {
+  ok: boolean;
+  version: string;
+  meta: boolean;
+  raana: string;
+  snapshotSchemaVersion: number;
+  xhttpSupported: boolean | null;
+  components: Record<string, string>;
+  error?: ControlError | null;
+}
+
+export interface KernelMemoryDto {
+  ok: boolean;
+  inuseBytes: number;
+  oslimitBytes: number;
+  error?: ControlError | null;
+}
+
+export const VALID_ROUTE_MODES: string[] = ['rule', 'global', 'direct'];
+export const FALLBACK_CORE_VERSION: string = '2.0.0';
 
 class VaultVpnRuntimeAdapter implements VpnRuntimeAdapter {
   private readonly vault: ProfileVault;
@@ -453,6 +494,172 @@ export class ClashicControlClient {
 
   static isDelayGenerationCurrent(generation: number): boolean {
     return ClashicControlClient.selectionState.isDelayTestGenerationCurrent(generation);
+  }
+
+  static async patchConfigs(body: string, baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<PatchConfigsResultDto> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/configs`,
+      method: 'PATCH',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body,
+      timeoutMs: 5000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return { ok: false, httpStatus: 0, error: res.error ?? makeError('CONTROLLER_UNREACHABLE', 'Failed to PATCH /configs') };
+    }
+    const code = res.response.statusCode;
+    if (code < 200 || code >= 300) {
+      const message = code === 403
+        ? 'PATCH /configs rejected: only mode/log-level/allow-lan/ipv6 are patchable in embed mode (HTTP 403)'
+        : `PATCH /configs returned HTTP ${code}`;
+      return { ok: false, httpStatus: code, error: makeError('CONTROLLER_HTTP_ERROR', message) };
+    }
+    return { ok: true, httpStatus: code };
+  }
+
+  static async setRouteMode(mode: string, baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<RouteModeResultDto> {
+    if (VALID_ROUTE_MODES.indexOf(mode) < 0) {
+      return {
+        ok: false,
+        mode,
+        httpStatus: 0,
+        error: makeError('ROUTE_MODE_INVALID', `Unsupported route mode: ${mode}`, 'expected rule | global | direct')
+      };
+    }
+    const payload: Record<string, string> = { 'mode': mode };
+    const res = await ClashicControlClient.patchConfigs(JSON.stringify(payload), baseUrl);
+    return { ok: res.ok, mode, httpStatus: res.httpStatus, error: res.error ?? null };
+  }
+
+  static async fetchVersion(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<KernelVersionDto> {
+    const empty: KernelVersionDto = {
+      ok: false,
+      version: FALLBACK_CORE_VERSION,
+      meta: false,
+      raana: '',
+      snapshotSchemaVersion: -1,
+      xhttpSupported: null,
+      components: {}
+    };
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/version`,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: 5000,
+      maxBytes: 256 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return { ...empty, error: res.error ?? makeError('CONTROLLER_UNREACHABLE', 'Failed to query /version') };
+    }
+    if (res.response.statusCode < 200 || res.response.statusCode >= 300) {
+      return { ...empty, error: makeError('CONTROLLER_HTTP_ERROR', `Controller /version returned HTTP ${res.response.statusCode}`) };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as {
+        version?: string;
+        meta?: boolean;
+        raana?: string;
+        snapshot_schema_version?: number;
+        xhttp?: boolean;
+        components?: Record<string, string>;
+      };
+      const components: Record<string, string> = {};
+      const rawComps = parsed.components;
+      if (rawComps && typeof rawComps === 'object') {
+        for (const k of Object.keys(rawComps)) {
+          components[k] = String(rawComps[k]);
+        }
+      }
+      const rawVersion = typeof parsed.version === 'string' ? parsed.version.trim() : '';
+      const snapVer = typeof parsed.snapshot_schema_version === 'number' && parsed.snapshot_schema_version >= 0
+        ? parsed.snapshot_schema_version
+        : -1;
+      const xhttp = typeof parsed.xhttp === 'boolean' ? parsed.xhttp : null;
+      return {
+        ok: true,
+        version: rawVersion.length > 0 ? rawVersion : FALLBACK_CORE_VERSION,
+        meta: parsed.meta === true,
+        raana: typeof parsed.raana === 'string' ? parsed.raana : '',
+        snapshotSchemaVersion: snapVer,
+        xhttpSupported: xhttp,
+        components
+      };
+    } catch (err) {
+      return { ...empty, error: makeError('VERSION_PARSE_ERROR', err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  static async fetchMemory(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<KernelMemoryDto> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/memory`,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: 5000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return { ok: false, inuseBytes: 0, oslimitBytes: 0, error: res.error ?? makeError('CONTROLLER_UNREACHABLE', 'Failed to query /memory') };
+    }
+    if (res.response.statusCode < 200 || res.response.statusCode >= 300) {
+      return { ok: false, inuseBytes: 0, oslimitBytes: 0, error: makeError('CONTROLLER_HTTP_ERROR', `Controller /memory returned HTTP ${res.response.statusCode}`) };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as { inuse?: number; oslimit?: number };
+      const inuseBytes = typeof parsed.inuse === 'number' && parsed.inuse > 0 ? parsed.inuse : 0;
+      const oslimitBytes = typeof parsed.oslimit === 'number' && parsed.oslimit > 0 ? parsed.oslimit : 0;
+      return { ok: true, inuseBytes, oslimitBytes };
+    } catch (err) {
+      return { ok: false, inuseBytes: 0, oslimitBytes: 0, error: makeError('MEMORY_PARSE_ERROR', err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  static loadRouteModePreference(): string {
+    const prefs = ClashicControlClient.readPrefs();
+    const mode = prefs ? prefs.routeMode ?? '' : '';
+    return VALID_ROUTE_MODES.indexOf(mode) >= 0 ? mode : '';
+  }
+
+  static saveRouteModePreference(mode: string, deferToNextStart: boolean = true): boolean {
+    if (VALID_ROUTE_MODES.indexOf(mode) < 0) return false;
+    return ClashicControlClient.writePrefs({ routeMode: mode, pendingRouteMode: deferToNextStart ? mode : '' });
+  }
+
+  static peekPendingRouteMode(): string {
+    const prefs = ClashicControlClient.readPrefs();
+    const mode = prefs ? prefs.pendingRouteMode ?? '' : '';
+    return VALID_ROUTE_MODES.indexOf(mode) >= 0 ? mode : '';
+  }
+
+  static clearPendingRouteMode(): void {
+    const prefs = ClashicControlClient.readPrefs();
+    if (!prefs || (prefs.pendingRouteMode ?? '').length === 0) return;
+    ClashicControlClient.writePrefs({ routeMode: prefs.routeMode ?? '', pendingRouteMode: '' });
+  }
+
+  private static readPrefs(): ControlPrefs | null {
+    try {
+      const raw = ClashicControlClient.storage.read(PREFS_KEY);
+      if (!raw || raw.length === 0) return null;
+      const parsed = JSON.parse(utf8Decode(raw)) as ControlPrefs;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  private static writePrefs(prefs: ControlPrefs): boolean {
+    try {
+      const err = ClashicControlClient.storage.writeAtomic(PREFS_KEY, utf8Encode(JSON.stringify(prefs)));
+      return !err;
+    } catch (_) {
+      return false;
+    }
   }
 
   private static getControllerAuthHeaders(base: Record<string, string>): Record<string, string> {

@@ -50,6 +50,9 @@ extern int32_t mutsumi_cj_push_packet(int64_t id, const uint8_t* buf, uint32_t l
 extern int32_t mutsumi_cj_on_network_changed(int64_t id);
 extern char*   mutsumi_cj_status_json(int64_t id);
 extern void    mutsumi_cj_free_str(char* ptr);
+/* 11th C ABI symbol (v2.0.0 kernel, cabi.cj:142). Optional: legacy cores may
+   not export it, so the bridge resolves it via dlsym without blocking startup. */
+extern int32_t mutsumi_cj_set_dns_servers(const char* csv);
 
 #ifdef __cplusplus
 }

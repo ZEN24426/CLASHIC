@@ -160,6 +160,7 @@ struct Index {
           ClashicControlClient.reconcileVpnState(true, this.activeProfileId);
           this.syncSnapshot();
           this.showFeedback('VPN 已连接。');
+          void this.applyPendingRouteMode();
         }
         this.startLivenessPolling();
       } else if (st.phase === 'unavailable') {
@@ -230,6 +231,10 @@ struct Index {
         const filesDir = context.getApplicationContext().filesDir;
         ClashicControlClient.configureAdapters(new OhosStorageBackend(filesDir), new OhosHttpTransport());
         ClashicControlClient.init(filesDir);
+        const savedMode = ClashicControlClient.loadRouteModePreference();
+        if (savedMode.length > 0) {
+          this.routeMode = savedMode;
+        }
       }
     } catch (error) {
       hilog.error(DOMAIN, TAG, 'ensureControlReady failed: %{public}s', String(error));
@@ -299,6 +304,40 @@ struct Index {
     if (!groupName || groupName === this.activeProxyGroup) return;
     this.applyActiveGroup(groupName);
     this.showFeedback(`已切换策略组：${groupName}`);
+  }
+
+  private async handleRouteModeChange(mode: string): Promise<void> {
+    const previous = this.routeMode;
+    if (this.vpnState === 'Running') {
+      this.routeMode = mode;
+      const res = await ClashicControlClient.setRouteMode(mode);
+      if (res.ok) {
+        ClashicControlClient.saveRouteModePreference(mode, false);
+        this.showFeedback(`路由模式已切换为 ${mode}（热切换生效）。`);
+      } else {
+        this.routeMode = previous;
+        this.showFeedback(`路由模式切换失败，已回滚为 ${previous}：${formatControlError(res.error)}`);
+      }
+      return;
+    }
+    this.routeMode = mode;
+    const saved = ClashicControlClient.saveRouteModePreference(mode);
+    this.showFeedback(saved
+      ? `路由模式已设为 ${mode}（内核未运行，偏好已保存，下次启动内核时自动下发）。`
+      : `路由模式已设为 ${mode}（偏好保存失败，仅本次界面生效）。`);
+  }
+
+  private async applyPendingRouteMode(): Promise<void> {
+    const pending = ClashicControlClient.peekPendingRouteMode();
+    if (pending.length === 0) return;
+    const res = await ClashicControlClient.setRouteMode(pending);
+    if (res.ok) {
+      ClashicControlClient.clearPendingRouteMode();
+      this.routeMode = pending;
+      this.showFeedback(`内核已启动，按保存的偏好应用路由模式 ${pending}。`);
+    } else {
+      this.showFeedback(`应用保存的路由模式 ${pending} 失败：${formatControlError(res.error)}`);
+    }
   }
 
   private async syncControllerProxies(): Promise<void> {
@@ -955,8 +994,7 @@ struct Index {
             logLevel: this.logLevel,
             hasError: this.lastErrorText.length > 0,
             onRouteModeChange: (mode: string): void => {
-              this.routeMode = mode;
-              this.showFeedback(`路由模式已设为 ${mode}（待接底层 PATCH /configs）`);
+              void this.handleRouteModeChange(mode);
             },
             onLogLevelChange: (level: string): void => {
               this.logLevel = level;
