@@ -126,6 +126,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
     val pssBytes = MutableStateFlow(0L)
     val memoryRssBytes = MutableStateFlow(0L)
     val kernelMemoryBytes = MutableStateFlow(0L)
+    val kernelMemoryLimitBytes = MutableStateFlow(0L)
     val memorySource = MutableStateFlow("smaps_rollup")
     val startupTrace = MutableStateFlow<List<String>>(emptyList())
     val hasAbnormalExit = MutableStateFlow(false)
@@ -804,6 +805,10 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
                                     if (inuse > 0L) {
                                         kernelMemoryBytes.value = inuse
                                     }
+                                    val oslimit = o.optLong("oslimit", 0L)
+                                    if (oslimit > 0L) {
+                                        kernelMemoryLimitBytes.value = oslimit
+                                    }
                                 }
                             }
                         }
@@ -854,6 +859,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         upBps.value = 0L
         downBps.value = 0L
         kernelMemoryBytes.value = 0L
+        kernelMemoryLimitBytes.value = 0L
         refreshLocalMetrics()
     }
 
@@ -903,7 +909,7 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
             o.optBoolean("xhttp", false)
         } else null
         return KernelVersionInfo(
-            version = o.optString("version", "1.0.0").ifBlank { "1.0.0" },
+            version = o.optString("version", "2.0.0").ifBlank { "2.0.0" },
             meta = o.optBoolean("meta", false),
             mutsumi = comps?.optString("mutsumi", "").orEmpty(),
             mortis = comps?.optString("mortis", "").orEmpty(),
