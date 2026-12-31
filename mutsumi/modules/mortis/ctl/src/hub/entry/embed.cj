@@ -144,7 +144,8 @@ public class EmbedController {
 
     /// Reload 提交一次配置重载（hub.Parse 全链，等价 REST PUT /configs 的信号无关版）。
     /// 失败不改写运行态：状态保持 Running，原因记入 LastError。
-    public func Reload(configBytes: Array<Byte>): Option<Exception> {
+    public func Reload(configBytes: Array<Byte>,
+        options!: Array<(config.Config) -> Unit> = Array<(config.Config) -> Unit>()): Option<Exception> {
         this.mux.lock()
         if (this.state != "running" || this.busy || this.stopPending) {
             let s = this.state
@@ -160,10 +161,12 @@ public class EmbedController {
             return Some(Exception("embed: Reload requires state Running (current: ${s})"))
         }
         this.busy = true
+        this.lastError = None
         this.mux.unlock()
         let bytes = configBytes
+        let opts = options
         spawn {
-            let err = hub.Parse(bytes)
+            let err = hub.Parse(bytes, options: opts)
             this.mux.lock()
             this.busy = false
             match (err) {

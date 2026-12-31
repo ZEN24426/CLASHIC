@@ -92,3 +92,40 @@ public func GetGlobalCaPem(): String {
         poolMutex.unlock()
     }
 }
+
+private let embeddedMux = Mutex()
+private var embeddedBundle: String = ""
+
+// EmbeddedCaBundle 返回内置 Mozilla 根证书池拼接串（进程内惰性拼接一次，只读复用）。
+public func EmbeddedCaBundle(): String {
+    embeddedMux.lock()
+    try {
+        if (embeddedBundle == "") {
+            let sb = StringBuilder()
+            for (pem in EmbeddedMozillaCAPem) {
+                sb.append(pem)
+                sb.append("\n")
+            }
+            embeddedBundle = sb.toString()
+        }
+        return embeddedBundle
+    } finally {
+        embeddedMux.unlock()
+    }
+}
+
+// GetEffectiveCaPem 返回 QUIC 校验生效的 CA bundle：用户自定义池优先在前，
+// 内置 Mozilla 池合并共存（自定义池为空时即纯内置兜底）。
+// 与 GetGlobalCaPem 的区别：后者只反映 tls: 自定义面，供非 QUIC 路径沿用原语义。
+public func GetEffectiveCaPem(): String {
+    let pool = GetGlobalCaPem()
+    let emb = EmbeddedCaBundle()
+    if (pool == "") {
+        return emb
+    }
+    if (pool.endsWith("\n")) {
+        return pool + emb
+    }
+    return pool + "\n" + emb
+}
+

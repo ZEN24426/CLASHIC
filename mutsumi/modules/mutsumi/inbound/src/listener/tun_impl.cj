@@ -509,7 +509,8 @@ func startEngine(io: tun.TunIO, tunnel: constant.Tunnel, policy: Option<tun.TunP
         let md = udpMetadata(sip, sp, dip, dp)
         tunnel.HandleUDPPacket(pkt, md)
     }
-    let tcpP = tun.TcpRouteProxy(tcpHandler, writer)
+    let tunMtu = tunMtuOf(GetTunConf())
+    let tcpP = tun.TcpRouteProxy(tcpHandler, writer, mtu: tunMtu)
     let _ = if (let Some(p) <- policy) { p.UdpTimeoutMs } else { tun.DefaultUdpTimeoutSec * 1000 }
     let udpP = tun.UdpRouteProxy(udpHandler, writer)
     let eng = tun.TunEngine(io, { u: tun.UdpDatagram =>
@@ -558,6 +559,12 @@ public func StartTunWithFd(fd: Int32, tunnel: constant.Tunnel): Option<Exception
 // 配置里的 tun.file-descriptor，reload 不再悄悄覆盖 VPN 扩展正在用的 fd。
 func recreateTunImpl(tunConf: LC.Tun, tunnel: constant.Tunnel): Unit {
     let injected = tunInjectedFd
+    if (injected > 0 && !tunConf.Enable) {
+        // 宿主注入的 fd（如鸿蒙 VpnExtensionAbility）在 reload 后必须存活：
+        // 即使新配置 tun.enable=false/缺省，也不停引擎、不清记账。
+        log.Infoln("[TUN] preserving runtime-injected fd ${injected} across config reload")
+        return
+    }
     stopTun()
     if (!tunConf.Enable) {
         return

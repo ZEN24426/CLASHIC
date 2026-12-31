@@ -211,7 +211,7 @@ public class QuicClient {
             congestion.ConfigureBrutal(options.brutalRateBps)
             setSendRateLocked(options.brutalRateBps)
         }
-        let mergedCaPem = if (options.verify) { ca.GetGlobalCaPem() } else { "" }
+        let mergedCaPem = if (options.verify) { ca.GetEffectiveCaPem() } else { "" }
         let tlsClient: QuicTlsClient
         try {
             tlsClient = QuicTlsSession.newClientWithCa(options.serverName, options.alpn, options.verify, mergedCaPem)
