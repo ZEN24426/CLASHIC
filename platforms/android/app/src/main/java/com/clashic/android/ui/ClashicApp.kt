@@ -489,6 +489,7 @@ private fun HomeTab(
     val privateDirtyBytes by repo.privateDirtyBytes.collectAsStateWithLifecycle()
     val pssBytes by repo.pssBytes.collectAsStateWithLifecycle()
     val kernelMemBytes by repo.kernelMemoryBytes.collectAsStateWithLifecycle()
+    val kernelMemLimitBytes by repo.kernelMemoryLimitBytes.collectAsStateWithLifecycle()
     val memSource by repo.memorySource.collectAsStateWithLifecycle()
     val err by repo.lastError.collectAsStateWithLifecycle()
     val notice by repo.statusNotice.collectAsStateWithLifecycle()
@@ -615,6 +616,8 @@ private fun HomeTab(
             else -> pssBytes
         }
         val memLabel = when {
+            running && kernelMemBytes > 0L && kernelMemLimitBytes > 0L ->
+                "内核内存 ${formatMemoryMb(kernelMemBytes)} / ${formatMemoryMb(kernelMemLimitBytes)} · 进程私有 ${formatMemoryMb(privateDirtyBytes)}"
             running && kernelMemBytes > 0L ->
                 "内核内存 (mortis /memory) · 进程私有 ${formatMemoryMb(privateDirtyBytes)}"
             privateDirtyBytes > 0L ->
@@ -1281,7 +1284,8 @@ private fun KernelDiagnosticsScreen(
                 Text(
                     text = if (verInfo.isLoaded) {
                         buildString {
-                            appendLine("内核: ${verInfo.version} (meta=${verInfo.meta})")
+                            val hostVer = verInfo.hostVersion.ifBlank { verInfo.version }
+                            appendLine("内核: ${verInfo.version} (host=$hostVer, meta=${verInfo.meta})")
                             appendLine("mutsumi: ${verInfo.mutsumi.ifBlank { "—" }} · mortis: ${verInfo.mortis.ifBlank { "—" }}")
                             appendLine("raana_pal: ${verInfo.raanaPal.ifBlank { "—" }} · raana_clash: ${verInfo.raanaClash.ifBlank { verInfo.raana.ifBlank { "—" } }}")
                             append("快照 schema: ${verInfo.snapshotSchemaVersion?.toString() ?: "—"} · xhttp: ${verInfo.xhttpSupported?.toString() ?: "—"}")
@@ -1292,6 +1296,29 @@ private fun KernelDiagnosticsScreen(
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(Modifier.height(8.dp))
+                val geoScope = rememberCoroutineScope()
+                var geoStatus by remember { mutableStateOf("") }
+                var geoBusy by remember { mutableStateOf(false) }
+                OutlinedButton(
+                    onClick = {
+                        geoBusy = true
+                        geoStatus = "正在更新 Geo 数据库…"
+                        geoScope.launch {
+                            val r = repo.updateGeoDatabases()
+                            geoBusy = false
+                            geoStatus = if (r.isSuccess) "Geo 数据库更新成功" else "更新失败: ${r.exceptionOrNull()?.message}"
+                        }
+                    },
+                    enabled = running && !geoBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (geoBusy) "更新中…" else "更新 Geo 数据库 (POST /configs/geo)")
+                }
+                if (geoStatus.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(geoStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
 
             SectionCard {

@@ -2,6 +2,7 @@ package com.clashic.android
 
 data class KernelVersionInfo(
     val version: String = "",
+    val hostVersion: String = "",
     val meta: Boolean = false,
     val mutsumi: String = "",
     val mortis: String = "",
@@ -11,7 +12,7 @@ data class KernelVersionInfo(
     val snapshotSchemaVersion: Int? = null,
     val xhttpSupported: Boolean? = null
 ) {
-    val isLoaded: Boolean get() = version.isNotBlank()
+    val isLoaded: Boolean get() = version.isNotBlank() || hostVersion.isNotBlank()
 }
 
 data class SkippedProxyEntry(
@@ -245,7 +246,8 @@ object DiagnosticFormatter {
         appendLine("vpn_running: $running (sessionId=$sessionId)")
         appendLine("controller: $controllerAddr | mixed_port: $mixedPort")
         if (versionInfo.isLoaded) {
-            appendLine("kernel_version: ${versionInfo.version} (meta=${versionInfo.meta})")
+            val hostVer = versionInfo.hostVersion.ifBlank { versionInfo.version }
+            appendLine("kernel_version: ${versionInfo.version} (host_version=$hostVer, meta=${versionInfo.meta})")
             appendLine(
                 "components: mutsumi=${versionInfo.mutsumi.ifEmpty { "-" }} " +
                     "mortis=${versionInfo.mortis.ifEmpty { "-" }} " +
