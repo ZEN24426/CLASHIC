@@ -10,7 +10,7 @@ A lightweight multi-platform proxy client for **Android, Windows, and HarmonyOS*
 
 ## 中文
 
-### 核心特性（v2.0.0）
+### 核心特性（v2.1.0）
 
 | 维度 | 说明 |
 | --- | --- |
@@ -18,7 +18,9 @@ A lightweight multi-platform proxy client for **Android, Windows, and HarmonyOS*
 | 证书与桥接 | 线程安全内存 CA 池 + 16 符号 `quictlsbridge`（含 `qh_tls_new_client_with_ca`），OpenSSL 4.1.1 下 `-Wall -Wextra -Werror` 0 告警 |
 | 可观测性与稳定性 | `/memory` 真实 RSS 与 `oslimit`（Linux `/proc` + cgroup、Windows 原生 Win32 API）；`/version` 真实构建元数据与特性开关；优雅退出与热重载零泄漏回收 |
 | 配置容错与脱敏 | 单节点解析失败容错跳过与策略组剪枝；`GET /raana/report` 诊断报告与敏感字段自动脱敏；支持顶层 `tls.custom-certificates` |
-| AI / MCP 运维 | 内置 `clashic-core mcp` stdio JSON-RPC 2.0 子命令（11 工具、loopback-only 防 SSRF、28 键脱敏、预检双闸重载），详见 [docs/MCP.md](docs/MCP.md) |
+| 控制面诊断与 Geo | `GET /logs` 即时 Flush、`POST /rules/match` 纯只读规则命中干跑与防环策略链展开、`POST /configs/geo` 原子更新与 GeoDB 内存缓存热刷新 |
+| AI / MCP 运维 | 内置 `clashic-core mcp` stdio JSON-RPC 2.0 子命令（13 工具、loopback-only 防 SSRF、28 键脱敏、预检双闸重载），详见 [docs/MCP.md](docs/MCP.md) |
+| 自动化 CI | GitHub Actions 4 项并行门禁（`quic-tls-bridge` 16 符号、`ohos-control-client` 20/20 + `tsc --strict`、`windows-ui-syntax`、`repo-hygiene`） |
 | 多端客户端 | 覆盖 Android（Kotlin/Compose + JNI）、Windows（Win32 C + WebView/Edge App）、HarmonyOS（ArkUI + N-API） |
 
 ### 仓库结构
@@ -64,7 +66,7 @@ clashic-core mcp --controller http://127.0.0.1:9090
 
 ## English
 
-### Key Features (v2.0.0)
+### Key Features (v2.1.0)
 
 | Area | Details |
 | --- | --- |
@@ -72,7 +74,9 @@ clashic-core mcp --controller http://127.0.0.1:9090
 | TLS & Bridge | Thread-safe in-memory CA pool and 16-symbol `quictlsbridge` (`qh_tls_new_client_with_ca`), building cleanly with `-Wall -Wextra -Werror` on OpenSSL 4.1.1 |
 | Observability & Stability | `/memory` real RSS and `oslimit` (Linux `/proc` + cgroup, Windows Win32 APIs); `/version` live build metadata & feature flags; graceful shutdown and leak-free hot reload |
 | Lenient Parsing | Skips unsupported outbound nodes and prunes dangling groups; `GET /raana/report` diagnostics with redaction; top-level `tls.custom-certificates` support |
-| AI / MCP Server | Built-in `clashic-core mcp` stdio JSON-RPC 2.0 subcommand (11 tools, loopback-only SSRF guard, 28-key redaction, preflight-gated reload); see [docs/MCP.md](docs/MCP.md) |
+| Diagnostics & Geo | Immediate `GET /logs` header flush, read-only `POST /rules/match` dry-run with cycle-safe chain resolution, and atomic `POST /configs/geo` updates with cache reload |
+| AI / MCP Server | Built-in `clashic-core mcp` stdio JSON-RPC 2.0 subcommand (13 tools, loopback-only SSRF guard, 28-key redaction, preflight-gated reload); see [docs/MCP.md](docs/MCP.md) |
+| Automated CI | 4 parallel GitHub Actions jobs (`quic-tls-bridge` 16 symbols, `ohos-control-client` 20/20 + `tsc --strict`, `windows-ui-syntax`, `repo-hygiene`) |
 | Multi-platform Clients | Android (Kotlin/Compose + JNI), Windows (Win32 C + Edge App UI), and HarmonyOS (ArkUI + N-API) |
 
 ### Repository Layout
