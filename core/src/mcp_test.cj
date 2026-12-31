@@ -27,7 +27,8 @@ let tToolNames: Array<String> = [
     "clashic_get_status", "clashic_list_proxies", "clashic_delay_test",
     "clashic_list_connections", "clashic_tail_logs", "clashic_get_raana_report",
     "clashic_validate_config", "clashic_select_proxy", "clashic_set_mode",
-    "clashic_close_connections", "clashic_reload_config"
+    "clashic_close_connections", "clashic_reload_config",
+    "clashic_match_rule", "clashic_group_delay_test"
 ]
 
 func tUpper(s: String): String {
@@ -340,7 +341,7 @@ func tCallText(tool: String, argsJson: String, ctx: McpContext): (String, Bool) 
         let root = tRoot(frame)
         let res = ((root.get("result") ?? json.Null) as HashMap<String, Any>) ?? HashMap<String, Any>()
         let tools = ((res.get("tools") ?? json.Null) as ArrayList<Any>) ?? ArrayList<Any>()
-        @Assert(tools.size, Int64(11))
+        @Assert(tools.size, Int64(13))
         var seen = 0
         for (name in tToolNames) {
             var found = false
@@ -361,7 +362,7 @@ func tCallText(tool: String, argsJson: String, ctx: McpContext): (String, Bool) 
                 seen += 1
             }
         }
-        @Assert(seen, 11)
+        @Assert(seen, 13)
     }
 
     @TestCase func testProtocolErrors() {

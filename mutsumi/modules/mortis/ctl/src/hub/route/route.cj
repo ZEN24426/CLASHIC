@@ -847,6 +847,7 @@ func getLogs(w: ResponseWriter, req: Request): Unit {
     if (wsConn.isNone()) {
         w.Header().Set("Content-Type", "application/json")
         w.WriteHeader(200)
+        w.Flush()
         req.EnableDisconnectProbe()
     }
     let sub = log.Subscribe()

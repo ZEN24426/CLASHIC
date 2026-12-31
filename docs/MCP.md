@@ -24,7 +24,7 @@ clashic-core mcp [--controller <url>] [--secret <token>] [--allow-reload]
 
 ---
 
-## 工具速查表（共 11 个）
+## 工具速查表（共 13 个）
 
 | 工具名 | 属性 | 参数 | 说明 |
 | --- | --- | --- | --- |
@@ -32,9 +32,11 @@ clashic-core mcp [--controller <url>] [--secret <token>] [--allow-reload]
 | `clashic_list_proxies` | 只读 | `limit`（1–500，默认 `200`） | 调用 `GET /proxies` 并按键名排序做确定性截断。 |
 | `clashic_delay_test` | 只读 | `name`（必填）、`url`（默认 `https://www.gstatic.com/generate_204`）、`timeout_ms`（500–30000，默认 `5000`） | 调用 `GET /proxies/{name}/delay?url=&timeout=`，单位为毫秒。 |
 | `clashic_list_connections` | 只读 | `limit`（1–500，默认 `100`）、`host_filter`（可选，忽略大小写子串） | 调用 `GET /connections`；出帧前先剥离 `metadata.inboundUser` 与 `metadata.processPath` 再脱敏。 |
-| `clashic_tail_logs` | 只读 | `level`（`debug\|info\|warning\|error\|silent`）、`max_lines`（1–200，默认 `50`）、`wait_ms`（200–10000，默认 `3000`） | 仅采样实时窗口内的 `GET /logs?format=structured`（`window_only: true`，无历史回放）。 |
+| `clashic_tail_logs` | 只读 | `level`（`debug\|info\|warning\|error\|silent`）、`max_lines`（1–200，默认 `50`）、`wait_ms`（200–10000，默认 `3000`） | 仅采样实时窗口内的 `GET /logs?format=structured`（`window_only: true`，无历史回放；空窗返回 `count: 0`、`isError: false`）。 |
 | `clashic_get_raana_report` | 只读 | 无 | 调用 `GET /raana/report`，返回订阅翻译与跳过节点报告。 |
 | `clashic_validate_config` | 只读（零网络） | `path`（绝对路径，上限 4 MiB）或 `yaml`（内联 YAML） | 进程内预检解析 YAML 并返回翻译报告，不触发网络请求或重载。 |
+| `clashic_match_rule` | 只读（零拨号） | `host` / `dst_ip`（至少填其一）、`dst_port`（默认 `443`）、`network`（`tcp\|udp`，默认 `tcp`）、`src_ip`、`process` | 调用 `POST /rules/match` 做纯只读规则干跑诊断，返回 `mode`、`matched`、`rule_type`、`rule_payload`、`adapter` 与展开策略链 `chain`。 |
+| `clashic_group_delay_test` | 只读触网 | `name`（必填，策略组名）、`url`（默认 `https://www.gstatic.com/generate_204`）、`timeout_ms`（500–30000，默认 `5000`）、`expected`（可选状态码表达式） | 调用 `GET /group/{name}/delay` 批量测速策略组，按节点名升序返回延迟映射。 |
 | `clashic_select_proxy` | 受控写 | `group`（必填）、`node`（必填） | 调用 `PUT /proxies/{group}`（请求体 `{"name": node}`）。 |
 | `clashic_set_mode` | 受控写 | `mode`（必填：`rule\|global\|direct`） | 调用 `PATCH /configs`（请求体 `{"mode": mode}`）。 |
 | `clashic_close_connections` | 受控写 | `id`（可选） | 传 `id` 时 `DELETE /connections/{id}`；省略时 `DELETE /connections` 关闭全部连接。 |

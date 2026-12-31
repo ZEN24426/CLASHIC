@@ -10,13 +10,17 @@ import std.convert.*/* tryParse 等扩展 */
 import std.collection.HashMap
 import std.time.DateTime
 
+import mutsumi_base.common.netip
+import mutsumi_base.common.utils
 import mutsumi_contract.constant
 import mutsumi_log.log
 import mutsumi_core.tunnel
+import mutsumi_outbound.adapter.outboundgroup
 
 func ruleRouter(): Router {
     let r = Router()
     r.Get("/", getRules)
+    r.Post("/match", matchRule)
     if (!embedMode) { // disallow update/patch rules in embed mode
         r.Patch("/disable", disableRules)
     }
@@ -129,4 +133,192 @@ func disableRules(w: ResponseWriter, r: Request): Unit {
     }
 
     renderNoContent(w, r)
+}
+
+// resolveProxyChain：沿策略组 Now() 递归展开策略链，防环上限 maxDepth=16。
+func resolveProxyChain(startAdapter: String): ArrayList<String> {
+    let chain = ArrayList<String>()
+    let proxies = tunnel.Proxies()
+    var current = startAdapter
+    var depth: Int64 = 0
+    while (current != "" && depth < 16) {
+        if (chain.contains(current)) {
+            break
+        }
+        chain.add(current)
+        let pOpt = proxies.get(current)
+        if (pOpt.isNone()) {
+            break
+        }
+        let adapter = pOpt.getOrThrow().Adapter()
+        if (adapter is outboundgroup.ProxyGroup) {
+            let next = (adapter as outboundgroup.ProxyGroup).getOrThrow().Now()
+            if (next == "" || next == current) {
+                break
+            }
+            current = next
+            depth += 1
+        } else {
+            break
+        }
+    }
+    return chain
+}
+
+func jsonStringField(m: HashMap<String, Any>, key: String): String {
+    match (m.get(key)) {
+        case Some(v) =>
+            if (v is String) {
+                return (v as String).getOrThrow()
+            }
+            return ""
+        case None => return ""
+    }
+}
+
+func parsePortField(m: HashMap<String, Any>): (UInt16, Bool) {
+    match (m.get("dst_port")) {
+        case None => return (UInt16(443), true)
+        case Some(v) =>
+            var raw: Int64 = -1
+            if (v is Int64) {
+                raw = (v as Int64).getOrThrow()
+            } else if (v is Float64) {
+                raw = Int64((v as Float64).getOrThrow())
+            } else if (v is UInt64) {
+                raw = Int64((v as UInt64).getOrThrow())
+            } else {
+                return (UInt16(0), false)
+            }
+            if (raw < 0 || raw > 65535) {
+                return (UInt16(0), false)
+            }
+            return (UInt16(raw), true)
+    }
+}
+
+// matchRule：POST /rules/match 纯只读规则干跑诊断（零拨号、零统计污染、无外部 DNS）。
+func matchRule(w: ResponseWriter, r: Request): Unit {
+    let bodyOpt = decodeJSONBody(r)
+    let payload: HashMap<String, Any> = match (bodyOpt) {
+        case Some(v) =>
+            if (v is HashMap<String, Any>) {
+                (v as HashMap<String, Any>).getOrThrow()
+            } else {
+                w.WriteHeader(400)
+                renderJSON(w, r, ErrBadRequest)
+                return
+            }
+        case None =>
+            w.WriteHeader(400)
+            renderJSON(w, r, ErrBadRequest)
+            return
+    }
+
+    let host = jsonStringField(payload, "host")
+    let dstIpStr = jsonStringField(payload, "dst_ip")
+    let srcIpStr = jsonStringField(payload, "src_ip")
+    let process = jsonStringField(payload, "process")
+    var netStr = utils.ToLower(jsonStringField(payload, "network"))
+    if (netStr == "") {
+        netStr = "tcp"
+    }
+    if (netStr != "tcp" && netStr != "udp") {
+        w.WriteHeader(400)
+        renderJSON(w, r, newError("invalid network: must be tcp or udp"))
+        return
+    }
+    if (host == "" && dstIpStr == "") {
+        w.WriteHeader(400)
+        renderJSON(w, r, newError("host or dst_ip is required"))
+        return
+    }
+    let (dstPort, portOk) = parsePortField(payload)
+    if (!portOk) {
+        w.WriteHeader(400)
+        renderJSON(w, r, newError("invalid dst_port: must be 0..65535"))
+        return
+    }
+
+    let meta = constant.Metadata()
+    meta.Host = host
+    meta.DstPort = dstPort
+    meta.Process = process
+    meta.NetWork = if (netStr == "udp") { constant.NetWork.UDP } else { constant.NetWork.TCP }
+    if (dstIpStr != "") {
+        match (netip.ParseAddr(dstIpStr)) {
+            case Some(addr) =>
+                if (!addr.IsValid()) {
+                    w.WriteHeader(400)
+                    renderJSON(w, r, newError("invalid dst_ip"))
+                    return
+                }
+                meta.DstIP = addr
+            case None =>
+                w.WriteHeader(400)
+                renderJSON(w, r, newError("invalid dst_ip"))
+                return
+        }
+    }
+    if (srcIpStr != "") {
+        match (netip.ParseAddr(srcIpStr)) {
+            case Some(addr) =>
+                if (!addr.IsValid()) {
+                    w.WriteHeader(400)
+                    renderJSON(w, r, newError("invalid src_ip"))
+                    return
+                }
+                meta.SrcIP = addr
+            case None =>
+                w.WriteHeader(400)
+                renderJSON(w, r, newError("invalid src_ip"))
+                return
+        }
+    }
+
+    let mode = tunnel.Mode()
+    let modeStr = mode.toString()
+    var matched = false
+    var ruleType = ""
+    var rulePayload = ""
+    var adapter = "DIRECT"
+
+    if (mode == constant.TunnelMode.Direct) {
+        matched = true
+        ruleType = "Mode"
+        rulePayload = "direct"
+        adapter = "DIRECT"
+    } else if (mode == constant.TunnelMode.Global) {
+        matched = true
+        ruleType = "Mode"
+        rulePayload = "global"
+        adapter = "GLOBAL"
+    } else {
+        let helper = constant.RuleMatchHelper(None, None, None)
+        for (rule in tunnel.Rules()) {
+            if (rule is constant.RuleWrapper) {
+                if ((rule as constant.RuleWrapper).getOrThrow().IsDisabled()) {
+                    continue
+                }
+            }
+            let (hit, hitAdapter) = rule.Match(meta, helper)
+            if (hit) {
+                matched = true
+                ruleType = rule.RuleType().toString()
+                rulePayload = rule.Payload()
+                adapter = if (hitAdapter != "") { hitAdapter } else { rule.Adapter() }
+                break
+            }
+        }
+    }
+
+    let chain = resolveProxyChain(adapter)
+    let out = HashMap<String, Any>()
+    out.add("mode", modeStr)
+    out.add("matched", matched)
+    out.add("rule_type", ruleType)
+    out.add("rule_payload", rulePayload)
+    out.add("adapter", adapter)
+    out.add("chain", chain)
+    renderJSON(w, r, out)
 }
