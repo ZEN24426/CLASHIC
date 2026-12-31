@@ -47,10 +47,72 @@ class KernelBox {
     var k: Option<KernelInstance> = None
 }
 
-main(args: Array<String>): Unit {
-    // 在任何 startup 前把宿主版本与可选构建元数据注入 constant 单一真源，
-    // 让 REST /version 与后续所有读取点同源。构建元数据可由环境变量覆盖，
-    // 特性开关仅在显式设为 0/false 时关闭，否则保持默认开启。
+enum CliAction {
+    | Help
+    | Version
+    | Usage
+    | RunMcp
+    | RunStandalone(String)
+    | ConnectIpc(String)
+}
+
+let usageLine =
+    "usage: clashic-core <unix-socket-path | tcp-port> | --standalone <config.yaml> | mcp [--controller <url>] [--secret <token>] [--allow-reload]"
+
+// classifyCliArgs 是入口形态的唯一真源：纯函数，不读环境变量、不碰 IO，因此可整面单测。
+// 未识别的第一个参数一律交给 ConnectIpc，与加旗标之前的行为逐字一致。
+func classifyCliArgs(args: Array<String>): CliAction {
+    if (args.size < 1) {
+        return Usage
+    }
+    let head = args[0]
+    if (head == "--help" || head == "-h") {
+        return Help
+    }
+    if (head == "--version" || head == "-v") {
+        return Version
+    }
+    if (head == "mcp") {
+        return RunMcp
+    }
+    if (head == "--standalone" && args.size >= 2) {
+        return RunStandalone(args[1])
+    }
+    return ConnectIpc(head)
+}
+
+func printUsage(): Unit {
+    println(usageLine)
+}
+
+func printHelp(): Unit {
+    println(usageLine)
+    println("")
+    println("CLASHIC core ${CLASHIC_CORE_VERSION} - mutsumi kernel host process")
+    println("")
+    println("Modes:")
+    println("  <unix-socket-path | tcp-port>")
+    println("        Connect back to the host and speak 4-byte-length-prefixed JSON frames")
+    println("        over the IPC channel. On Unix the argument is a Unix socket path; on")
+    println("        Windows it is a TCP port on 127.0.0.1.")
+    println("  --standalone <config.yaml>")
+    println("        Run the kernel without a host: load the config and serve the REST")
+    println("        control plane described by mixed-port / external-controller. Shuts down")
+    println("        gracefully on SIGINT or SIGTERM.")
+    println("  mcp [--controller <url>] [--secret <token>] [--allow-reload]")
+    println("        Serve the Model Context Protocol over stdin/stdout, proxying a running")
+    println("        controller. --controller must be a loopback URL (default")
+    println("        http://127.0.0.1:9090); --allow-reload stays off unless requested.")
+    println("")
+    println("Options:")
+    println("  -v, --version   Print 'clashic-core ${CLASHIC_CORE_VERSION}' and exit")
+    println("  -h, --help      Print this help and exit")
+}
+
+// applyBuildInfoFromEnv 在任何 startup 前把宿主版本与可选构建元数据注入 constant 单一真源，
+// 让 REST /version 与后续所有读取点同源。构建元数据可由环境变量覆盖，
+// 特性开关仅在显式设为 0/false 时关闭，否则保持默认开启。
+func applyBuildInfoFromEnv(): Unit {
     var commit = ""
     var btime = ""
     if (let Some(v) <- env.getVariable("CLASHIC_BUILD_COMMIT")) {
@@ -65,26 +127,28 @@ main(args: Array<String>): Unit {
             constant.SetFeatureXhttp(false)
         }
     }
-    if (args.size >= 1 && args[0] == "mcp") {
-        runMcp(args)
-        return
-    }
-    if (args.size >= 2 && args[0] == "--standalone") {
-        runStandalone(args[1])
-        return
-    }
-    if (args.size < 1) {
-        println("usage: clashic-core <unix-socket-path | tcp-port> | --standalone <config.yaml> | mcp [--controller <url>] [--secret <token>] [--allow-reload]")
-        return
-    }
-    let target = args[0]
-    let connOpt = connectIpc(target)
-    match (connOpt) {
-        case Some(conn) =>
-            loop(conn)
-            conn.Close()
-        case None =>
-            return
+}
+
+main(args: Array<String>): Unit {
+    match (classifyCliArgs(args)) {
+        case Help =>
+            printHelp()
+        case Version =>
+            println("clashic-core ${CLASHIC_CORE_VERSION}")
+        case Usage =>
+            printUsage()
+        case RunMcp =>
+            applyBuildInfoFromEnv()
+            runMcp(args)
+        case RunStandalone(configPath) =>
+            applyBuildInfoFromEnv()
+            runStandalone(configPath)
+        case ConnectIpc(target) =>
+            applyBuildInfoFromEnv()
+            if (let Some(conn) <- connectIpc(target)) {
+                loop(conn)
+                conn.Close()
+            }
     }
 }
 
