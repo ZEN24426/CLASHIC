@@ -15,16 +15,38 @@ import {
   utf8Encode
 } from './control/types.ts';
 import type {
+  ConnectionSnapshotItem,
+  ConnectionsSnapshot,
   ControlError,
+  ControlLogEntry,
   ControlVpnState,
+  GroupDelayResult,
   HttpTransport,
+  LogsFetchResult,
+  NodeDelayEntry,
   ProfileMetadata,
   ProfileSummary,
+  RuleMatchRequest,
+  RuleMatchResult,
   StorageBackend,
   TrafficInfo
 } from './control/types.ts';
 
-export type { ControlError as ControlErrorDto, ControlVpnState, TrafficInfo as ControlTrafficDto, ProfileMetadata as ProfileCardDto, ProfileSummary };
+export type {
+  ConnectionSnapshotItem,
+  ConnectionsSnapshot,
+  ControlError as ControlErrorDto,
+  ControlLogEntry,
+  ControlVpnState,
+  GroupDelayResult,
+  LogsFetchResult,
+  NodeDelayEntry,
+  TrafficInfo as ControlTrafficDto,
+  ProfileMetadata as ProfileCardDto,
+  ProfileSummary,
+  RuleMatchRequest,
+  RuleMatchResult
+};
 export { DEFAULT_PROBE_URL };
 
 export interface ControlSnapshotDto {
@@ -147,12 +169,120 @@ export interface RouteModeResultDto {
 export interface KernelVersionDto {
   ok: boolean;
   version: string;
+  hostVersion: string;
   meta: boolean;
   raana: string;
   snapshotSchemaVersion: number;
   xhttpSupported: boolean | null;
   components: Record<string, string>;
   error?: ControlError | null;
+}
+
+export interface GroupDelayResponseDto {
+  ok: boolean;
+  httpStatus: number;
+  result: GroupDelayResult;
+  error?: ControlError | null;
+}
+
+export interface ConnectionsResponseDto {
+  ok: boolean;
+  httpStatus: number;
+  snapshot: ConnectionsSnapshot;
+  error?: ControlError | null;
+}
+
+export interface SimpleControlResultDto {
+  ok: boolean;
+  httpStatus: number;
+  error?: ControlError | null;
+}
+
+export interface LogsResponseDto {
+  ok: boolean;
+  httpStatus: number;
+  result: LogsFetchResult;
+  error?: ControlError | null;
+}
+
+export interface RuleMatchResponseDto {
+  ok: boolean;
+  httpStatus: number;
+  result: RuleMatchResult;
+  error?: ControlError | null;
+}
+
+interface RawVersionPayload {
+  version?: string;
+  host_version?: string;
+  meta?: boolean;
+  raana?: string;
+  snapshot_schema_version?: number;
+  xhttp?: boolean;
+  components?: Record<string, string>;
+}
+
+interface RawConnectionMetadata {
+  host?: string;
+  destinationIP?: string;
+  destinationPort?: string;
+  network?: string;
+  type?: string;
+}
+
+interface RawConnectionItem {
+  id?: string;
+  metadata?: RawConnectionMetadata;
+  chains?: Array<string>;
+  rule?: string;
+  rulePayload?: string;
+  upload?: number;
+  download?: number;
+  start?: string;
+}
+
+interface RawConnectionsPayload {
+  downloadTotal?: number;
+  uploadTotal?: number;
+  connections?: Array<RawConnectionItem>;
+}
+
+interface RawLogPayload {
+  level?: string;
+  type?: string;
+  payload?: string;
+  message?: string;
+  time?: string;
+}
+
+interface RawRuleMatchPayload {
+  mode?: string;
+  matched?: boolean;
+  rule_type?: string;
+  rule_payload?: string;
+  adapter?: string;
+  chain?: Array<string>;
+}
+
+interface RawErrorPayload {
+  message?: string;
+}
+
+const DEFAULT_GROUP_DELAY_URL: string = 'https://www.gstatic.com/generate_204';
+const VALID_LOG_LEVELS: string[] = ['debug', 'info', 'warning', 'error'];
+
+function extractApiErrorMessage(bodyBytes: Uint8Array, fallback: string): string {
+  try {
+    const raw = utf8Decode(bodyBytes).trim();
+    if (raw.length === 0) return fallback;
+    const parsed = JSON.parse(raw) as RawErrorPayload;
+    if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
+      return parsed.message.trim();
+    }
+    return fallback;
+  } catch (_) {
+    return fallback;
+  }
 }
 
 export interface KernelMemoryDto {
@@ -534,15 +664,6 @@ export class ClashicControlClient {
   }
 
   static async fetchVersion(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<KernelVersionDto> {
-    const empty: KernelVersionDto = {
-      ok: false,
-      version: FALLBACK_CORE_VERSION,
-      meta: false,
-      raana: '',
-      snapshotSchemaVersion: -1,
-      xhttpSupported: null,
-      components: {}
-    };
     const cleanBase = baseUrl.replace(/\/+$/, '');
     const res = await ClashicControlClient.transport.send({
       url: `${cleanBase}/version`,
@@ -553,35 +674,54 @@ export class ClashicControlClient {
       maxBytes: 256 * 1024
     });
     if (!res.ok || !res.response) {
-      return { ...empty, error: res.error ?? makeError('CONTROLLER_UNREACHABLE', 'Failed to query /version') };
+      return {
+        ok: false,
+        version: FALLBACK_CORE_VERSION,
+        hostVersion: FALLBACK_CORE_VERSION,
+        meta: false,
+        raana: '',
+        snapshotSchemaVersion: -1,
+        xhttpSupported: null,
+        components: {},
+        error: res.error ?? makeError('CONTROLLER_UNREACHABLE', 'Failed to query /version')
+      };
     }
     if (res.response.statusCode < 200 || res.response.statusCode >= 300) {
-      return { ...empty, error: makeError('CONTROLLER_HTTP_ERROR', `Controller /version returned HTTP ${res.response.statusCode}`) };
+      return {
+        ok: false,
+        version: FALLBACK_CORE_VERSION,
+        hostVersion: FALLBACK_CORE_VERSION,
+        meta: false,
+        raana: '',
+        snapshotSchemaVersion: -1,
+        xhttpSupported: null,
+        components: {},
+        error: makeError('CONTROLLER_HTTP_ERROR', `Controller /version returned HTTP ${res.response.statusCode}`)
+      };
     }
     try {
-      const parsed = JSON.parse(utf8Decode(res.response.body)) as {
-        version?: string;
-        meta?: boolean;
-        raana?: string;
-        snapshot_schema_version?: number;
-        xhttp?: boolean;
-        components?: Record<string, string>;
-      };
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as RawVersionPayload;
       const components: Record<string, string> = {};
       const rawComps = parsed.components;
       if (rawComps && typeof rawComps === 'object') {
-        for (const k of Object.keys(rawComps)) {
+        const compKeys = Object.keys(rawComps);
+        for (let i = 0; i < compKeys.length; i++) {
+          const k = compKeys[i];
           components[k] = String(rawComps[k]);
         }
       }
       const rawVersion = typeof parsed.version === 'string' ? parsed.version.trim() : '';
+      const resolvedVersion = rawVersion.length > 0 ? rawVersion : FALLBACK_CORE_VERSION;
+      const rawHostVersion = typeof parsed.host_version === 'string' ? parsed.host_version.trim() : '';
+      const resolvedHostVersion = rawHostVersion.length > 0 ? rawHostVersion : resolvedVersion;
       const snapVer = typeof parsed.snapshot_schema_version === 'number' && parsed.snapshot_schema_version >= 0
         ? parsed.snapshot_schema_version
         : -1;
       const xhttp = typeof parsed.xhttp === 'boolean' ? parsed.xhttp : null;
       return {
         ok: true,
-        version: rawVersion.length > 0 ? rawVersion : FALLBACK_CORE_VERSION,
+        version: resolvedVersion,
+        hostVersion: resolvedHostVersion,
         meta: parsed.meta === true,
         raana: typeof parsed.raana === 'string' ? parsed.raana : '',
         snapshotSchemaVersion: snapVer,
@@ -589,7 +729,17 @@ export class ClashicControlClient {
         components
       };
     } catch (err) {
-      return { ...empty, error: makeError('VERSION_PARSE_ERROR', err instanceof Error ? err.message : String(err)) };
+      return {
+        ok: false,
+        version: FALLBACK_CORE_VERSION,
+        hostVersion: FALLBACK_CORE_VERSION,
+        meta: false,
+        raana: '',
+        snapshotSchemaVersion: -1,
+        xhttpSupported: null,
+        components: {},
+        error: makeError('VERSION_PARSE_ERROR', err instanceof Error ? err.message : String(err))
+      };
     }
   }
 
@@ -839,6 +989,430 @@ export class ClashicControlClient {
     } catch (err) {
       return { ok: false, node, delayMs: 0, error: makeError('DELAY_PARSE_ERROR', err instanceof Error ? err.message : String(err)) };
     }
+  }
+
+  static async fetchGroupDelay(
+    groupName: string,
+    testUrl: string = DEFAULT_GROUP_DELAY_URL,
+    timeoutMs: number = 5000,
+    expected: string = '',
+    baseUrl: string = DEFAULT_CONTROLLER_URL
+  ): Promise<GroupDelayResponseDto> {
+    const trimmedGroup = groupName.trim();
+    const emptyResult: GroupDelayResult = { groupName: trimmedGroup, delays: [] };
+    if (trimmedGroup.length === 0) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: makeError('GROUP_DELAY_INVALID_NAME', 'Group name must not be empty')
+      };
+    }
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const safeTimeout = timeoutMs > 0 ? Math.floor(timeoutMs) : 5000;
+    const probeUrl = testUrl.trim().length > 0 ? testUrl.trim() : DEFAULT_GROUP_DELAY_URL;
+    let url = `${cleanBase}/group/${encodeURIComponent(trimmedGroup)}/delay?url=${encodeURIComponent(probeUrl)}&timeout=${safeTimeout}`;
+    const trimmedExpected = expected.trim();
+    if (trimmedExpected.length > 0) {
+      url = `${url}&expected=${encodeURIComponent(trimmedExpected)}`;
+    }
+    const res = await ClashicControlClient.transport.send({
+      url,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: safeTimeout + 2000,
+      maxBytes: 256 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: res.error ?? makeError('GROUP_DELAY_REQUEST_FAILED', 'Group delay request failed')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code < 200 || code >= 300) {
+      const msg = extractApiErrorMessage(res.response.body, `Group delay returned HTTP ${code}`);
+      return {
+        ok: false,
+        httpStatus: code,
+        result: emptyResult,
+        error: makeError('GROUP_DELAY_HTTP_ERROR', msg)
+      };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as Record<string, number>;
+      const entries: Array<NodeDelayEntry> = [];
+      const keys = Object.keys(parsed);
+      for (let i = 0; i < keys.length; i++) {
+        const node = keys[i];
+        const rawDelay = parsed[node];
+        const delayMs = typeof rawDelay === 'number' && rawDelay > 0 ? rawDelay : 0;
+        entries.push({ node, delayMs });
+      }
+      entries.sort((a: NodeDelayEntry, b: NodeDelayEntry): number => {
+        if (a.node < b.node) return -1;
+        if (a.node > b.node) return 1;
+        return 0;
+      });
+      return {
+        ok: true,
+        httpStatus: code,
+        result: { groupName: trimmedGroup, delays: entries }
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        httpStatus: code,
+        result: emptyResult,
+        error: makeError('GROUP_DELAY_PARSE_ERROR', err instanceof Error ? err.message : String(err))
+      };
+    }
+  }
+
+  static async fetchConnections(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<ConnectionsResponseDto> {
+    const emptySnapshot: ConnectionsSnapshot = { downloadTotal: 0, uploadTotal: 0, connections: [] };
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/connections`,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: 5000,
+      maxBytes: 2 * 1024 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        snapshot: emptySnapshot,
+        error: res.error ?? makeError('CONNECTIONS_UNREACHABLE', 'Failed to query /connections')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code < 200 || code >= 300) {
+      const msg = extractApiErrorMessage(res.response.body, `Controller /connections returned HTTP ${code}`);
+      return {
+        ok: false,
+        httpStatus: code,
+        snapshot: emptySnapshot,
+        error: makeError('CONNECTIONS_HTTP_ERROR', msg)
+      };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as RawConnectionsPayload;
+      const items: Array<ConnectionSnapshotItem> = [];
+      const rawList = Array.isArray(parsed.connections) ? parsed.connections : [];
+      for (let i = 0; i < rawList.length; i++) {
+        const raw = rawList[i];
+        const meta = raw.metadata;
+        const chains: Array<string> = [];
+        if (Array.isArray(raw.chains)) {
+          for (let j = 0; j < raw.chains.length; j++) {
+            chains.push(String(raw.chains[j]));
+          }
+        }
+        items.push({
+          id: typeof raw.id === 'string' ? raw.id : '',
+          host: meta && typeof meta.host === 'string' ? meta.host : '',
+          destinationIP: meta && typeof meta.destinationIP === 'string' ? meta.destinationIP : '',
+          destinationPort: meta && typeof meta.destinationPort === 'string' ? meta.destinationPort : '',
+          network: meta && typeof meta.network === 'string' ? meta.network : '',
+          type: meta && typeof meta.type === 'string' ? meta.type : '',
+          chains,
+          rule: typeof raw.rule === 'string' ? raw.rule : '',
+          rulePayload: typeof raw.rulePayload === 'string' ? raw.rulePayload : '',
+          upload: typeof raw.upload === 'number' && raw.upload >= 0 ? raw.upload : 0,
+          download: typeof raw.download === 'number' && raw.download >= 0 ? raw.download : 0,
+          start: typeof raw.start === 'string' ? raw.start : ''
+        });
+      }
+      return {
+        ok: true,
+        httpStatus: code,
+        snapshot: {
+          downloadTotal: typeof parsed.downloadTotal === 'number' && parsed.downloadTotal >= 0 ? parsed.downloadTotal : 0,
+          uploadTotal: typeof parsed.uploadTotal === 'number' && parsed.uploadTotal >= 0 ? parsed.uploadTotal : 0,
+          connections: items
+        }
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        httpStatus: code,
+        snapshot: emptySnapshot,
+        error: makeError('CONNECTIONS_PARSE_ERROR', err instanceof Error ? err.message : String(err))
+      };
+    }
+  }
+
+  static async closeConnection(id: string, baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<SimpleControlResultDto> {
+    const trimmedId = id.trim();
+    if (trimmedId.length === 0) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        error: makeError('CONNECTION_INVALID_ID', 'Connection id must not be empty')
+      };
+    }
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/connections/${encodeURIComponent(trimmedId)}`,
+      method: 'DELETE',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: 5000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        error: res.error ?? makeError('CONNECTION_CLOSE_FAILED', 'Failed to close connection')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code >= 200 && code < 300) {
+      return { ok: true, httpStatus: code };
+    }
+    const msg = extractApiErrorMessage(res.response.body, `DELETE /connections/{id} returned HTTP ${code}`);
+    return { ok: false, httpStatus: code, error: makeError('CONNECTION_CLOSE_HTTP_ERROR', msg) };
+  }
+
+  static async closeAllConnections(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<SimpleControlResultDto> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/connections`,
+      method: 'DELETE',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: 5000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        error: res.error ?? makeError('CONNECTIONS_CLOSE_ALL_FAILED', 'Failed to close all connections')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code >= 200 && code < 300) {
+      return { ok: true, httpStatus: code };
+    }
+    const msg = extractApiErrorMessage(res.response.body, `DELETE /connections returned HTTP ${code}`);
+    return { ok: false, httpStatus: code, error: makeError('CONNECTIONS_CLOSE_ALL_HTTP_ERROR', msg) };
+  }
+
+  static async fetchLogs(
+    level: string = 'info',
+    maxLines: number = 100,
+    timeoutMs: number = 3000,
+    baseUrl: string = DEFAULT_CONTROLLER_URL
+  ): Promise<LogsResponseDto> {
+    const emptyResult: LogsFetchResult = { entries: [], windowOnly: true };
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const lowerLevel = level.trim().toLowerCase();
+    const effectiveLevel = VALID_LOG_LEVELS.indexOf(lowerLevel) >= 0 ? lowerLevel : 'info';
+    const safeMax = maxLines > 0 ? Math.min(Math.floor(maxLines), 500) : 100;
+    const safeTimeout = timeoutMs > 0 ? Math.floor(timeoutMs) : 3000;
+    const url = `${cleanBase}/logs?level=${encodeURIComponent(effectiveLevel)}&format=structured`;
+    const res = await ClashicControlClient.transport.send({
+      url,
+      method: 'GET',
+      headers: ClashicControlClient.getControllerAuthHeaders({ 'Accept': 'application/json' }),
+      body: '',
+      timeoutMs: safeTimeout,
+      maxBytes: 512 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: res.error ?? makeError('LOGS_UNREACHABLE', 'Failed to query /logs')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code < 200 || code >= 300) {
+      const msg = extractApiErrorMessage(res.response.body, `Controller /logs returned HTTP ${code}`);
+      return {
+        ok: false,
+        httpStatus: code,
+        result: emptyResult,
+        error: makeError('LOGS_HTTP_ERROR', msg)
+      };
+    }
+    const rawText = utf8Decode(res.response.body).trim();
+    if (rawText.length === 0) {
+      return { ok: true, httpStatus: code, result: { entries: [], windowOnly: true } };
+    }
+    const entries: Array<ControlLogEntry> = [];
+    const lines = rawText.split(/\r?\n/);
+    for (let i = 0; i < lines.length && entries.length < safeMax; i++) {
+      const line = lines[i].trim();
+      if (line.length === 0) continue;
+      try {
+        const parsed = JSON.parse(line) as RawLogPayload;
+        const lv = typeof parsed.level === 'string' && parsed.level.length > 0
+          ? parsed.level
+          : (typeof parsed.type === 'string' && parsed.type.length > 0 ? parsed.type : effectiveLevel);
+        const msg = typeof parsed.payload === 'string'
+          ? parsed.payload
+          : (typeof parsed.message === 'string' ? parsed.message : line);
+        const tm = typeof parsed.time === 'string' ? parsed.time : '';
+        entries.push({ level: lv, payload: msg, time: tm });
+      } catch (_) {
+        entries.push({ level: effectiveLevel, payload: line, time: '' });
+      }
+    }
+    return {
+      ok: true,
+      httpStatus: code,
+      result: { entries, windowOnly: entries.length === 0 }
+    };
+  }
+
+  static async matchRule(
+    req: RuleMatchRequest,
+    baseUrl: string = DEFAULT_CONTROLLER_URL
+  ): Promise<RuleMatchResponseDto> {
+    const emptyResult: RuleMatchResult = {
+      mode: '',
+      matched: false,
+      ruleType: '',
+      rulePayload: '',
+      adapter: '',
+      chain: []
+    };
+    const host = typeof req.host === 'string' ? req.host.trim() : '';
+    const dstIp = typeof req.dstIp === 'string' ? req.dstIp.trim() : '';
+    const srcIp = typeof req.srcIp === 'string' ? req.srcIp.trim() : '';
+    const proc = typeof req.process === 'string' ? req.process.trim() : '';
+    if (host.length === 0 && dstIp.length === 0) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: makeError('RULE_MATCH_INVALID_ARG', 'host or dstIp is required')
+      };
+    }
+    const rawNet = typeof req.network === 'string' ? req.network.trim().toLowerCase() : '';
+    const network = rawNet.length > 0 ? rawNet : 'tcp';
+    if (network !== 'tcp' && network !== 'udp') {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: makeError('RULE_MATCH_INVALID_NETWORK', `Invalid network: ${network} (must be tcp or udp)`)
+      };
+    }
+    const dstPort = typeof req.dstPort === 'number' ? Math.floor(req.dstPort) : 443;
+    if (!Number.isFinite(dstPort) || dstPort < 0 || dstPort > 65535) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: makeError('RULE_MATCH_INVALID_PORT', `Invalid dstPort: ${dstPort} (must be 0..65535)`)
+      };
+    }
+    const bodyObj: Record<string, string | number> = {
+      network,
+      dst_port: dstPort
+    };
+    if (host.length > 0) bodyObj['host'] = host;
+    if (dstIp.length > 0) bodyObj['dst_ip'] = dstIp;
+    if (srcIp.length > 0) bodyObj['src_ip'] = srcIp;
+    if (proc.length > 0) bodyObj['process'] = proc;
+
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/rules/match`,
+      method: 'POST',
+      headers: ClashicControlClient.getControllerAuthHeaders({
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      }),
+      body: JSON.stringify(bodyObj),
+      timeoutMs: 5000,
+      maxBytes: 128 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        result: emptyResult,
+        error: res.error ?? makeError('RULE_MATCH_UNREACHABLE', 'Failed to POST /rules/match')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code < 200 || code >= 300) {
+      const msg = extractApiErrorMessage(res.response.body, `POST /rules/match returned HTTP ${code}`);
+      return {
+        ok: false,
+        httpStatus: code,
+        result: emptyResult,
+        error: makeError('RULE_MATCH_HTTP_ERROR', msg)
+      };
+    }
+    try {
+      const parsed = JSON.parse(utf8Decode(res.response.body)) as RawRuleMatchPayload;
+      const chain: Array<string> = [];
+      if (Array.isArray(parsed.chain)) {
+        for (let i = 0; i < parsed.chain.length; i++) {
+          chain.push(String(parsed.chain[i]));
+        }
+      }
+      return {
+        ok: true,
+        httpStatus: code,
+        result: {
+          mode: typeof parsed.mode === 'string' ? parsed.mode : '',
+          matched: parsed.matched === true,
+          ruleType: typeof parsed.rule_type === 'string' ? parsed.rule_type : '',
+          rulePayload: typeof parsed.rule_payload === 'string' ? parsed.rule_payload : '',
+          adapter: typeof parsed.adapter === 'string' ? parsed.adapter : '',
+          chain
+        }
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        httpStatus: code,
+        result: emptyResult,
+        error: makeError('RULE_MATCH_PARSE_ERROR', err instanceof Error ? err.message : String(err))
+      };
+    }
+  }
+
+  static async updateGeoDatabases(baseUrl: string = DEFAULT_CONTROLLER_URL): Promise<SimpleControlResultDto> {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const res = await ClashicControlClient.transport.send({
+      url: `${cleanBase}/configs/geo`,
+      method: 'POST',
+      headers: ClashicControlClient.getControllerAuthHeaders({
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      }),
+      body: '',
+      timeoutMs: 35000,
+      maxBytes: 64 * 1024
+    });
+    if (!res.ok || !res.response) {
+      return {
+        ok: false,
+        httpStatus: 0,
+        error: res.error ?? makeError('GEO_UPDATE_UNREACHABLE', 'Failed to POST /configs/geo')
+      };
+    }
+    const code = res.response.statusCode;
+    if (code === 200 || code === 204) {
+      return { ok: true, httpStatus: code };
+    }
+    const msg = extractApiErrorMessage(res.response.body, `POST /configs/geo returned HTTP ${code}`);
+    return { ok: false, httpStatus: code, error: makeError('GEO_UPDATE_HTTP_ERROR', msg) };
   }
 
   static getProfileContent(profileId: string): ProfileContentDto {

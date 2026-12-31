@@ -3,7 +3,7 @@ import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { ClashicControlClient, DEFAULT_PROBE_URL, formatControlError } from '../ClashicControlClient';
-import type { ControlVpnState, ControllerProxyInfo, ImportResultDto, ProfileCardDto } from '../ClashicControlClient';
+import type { ConnectionSnapshotItem, ControlLogEntry, ControlVpnState, ControllerProxyInfo, ImportResultDto, ProfileCardDto, RuleMatchResult } from '../ClashicControlClient';
 import { OhosStorageBackend } from '../control/OhosStorageBackend';
 import { OhosHttpTransport } from '../control/OhosHttpTransport';
 import { scanConfigQr } from '../control/QrScanner';
@@ -58,6 +58,7 @@ struct Index {
   private livenessPollTimer: number = -1;
   private livenessMisses: number = 0;
   private livenessChecking: boolean = false;
+  private logsPollTimer: number = -1;
   private activeRequestId: string = '';
   private startWatchdogDeadlineMs: number = 0;
 
@@ -209,6 +210,25 @@ struct Index {
   @State private refreshingId: string = '';
   @State private logLevel: string = 'info';
   @State private routeMode: string = 'rule';
+  @State private testingDelays: boolean = false;
+  @State private kernelHostVersion: string = '';
+  @State private kernelVersion: string = '';
+  @State private kernelXhttpText: string = '—';
+  @State private kernelSchemaVersion: number = -1;
+  @State private memoryInuseBytes: number = 0;
+  @State private memoryLimitBytes: number = 0;
+  @State private geoUpdating: boolean = false;
+  @State private geoStatusText: string = '';
+  @State private connections: ConnectionSnapshotItem[] = [];
+  @State private connectionsUploadTotal: number = 0;
+  @State private connectionsDownloadTotal: number = 0;
+  @State private logs: ControlLogEntry[] = [];
+  @State private logsFilterLevel: string = 'info';
+  @State private logsPaused: boolean = false;
+  @State private logsWindowOnly: boolean = false;
+  @State private ruleMatchBusy: boolean = false;
+  @State private ruleMatchError: string = '';
+  @State private ruleMatchResult: RuleMatchResult | null = null;
 
   @State private importSheetVisible: boolean = false;
   @State private importMode: 'menu' | 'url' | 'readme' = 'menu';
@@ -222,6 +242,13 @@ struct Index {
   onPageShow(): void {
     this.ensureControlReady();
     this.syncSnapshot();
+    if (this.vpnState === 'Running' && this.currentTab === SETTINGS_TAB) {
+      void this.refreshTelemetry();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.stopLogsPolling();
   }
 
   private ensureControlReady(): void {
@@ -281,6 +308,11 @@ struct Index {
     }
     if (tab === NODES_TAB && this.vpnState === 'Running') {
       void this.syncControllerProxies();
+    }
+    if (tab === SETTINGS_TAB && this.vpnState === 'Running') {
+      void this.refreshTelemetry();
+    } else {
+      this.stopLogsPolling();
     }
   }
 
@@ -644,34 +676,195 @@ struct Index {
       this.showFeedback('当前没有可测速的节点。');
       return;
     }
-    this.showFeedback(`正在测速（#${gen}，共 ${targetNames.length} 项）…`);
-    void this.runDelayTests(gen, targetNames);
+    this.testingDelays = true;
+    const groupName = this.activeProxyGroup.trim();
+    if (groupName.length > 0) {
+      this.showFeedback(`正在批量测速策略组 ${groupName}（#${gen}）…`);
+      void this.runGroupDelayOrFallback(gen, groupName, targetNames);
+    } else {
+      this.showFeedback(`正在测速（#${gen}，共 ${targetNames.length} 项）…`);
+      void this.runDelayTests(gen, targetNames);
+    }
+  }
+
+  private async runGroupDelayOrFallback(gen: number, groupName: string, fallbackNames: string[]): Promise<void> {
+    try {
+      const resp = await ClashicControlClient.fetchGroupDelay(groupName, DEFAULT_PROBE_URL, 5000);
+      if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
+      if (resp.ok) {
+        const updated = [...this.nodes];
+        let okCount = 0;
+        for (let i = 0; i < resp.result.delays.length; i++) {
+          const entry = resp.result.delays[i];
+          this.nodeDelayCache.set(entry.node, entry.delayMs);
+          if (entry.delayMs > 0) okCount++;
+          const idx = updated.findIndex((n: NodeItemVm): boolean => n.name === entry.node);
+          if (idx >= 0) {
+            updated[idx] = { name: updated[idx].name, selected: updated[idx].selected, delayMs: entry.delayMs };
+          }
+        }
+        this.nodes = updated;
+        this.showFeedback(`批量测速完成：${okCount}/${resp.result.delays.length} 可用`);
+        return;
+      }
+      if (resp.httpStatus === 404 || resp.httpStatus === 501) {
+        await this.runDelayTests(gen, fallbackNames);
+        return;
+      }
+      this.showFeedback(`批量测速失败：${formatControlError(resp.error)}`);
+    } finally {
+      if (ClashicControlClient.isDelayGenerationCurrent(gen)) {
+        this.testingDelays = false;
+      }
+    }
   }
 
   private async runDelayTests(gen: number, names: string[]): Promise<void> {
-    let okCount = 0;
-    const batchSize = 4;
-    for (let i = 0; i < names.length; i += batchSize) {
-      if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
-      const chunk = names.slice(i, i + batchSize);
-      const results = await Promise.all(
-        chunk.map((name: string) => ClashicControlClient.testNodeDelay(name, DEFAULT_PROBE_URL, 5000))
-      );
-      if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
-      const updated = [...this.nodes];
-      for (let j = 0; j < results.length; j++) {
-        const r = results[j];
-        this.nodeDelayCache.set(r.node, r.delayMs);
-        if (r.delayMs > 0) okCount++;
-        const idx = updated.findIndex((n: NodeItemVm): boolean => n.name === r.node);
-        if (idx >= 0) {
-          updated[idx] = { name: updated[idx].name, selected: updated[idx].selected, delayMs: r.delayMs };
+    try {
+      let okCount = 0;
+      const batchSize = 4;
+      for (let i = 0; i < names.length; i += batchSize) {
+        if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
+        const chunk = names.slice(i, i + batchSize);
+        const results = await Promise.all(
+          chunk.map((name: string) => ClashicControlClient.testNodeDelay(name, DEFAULT_PROBE_URL, 5000))
+        );
+        if (!ClashicControlClient.isDelayGenerationCurrent(gen)) return;
+        const updated = [...this.nodes];
+        for (let j = 0; j < results.length; j++) {
+          const r = results[j];
+          this.nodeDelayCache.set(r.node, r.delayMs);
+          if (r.delayMs > 0) okCount++;
+          const idx = updated.findIndex((n: NodeItemVm): boolean => n.name === r.node);
+          if (idx >= 0) {
+            updated[idx] = { name: updated[idx].name, selected: updated[idx].selected, delayMs: r.delayMs };
+          }
         }
+        this.nodes = updated;
       }
-      this.nodes = updated;
+      if (ClashicControlClient.isDelayGenerationCurrent(gen)) {
+        this.showFeedback(`测速完成：${okCount}/${names.length} 可用`);
+      }
+    } finally {
+      if (ClashicControlClient.isDelayGenerationCurrent(gen)) {
+        this.testingDelays = false;
+      }
     }
-    if (ClashicControlClient.isDelayGenerationCurrent(gen)) {
-      this.showFeedback(`测速完成：${okCount}/${names.length} 可用`);
+  }
+
+  private async refreshTelemetry(): Promise<void> {
+    if (this.vpnState !== 'Running') return;
+    try {
+      const verRes = await ClashicControlClient.fetchVersion();
+      if (verRes.ok) {
+        this.kernelHostVersion = verRes.hostVersion;
+        this.kernelVersion = verRes.version;
+        this.kernelSchemaVersion = verRes.snapshotSchemaVersion;
+        this.kernelXhttpText = verRes.xhttpSupported === null ? '—' : (verRes.xhttpSupported ? 'true' : 'false');
+      }
+    } catch (_) { /* silent degrade */ }
+    try {
+      const memRes = await ClashicControlClient.fetchMemory();
+      if (memRes.ok) {
+        this.memoryInuseBytes = memRes.inuseBytes;
+        this.memoryLimitBytes = memRes.oslimitBytes;
+      }
+    } catch (_) { /* silent degrade */ }
+  }
+
+  private async handleUpdateGeoDatabases(): Promise<void> {
+    if (this.vpnState !== 'Running' || this.geoUpdating) return;
+    this.geoUpdating = true;
+    this.geoStatusText = '正在更新 Geo 数据库…';
+    try {
+      const res = await ClashicControlClient.updateGeoDatabases();
+      if (res.ok) {
+        this.geoStatusText = 'Geo 数据库更新成功并已热刷新';
+        this.showFeedback(this.geoStatusText);
+      } else {
+        this.geoStatusText = `更新失败：${formatControlError(res.error)}`;
+        this.showFeedback(this.geoStatusText);
+      }
+    } finally {
+      this.geoUpdating = false;
+    }
+  }
+
+  private async refreshConnections(): Promise<void> {
+    if (this.vpnState !== 'Running') return;
+    const res = await ClashicControlClient.fetchConnections();
+    if (res.ok) {
+      this.connections = res.snapshot.connections;
+      this.connectionsUploadTotal = res.snapshot.uploadTotal;
+      this.connectionsDownloadTotal = res.snapshot.downloadTotal;
+    } else {
+      this.showFeedback(`拉取连接失败：${formatControlError(res.error)}`);
+    }
+  }
+
+  private async handleCloseConnection(id: string): Promise<void> {
+    const res = await ClashicControlClient.closeConnection(id);
+    if (res.ok) {
+      await this.refreshConnections();
+    } else {
+      this.showFeedback(`断开连接失败：${formatControlError(res.error)}`);
+    }
+  }
+
+  private async handleCloseAllConnections(): Promise<void> {
+    const res = await ClashicControlClient.closeAllConnections();
+    if (res.ok) {
+      this.connections = [];
+      await this.refreshConnections();
+      this.showFeedback('已清空全部活跃连接');
+    } else {
+      this.showFeedback(`清空连接失败：${formatControlError(res.error)}`);
+    }
+  }
+
+  private startLogsPolling(): void {
+    this.stopLogsPolling();
+    if (this.logsPaused || this.currentTab !== SETTINGS_TAB || this.vpnState !== 'Running') return;
+    this.logsPollTimer = setInterval((): void => {
+      if (!this.logsPaused && this.currentTab === SETTINGS_TAB && this.vpnState === 'Running') {
+        void this.refreshLogs(this.logsFilterLevel);
+      } else {
+        this.stopLogsPolling();
+      }
+    }, 3000);
+  }
+
+  private stopLogsPolling(): void {
+    if (this.logsPollTimer >= 0) {
+      clearInterval(this.logsPollTimer);
+      this.logsPollTimer = -1;
+    }
+  }
+
+  private async refreshLogs(level: string): Promise<void> {
+    if (this.vpnState !== 'Running') return;
+    const res = await ClashicControlClient.fetchLogs(level, 100, 3000);
+    if (res.ok) {
+      this.logsWindowOnly = res.result.windowOnly;
+      if (res.result.entries.length > 0) {
+        this.logs = res.result.entries;
+      }
+    }
+  }
+
+  private async handleRunRuleMatch(host: string, dstPort: number, network: string): Promise<void> {
+    this.ruleMatchBusy = true;
+    this.ruleMatchError = '';
+    try {
+      const res = await ClashicControlClient.matchRule({ host, dstPort, network });
+      if (res.ok) {
+        this.ruleMatchResult = res.result;
+      } else {
+        this.ruleMatchResult = null;
+        this.ruleMatchError = formatControlError(res.error);
+      }
+    } finally {
+      this.ruleMatchBusy = false;
     }
   }
 
@@ -980,6 +1173,7 @@ struct Index {
             selectedNode: this.selectedNode,
             probeUrl: DEFAULT_PROBE_URL,
             statusMessage: this.statusMessage,
+            testing: this.testingDelays,
             onImport: (): void => { this.switchTab(CONFIG_TAB); this.openImportSheet(); },
             onSelectGroup: (name: string): void => this.handleSelectGroup(name),
             onSelectNode: (name: string): void => this.handleSelectNode(name),
@@ -993,6 +1187,25 @@ struct Index {
             routeMode: this.routeMode,
             logLevel: this.logLevel,
             hasError: this.lastErrorText.length > 0,
+            kernelRunning: this.vpnState === 'Running',
+            kernelHostVersion: this.kernelHostVersion,
+            kernelVersion: this.kernelVersion,
+            kernelXhttpText: this.kernelXhttpText,
+            kernelSchemaVersion: this.kernelSchemaVersion,
+            memoryInuseBytes: this.memoryInuseBytes,
+            memoryLimitBytes: this.memoryLimitBytes,
+            geoUpdating: this.geoUpdating,
+            geoStatusText: this.geoStatusText,
+            connections: this.connections,
+            connectionsUploadTotal: this.connectionsUploadTotal,
+            connectionsDownloadTotal: this.connectionsDownloadTotal,
+            logs: this.logs,
+            logsFilterLevel: this.logsFilterLevel,
+            logsPaused: this.logsPaused,
+            logsWindowOnly: this.logsWindowOnly,
+            ruleMatchBusy: this.ruleMatchBusy,
+            ruleMatchError: this.ruleMatchError,
+            ruleMatchResult: this.ruleMatchResult,
             onRouteModeChange: (mode: string): void => {
               void this.handleRouteModeChange(mode);
             },
@@ -1008,6 +1221,46 @@ struct Index {
               ClashicControlClient.clearError();
               this.syncSnapshot();
               this.showFeedback('已清除错误状态');
+            },
+            onRefreshTelemetry: (): void => {
+              void this.refreshTelemetry();
+            },
+            onUpdateGeo: (): void => {
+              void this.handleUpdateGeoDatabases();
+            },
+            onRefreshConnections: (): void => {
+              void this.refreshConnections();
+            },
+            onCloseConnection: (id: string): void => {
+              void this.handleCloseConnection(id);
+            },
+            onCloseAllConnections: (): void => {
+              void this.handleCloseAllConnections();
+            },
+            onRefreshLogs: (level: string): void => {
+              void this.refreshLogs(level);
+              if (!this.logsPaused) {
+                this.startLogsPolling();
+              }
+            },
+            onChangeLogsLevel: (level: string): void => {
+              this.logsFilterLevel = level;
+              void this.refreshLogs(level);
+            },
+            onToggleLogsPaused: (): void => {
+              this.logsPaused = !this.logsPaused;
+              if (this.logsPaused) {
+                this.stopLogsPolling();
+              } else {
+                this.startLogsPolling();
+                void this.refreshLogs(this.logsFilterLevel);
+              }
+            },
+            onClearLogs: (): void => {
+              this.logs = [];
+            },
+            onRunRuleMatch: (host: string, dstPort: number, network: string): void => {
+              void this.handleRunRuleMatch(host, dstPort, network);
             }
           })
         }

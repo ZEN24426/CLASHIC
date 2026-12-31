@@ -28,6 +28,7 @@ export struct ClashicNodes {
   @Prop selectedNode: string = '';
   @Prop probeUrl: string = 'http://www.gstatic.com/generate_204';
   @Prop statusMessage: string = '';
+  @Prop testing: boolean = false;
   onImport: () => void = (): void => {};
   onSelectGroup: (name: string) => void = (_: string): void => {};
   onSelectNode: (name: string) => void = (_: string): void => {};
@@ -39,6 +40,13 @@ export struct ClashicNodes {
     if (ms < 0) return '未测速';
     if (ms === 0) return '超时';
     return `${ms} ms`;
+  }
+
+  private delayColor(ms: number): ResourceColor {
+    if (ms <= 0) return CLASHIC_MUTED;
+    if (ms < 150) return '#2E7D32';
+    if (ms < 350) return '#EF6C00';
+    return '#C62828';
   }
 
   build() {
@@ -113,9 +121,10 @@ export struct ClashicNodes {
               .height(34).padding({ left: 12, right: 12 })
               .fontSize(12).fontColor(CLASHIC_BRAND).backgroundColor(CLASHIC_TINT)
               .onClick((): void => { this.onRefreshGroups(); })
-            Button('一键测速', { type: ButtonType.Capsule })
+            Button(this.testing ? '测速中…' : '一键测速', { type: ButtonType.Capsule })
               .height(34).padding({ left: 14, right: 14 })
               .fontSize(12).fontWeight(FontWeight.Medium)
+              .enabled(!this.testing)
               .fontColor(CLASHIC_BRAND_ON).backgroundColor(CLASHIC_BRAND)
               .onClick((): void => { this.onTestAll(); })
           }.width('100%').alignItems(VerticalAlign.Center)
@@ -143,7 +152,9 @@ export struct ClashicNodes {
                   }
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 Text(this.delayLabel(node.delayMs))
-                  .fontSize(12).fontColor(node.delayMs > 0 ? CLASHIC_BRAND : CLASHIC_MUTED)
+                  .fontSize(12)
+                  .fontWeight(node.delayMs > 0 ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.delayColor(node.delayMs))
               }
               .width('100%')
               .padding({ left: 14, right: 14, top: 12, bottom: 12 })

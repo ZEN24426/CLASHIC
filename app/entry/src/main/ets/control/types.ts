@@ -494,3 +494,63 @@ export function utf8Decode(bytes: Uint8Array): string {
   }
   return out;
 }
+
+export interface NodeDelayEntry {
+  node: string;
+  delayMs: number;
+}
+
+export interface GroupDelayResult {
+  groupName: string;
+  delays: Array<NodeDelayEntry>;
+}
+
+export interface ConnectionSnapshotItem {
+  id: string;
+  host: string;
+  destinationIP: string;
+  destinationPort: string;
+  network: string;
+  type: string;
+  chains: Array<string>;
+  rule: string;
+  rulePayload: string;
+  upload: number;
+  download: number;
+  start: string;
+}
+
+export interface ConnectionsSnapshot {
+  downloadTotal: number;
+  uploadTotal: number;
+  connections: Array<ConnectionSnapshotItem>;
+}
+
+export interface ControlLogEntry {
+  level: string;
+  payload: string;
+  time: string;
+}
+
+export interface LogsFetchResult {
+  entries: Array<ControlLogEntry>;
+  windowOnly: boolean;
+}
+
+export interface RuleMatchRequest {
+  host?: string;
+  dstIp?: string;
+  dstPort?: number;
+  network?: string;
+  srcIp?: string;
+  process?: string;
+}
+
+export interface RuleMatchResult {
+  mode: string;
+  matched: boolean;
+  ruleType: string;
+  rulePayload: string;
+  adapter: string;
+  chain: Array<string>;
+}
