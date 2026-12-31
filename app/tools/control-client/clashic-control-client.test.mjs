@@ -631,3 +631,224 @@ test('Dynamic Selector groups: Chinese/Emoji encodeURIComponent, PUT 204 success
   assert.equal(d.ok, true);
   assert.equal(d.delayMs, 88);
 });
+
+test('fetchVersion parses host_version and falls back to version when omitted', async () => {
+  const http = makeMockHttp({
+    'http://127.0.0.1:9090/version': {
+      ok: true,
+      response: {
+        statusCode: 200,
+        headers: {},
+        setCookies: [],
+        body: utf8Encode(JSON.stringify({
+          version: '1.19.34',
+          host_version: '2.1.0-ohos',
+          meta: true,
+          snapshot_schema_version: 3,
+          xhttp: true,
+          components: { mutsumi: '1.0.0' }
+        }))
+      }
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), http);
+  const v1 = await ClashicControlClient.fetchVersion('http://127.0.0.1:9090');
+  assert.equal(v1.ok, true);
+  assert.equal(v1.version, '1.19.34');
+  assert.equal(v1.hostVersion, '2.1.0-ohos');
+  assert.equal(v1.xhttpSupported, true);
+
+  const httpFallback = makeMockHttp({
+    'http://127.0.0.1:9090/version': {
+      ok: true,
+      response: {
+        statusCode: 200,
+        headers: {},
+        setCookies: [],
+        body: utf8Encode(JSON.stringify({ version: '1.18.0', meta: false }))
+      }
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), httpFallback);
+  const v2 = await ClashicControlClient.fetchVersion('http://127.0.0.1:9090');
+  assert.equal(v2.ok, true);
+  assert.equal(v2.hostVersion, '1.18.0');
+});
+
+test('fetchGroupDelay encodes group name/query and parses sorted delay entries', async () => {
+  const expectedUrl = 'http://127.0.0.1:9090/group/%E9%A6%99%E6%B8%AF%20%E8%8A%82%E7%82%B9/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000&expected=204';
+  const http = makeMockHttp({
+    [expectedUrl]: {
+      ok: true,
+      response: {
+        statusCode: 200,
+        headers: {},
+        setCookies: [],
+        body: utf8Encode(JSON.stringify({ 'HK-B': 220, 'HK-A': 85, 'HK-Dead': 0 }))
+      }
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), http);
+  const res = await ClashicControlClient.fetchGroupDelay(
+    '香港 节点',
+    'https://www.gstatic.com/generate_204',
+    3000,
+    '204',
+    'http://127.0.0.1:9090'
+  );
+  assert.equal(res.ok, true);
+  assert.equal(http.seen[0].url, expectedUrl);
+  assert.deepEqual(res.result.delays, [
+    { node: 'HK-A', delayMs: 85 },
+    { node: 'HK-B', delayMs: 220 },
+    { node: 'HK-Dead', delayMs: 0 }
+  ]);
+});
+
+test('connections API fetches snapshot, closes single encoded id, and clears all', async () => {
+  const http = makeMockHttp({
+    'http://127.0.0.1:9090/connections': (req) => {
+      if (req.method === 'DELETE') {
+        return { ok: true, response: { statusCode: 204, headers: {}, setCookies: [], body: new Uint8Array(0) } };
+      }
+      return {
+        ok: true,
+        response: {
+          statusCode: 200,
+          headers: {},
+          setCookies: [],
+          body: utf8Encode(JSON.stringify({
+            uploadTotal: 1024,
+            downloadTotal: 4096,
+            connections: [{
+              id: 'conn/a b',
+              metadata: { host: 'example.com', destinationIP: '93.184.216.34', destinationPort: '443', network: 'tcp', type: 'HTTP' },
+              chains: ['HK-A', 'Proxy'],
+              rule: 'DomainSuffix',
+              rulePayload: 'example.com',
+              upload: 512,
+              download: 2048,
+              start: '2026-12-31T08:00:00Z'
+            }]
+          }))
+        }
+      };
+    },
+    'http://127.0.0.1:9090/connections/conn%2Fa%20b': (req) => {
+      assert.equal(req.method, 'DELETE');
+      return { ok: true, response: { statusCode: 204, headers: {}, setCookies: [], body: new Uint8Array(0) } };
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), http);
+  const list = await ClashicControlClient.fetchConnections('http://127.0.0.1:9090');
+  assert.equal(list.ok, true);
+  assert.equal(list.snapshot.uploadTotal, 1024);
+  assert.equal(list.snapshot.downloadTotal, 4096);
+  assert.equal(list.snapshot.connections.length, 1);
+  assert.equal(list.snapshot.connections[0].host, 'example.com');
+
+  const closeOne = await ClashicControlClient.closeConnection('conn/a b', 'http://127.0.0.1:9090');
+  assert.equal(closeOne.ok, true);
+  assert.equal(closeOne.httpStatus, 204);
+
+  const closeAll = await ClashicControlClient.closeAllConnections('http://127.0.0.1:9090');
+  assert.equal(closeAll.ok, true);
+  assert.equal(closeAll.httpStatus, 204);
+});
+
+test('fetchLogs parses NDJSON lines, truncates by maxLines, and handles empty window', async () => {
+  const ndjson = [
+    JSON.stringify({ level: 'warning', payload: 'line 1', time: '10:00:01' }),
+    JSON.stringify({ level: 'warning', payload: 'line 2', time: '10:00:02' }),
+    JSON.stringify({ level: 'warning', payload: 'line 3', time: '10:00:03' })
+  ].join('\n');
+  const http = makeMockHttp({
+    'http://127.0.0.1:9090/logs?level=warning&format=structured': {
+      ok: true,
+      response: { statusCode: 200, headers: {}, setCookies: [], body: utf8Encode(ndjson) }
+    },
+    'http://127.0.0.1:9090/logs?level=error&format=structured': {
+      ok: true,
+      response: { statusCode: 200, headers: {}, setCookies: [], body: new Uint8Array(0) }
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), http);
+  const res = await ClashicControlClient.fetchLogs('warning', 2, 2000, 'http://127.0.0.1:9090');
+  assert.equal(res.ok, true);
+  assert.equal(res.result.windowOnly, false);
+  assert.equal(res.result.entries.length, 2);
+  assert.equal(res.result.entries[0].payload, 'line 1');
+
+  const empty = await ClashicControlClient.fetchLogs('error', 50, 2000, 'http://127.0.0.1:9090');
+  assert.equal(empty.ok, true);
+  assert.equal(empty.result.windowOnly, true);
+  assert.equal(empty.result.entries.length, 0);
+});
+
+test('matchRule validates inputs locally with zero requests and parses match response', async () => {
+  const http = makeMockHttp({
+    'http://127.0.0.1:9090/rules/match': (req) => {
+      assert.equal(req.method, 'POST');
+      return {
+        ok: true,
+        response: {
+          statusCode: 200,
+          headers: {},
+          setCookies: [],
+          body: utf8Encode(JSON.stringify({
+            mode: 'rule',
+            matched: true,
+            rule_type: 'DomainSuffix',
+            rule_payload: 'google.com',
+            adapter: 'Proxy',
+            chain: ['Proxy', 'HK-A']
+          }))
+        }
+      };
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), http);
+
+  const badEmpty = await ClashicControlClient.matchRule({}, 'http://127.0.0.1:9090');
+  assert.equal(badEmpty.ok, false);
+  const badNet = await ClashicControlClient.matchRule({ host: 'a.com', network: 'icmp' }, 'http://127.0.0.1:9090');
+  assert.equal(badNet.ok, false);
+  const badPort = await ClashicControlClient.matchRule({ host: 'a.com', dstPort: 70000 }, 'http://127.0.0.1:9090');
+  assert.equal(badPort.ok, false);
+  assert.equal(http.seen.length, 0);
+
+  const ok = await ClashicControlClient.matchRule({ host: 'www.google.com', dstPort: 443, network: 'tcp' }, 'http://127.0.0.1:9090');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.result.matched, true);
+  assert.deepEqual(ok.result.chain, ['Proxy', 'HK-A']);
+});
+
+test('updateGeoDatabases handles 204 success and forwards 500 error message', async () => {
+  const httpOk = makeMockHttp({
+    'http://127.0.0.1:9090/configs/geo': (req) => {
+      assert.equal(req.method, 'POST');
+      return { ok: true, response: { statusCode: 204, headers: {}, setCookies: [], body: new Uint8Array(0) } };
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), httpOk);
+  const r1 = await ClashicControlClient.updateGeoDatabases('http://127.0.0.1:9090');
+  assert.equal(r1.ok, true);
+  assert.equal(r1.httpStatus, 204);
+
+  const httpErr = makeMockHttp({
+    'http://127.0.0.1:9090/configs/geo': {
+      ok: true,
+      response: {
+        statusCode: 500,
+        headers: {},
+        setCookies: [],
+        body: utf8Encode(JSON.stringify({ message: 'geo download failed' }))
+      }
+    }
+  });
+  ClashicControlClient.configureAdapters(new MemoryStorageBackend(), httpErr);
+  const r2 = await ClashicControlClient.updateGeoDatabases('http://127.0.0.1:9090');
+  assert.equal(r2.ok, false);
+  assert.equal(r2.httpStatus, 500);
+  assert.match(r2.error?.message ?? '', /geo download failed/);
+});
