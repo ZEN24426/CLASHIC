@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const repoFile = (...segments) => path.join(REPO_ROOT, ...segments);
 import { ClashicControlClient } from '../../entry/src/main/ets/ClashicControlClient.ts';
 import { ImportPayloadParser } from '../../entry/src/main/ets/control/ImportPayloadParser.ts';
 import { MemoryStorageBackend, ProfileVault, normalizeCoreYamlForMutsumi } from '../../entry/src/main/ets/control/ProfileVault.ts';
@@ -255,17 +260,17 @@ test('Callback regression: adapter flag, file/URL/QR import refresh, README onIm
   assert.equal(ClashicControlClient.getSnapshot().profiles.length, 2);
 
   // Static wiring checks preventing regressions in ArkTS UI/extension callbacks
-  const httpSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/control/OhosHttpTransport.ets', 'utf8');
+  const httpSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'control', 'OhosHttpTransport.ets'), 'utf8');
   assert.match(httpSrc, /maxRedirects:\s*req\.method === 'GET' \? DEFAULT_MAX_REDIRECTS : 0/);
 
-  const vpnSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/vpn/ClashicVpnAbility.ets', 'utf8');
+  const vpnSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'vpn', 'ClashicVpnAbility.ets'), 'utf8');
   assert.match(vpnSrc, /hasConfiguredAdapters\(\)/);
   assert.match(vpnSrc, /configureAdapters\(new OhosStorageBackend\(filesDir\), new OhosHttpTransport\(\)\)/);
 
-  const readmeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/ClashicReadmeImport.ets', 'utf8');
+  const readmeSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'pages', 'ClashicReadmeImport.ets'), 'utf8');
   assert.match(readmeSrc, /this\.onImported\(res\)/);
 
-  const indexSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/Index.ets', 'utf8');
+  const indexSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'pages', 'Index.ets'), 'utf8');
   assert.match(indexSrc, /ensureControlReady\(\)/);
   assert.match(indexSrc, /onImported:\s*\(result:\s*ImportResultDto\)/);
   assert.match(indexSrc, /DEFAULT_PROBE_URL/);
@@ -370,30 +375,30 @@ test('VPN hard gates: startTun failure never enters active, VpnConfig has defaul
   assert.notEqual(ClashicControlClient.getSnapshot().state, 'Running');
   assert.equal(ClashicControlClient.getSnapshot().canEditOrImport, true);
 
-  const vpnSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/vpn/ClashicVpnAbility.ets', 'utf8');
+  const vpnSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'vpn', 'ClashicVpnAbility.ets'), 'utf8');
   assert.match(vpnSrc, /tunFd < 0/);
   assert.match(vpnSrc, /tunStarted !== 1/);
   assert.match(vpnSrc, /this\.activeReady = true;/);
   assert.match(vpnSrc, /startTunAtEpochAsync result=/);
   assert.match(vpnSrc, /launchAtEpochAsync result=/);
 
-  const cfgSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/vpn/HarmonyVpnConfig.ets', 'utf8');
+  const cfgSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'vpn', 'HarmonyVpnConfig.ets'), 'utf8');
   assert.match(cfgSrc, /address: '172\.19\.0\.1', family: 1/);
   assert.match(cfgSrc, /destination: \{ address: \{ address: '0\.0\.0\.0', family: 1 \}, prefixLength: 0 \}/);
   assert.match(cfgSrc, /isDefaultRoute: true/);
   assert.match(cfgSrc, /dnsAddresses: \['172\.19\.0\.2'\]/);
 
-  const indexSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/ets/pages/Index.ets', 'utf8');
+  const indexSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'ets', 'pages', 'Index.ets'), 'utf8');
   assert.match(indexSrc, /START_WATCHDOG_TIMEOUT_MS: number = 15000/);
   assert.match(indexSrc, /probeVpnActiveSession/);
   assert.match(indexSrc, /VPN_PROCESS_LOST/);
 
-  const cmakeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/CMakeLists.txt', 'utf8');
+  const cmakeSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'cpp', 'CMakeLists.txt'), 'utf8');
   assert.match(cmakeSrc, /mutsumi_embed\.h/);
   assert.doesNotMatch(cmakeSrc, /core_worker\.c/);
-  const bridgeSrc = fs.readFileSync('D:/dev/CLASHIC/app/entry/src/main/cpp/clashic_core_info.c', 'utf8');
+  const bridgeSrc = fs.readFileSync(repoFile('app', 'entry', 'src', 'main', 'cpp', 'clashic_core_info.c'), 'utf8');
   const dlsymMatches = bridgeSrc.match(/dlsym\(g_core_dl, "mutsumi_[a-z_]+"/g) || [];
-  assert.equal(dlsymMatches.length, 10);
+  assert.equal(dlsymMatches.length, 11);
   assert.doesNotMatch(bridgeSrc, /ClashicLaunch|ClashicStartTun|ClashicStop|ClashicFree|ClashicCoreRuntime/);
   assert.match(bridgeSrc, /MutsumiCore/);
   assert.match(bridgeSrc, /bridge_protect_fd_cb/);
