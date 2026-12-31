@@ -28,7 +28,7 @@ import clashic_adapter.kernel.{GatePolicy, KernelInstance, StartOptions}
 
 let maxFrame: Int64 = 64 * 1024 * 1024
 // CLASHIC_CORE_VERSION：宿主内核版本单一真源，须与 core/cjpm.toml、adapter/cjpm.toml 的 [package] version 对齐。
-let CLASHIC_CORE_VERSION: String = "2.0.0"
+let CLASHIC_CORE_VERSION: String = "2.1.0"
 let hostPolicy = GatePolicy(onDevice: false)
 var homeDir = ""
 var cfgOpt: Option<config.Config> = None

@@ -554,7 +554,7 @@ async function refreshStatus(){
   }
   try{
     const v=await (await fetch('/api/core/version')).json();
-    const ver=(v&&scalarText(v.version).trim())?scalarText(v.version).trim():'2.0.0';
+    const ver=(v&&scalarText(v.version).trim())?scalarText(v.version).trim():'2.1.0';
     const vs='v'+ver;
     const caps=versionCapSummary(v,ver);
     const verEl=document.getElementById('verText');

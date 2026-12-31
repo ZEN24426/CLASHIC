@@ -2,6 +2,30 @@
 
 本文件记录 CLASHIC 的主要版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 
+## [2.1.0] - 2026-12-31
+
+### 控制面与内核（`mortis/ctl` / `mutsumi`）
+
+- 修复 `GET /logs` 响应头即时 Flush，消除空窗口阻塞超时。
+- 新增 `POST /rules/match` 纯只读规则命中干跑诊断（零拨号、零统计污染），支持策略组链展开与环路/深度 16 防护。
+- 打通 `POST /configs/geo` 原子更新：复用 `resource/http_client.cj`（30s 超时、64 MiB 上限、仅允许 `http://`/`https://`），先写 `.tmp` 再原子重命名覆盖并触发 GeoIP / GeoSite / MMDB / ASN 内存缓存热刷新，失败保底旧文件且零 `.tmp` 残留。
+- 补齐 `configs_geo_test.cj`、`rules_match_test.cj` 单测及 10,000 条规则 × 1,000 次干跑基准（Arch 实测 276 ms / 276 μs/次）。
+
+### MCP Server（`clashic-core mcp`）
+
+- 纯仓颉 stdio MCP 工具数扩展至 **13 个**，新增 `clashic_match_rule` 与 `clashic_group_delay_test`，并补齐负例校验与中文组名 URL 编码单测。
+
+### 多端客户端体验深化
+
+- **HarmonyOS / ArkUI**（`app/`）：补齐 `GET /group/{name}/delay` 批量测速（旧核 404/501 自动回退）与三档延迟色标、`/connections` 连接管理（关键词过滤、单条断开、一键全清）、`/logs` 实时日志与级别筛选、`/memory` `oslimit` 与 `/version` `host_version` 遥测展示、`POST /rules/match` 干跑诊断及 `POST /configs/geo` 更新触发。
+- **Android**（`platforms/android/`）：`versionCode` 升至 `3`、`versionName` 升至 `2.1.0`；同步补齐 `GET /group/{name}/delay` 批量测速、连接管理、实时日志、完整遥测、规则干跑诊断与 Geo 更新触发。
+- **Windows**（`platforms/windows/`）：`ui.html` 默认回退版本号对齐 `2.1.0`。
+
+### 工程化与 CI 门禁
+
+- 新增 `.github/workflows/ci.yml`（4 个并行 `ubuntu-latest` Job）：`quic-tls-bridge`（`-Werror` / 16 符号）、`ohos-control-client`（Node 单测 + `tsc --strict`）、`windows-ui-syntax`（内嵌 JS 语法校验）、`repo-hygiene`（零跟踪二进制与新增行零个人绝对路径）。
+- 修复 `app/tools/control-client/clashic-control-client.test.mjs` 中 9 处 Windows 硬编码路径并同步 11 符号 `dlsym` 断言，Linux/CI 达成 **20/20 PASS**。
+
 ## [2.0.0] - 2026-12-31
 
 ### 内核与桥接（`mutsumi` / `mortis` / `raana` + `quictlsbridge`）
