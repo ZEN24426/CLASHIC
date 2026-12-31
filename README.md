@@ -1,97 +1,58 @@
 # CLASHIC
 
-面向 HarmonyOS NEXT / 7.0 的轻量代理客户端 — 纯仓颉数据面内核 **`mutsumi`** + ArkTS 响应式控制面 **`mortis`**。
+面向 **Android / Windows / HarmonyOS** 的多端轻量代理客户端 — 纯仓颉 1.2.1 三大家族内核 **`mutsumi` / `mortis` / `raana`** + 跨端原生宿主与控制面。
 
-A lightweight proxy client for HarmonyOS NEXT / 7.0 — pure Cangjie data-plane core **`mutsumi`** with an ArkTS reactive control plane **`mortis`**.
+A lightweight multi-platform proxy client for **Android, Windows, and HarmonyOS** — pure Cangjie 1.2.1 kernel (**`mutsumi` / `mortis` / `raana`**) with native hosts and control planes.
 
-[中文](#中文) · [English](#english)
+[中文](#中文) · [English](#english) · [MCP Guide](docs/MCP.md) · [CHANGELOG](CHANGELOG.md)
 
 ---
 
 ## 中文
 
-### 核心特性
+### 核心特性（v2.0.0）
 
 | 维度 | 说明 |
 | --- | --- |
-| 启动与转发 | 实测冷启动约 `70–80 ms`；基于 `VpnExtensionAbility` / `multitun` 的高吞吐用户态 TUN 转发 |
-| 配置解析 | 内核原生 `Lenient` 宽容解析，自动跳过暂不支持的传输层节点并修剪悬空策略组，不改动原始配置文件 |
-| 证书兜底 | 内置 Mozilla Root CA 兜底，不依赖系统根证书路径 |
-| 节点控制 | 动态 `Selector` 策略组切换（含 URL 编码）与实时毫秒级延迟检测 |
-| 运行时底座 | 单常驻工作线程（`core_worker.c`）规避 FFRT 线程回收冲突；`c_pal` 跨平台薄 C 抽象层 |
-| 多端适配 | 包名 `tgw.clashic.mutsumi`，覆盖 `phone` / `tablet` / `2in1` |
+| 三大家族内核 | `mutsumi`（纯数据面 8 模块）、`mortis/ctl`（控制面与嵌入式 11 符号 C ABI）、`raana`（`pal` 平台抽象 + `clash` 配置方言翻译层），共 11 个仓颉 1.2.1 模块 |
+| 证书与桥接 | 线程安全内存 CA 池 + 16 符号 `quictlsbridge`（含 `qh_tls_new_client_with_ca`），OpenSSL 4.1.1 下 `-Wall -Wextra -Werror` 0 告警 |
+| 可观测性与稳定性 | `/memory` 真实 RSS 与 `oslimit`（Linux `/proc` + cgroup、Windows 原生 Win32 API）；`/version` 真实构建元数据与特性开关；优雅退出与热重载零泄漏回收 |
+| 配置容错与脱敏 | 单节点解析失败容错跳过与策略组剪枝；`GET /raana/report` 诊断报告与敏感字段自动脱敏；支持顶层 `tls.custom-certificates` |
+| AI / MCP 运维 | 内置 `clashic-core mcp` stdio JSON-RPC 2.0 子命令（11 工具、loopback-only 防 SSRF、28 键脱敏、预检双闸重载），详见 [docs/MCP.md](docs/MCP.md) |
+| 多端客户端 | 覆盖 Android（Kotlin/Compose + JNI）、Windows（Win32 C + WebView/Edge App）、HarmonyOS（ArkUI + N-API） |
 
 ### 仓库结构
 
 | 路径 | 职责 |
 | --- | --- |
-| `app/` | HarmonyOS 工程：`mortis` ArkTS 控制面、`ClashicVpnAbility`、C/NAPI 桥接（`app/entry/src/main/cpp/`） |
-| `app/tools/` | 自动化单测与辅助脚本（含 `*.test.mjs`、`build-hap-linux.sh`） |
-| `adapter/` | 唯一指向 [mutsumi](https://github.com/ZEN24426/mutsumi) 内核的薄适配层（`adapter/kernel.path`） |
-| `native/` | OHOS 动态库壳，导出 `Clashic*` C ABI 符号供 NAPI 调用 |
-| `core/` | Linux 内核宿主可执行文件（Unix socket JSON IPC） |
-| `app-cj/` | 仓颉应用侧（订阅解析、`kernel_api` 接口层与测试套件） |
-| `scripts/` | `sync-deps.sh`（同步内核依赖）与 `verify-bridge.sh`（校验 TLS 桥符号面） |
-| `third_party/` | QuicTLS C 桥源码及宿主/OHOS 桥接库 |
+| `mutsumi/` | 内置三大家族 11 模块纯仓颉内核（`modules/mutsumi/*`、`modules/mortis/ctl`、`modules/raana/{pal,clash}`） |
+| `core/` | 桌面/服务端可执行宿主 `clashiccore`（IPC / `--standalone` / `mcp` 子命令） |
+| `adapter/` | 内核指向与冻结面清单（`adapter/kernel.path`、`adapter/src/kernel/frozen.cj`） |
+| `third_party/quictls/` | QuicTLS C 桥源码 `quic_tls_bridge.c`（16 个 `qh_tls_*` 导出符号） |
+| `platforms/android/` | Android 端工程（Kotlin/Compose + `clashic_jni.c`） |
+| `platforms/windows/` | Windows 端工程（Win32 C `main.c` + `ui.html` + `build.ps1`） |
+| `app/` | HarmonyOS 端工程（ArkTS UI、`ClashicVpnAbility`、C/NAPI 桥接） |
+| `docs/` | 架构契约与指南（含 [docs/MCP.md](docs/MCP.md)、[docs/CROSS_PLATFORM_UI_CONTRACT.md](docs/CROSS_PLATFORM_UI_CONTRACT.md)） |
+| `app-cj/`、`native/` | 冻结的早期 HarmonyOS 仓颉遗留壳目录（默认不参与主线构建） |
 
-### 安装（未签名包自签名）
+### 快速开始
 
-GitHub [Releases](https://github.com/ZEN24426/CLASHIC/releases) 仅提供 **`arm64-v8a` 未签名安装包（`*-unsigned.hap`）** 与 `SHA256SUMS.txt`（当前版本 `v1.0.2`）。安装前需校验哈希并使用个人开发者证书自签名。
-
-1. 校验安装包哈希：
-
-   ```sh
-   sha256sum -c SHA256SUMS.txt
-   ```
-
-   ```powershell
-   certutil -hashfile entry-default-unsigned.hap SHA256
-   ```
-
-2. 使用 DevEco Studio 或 `hap-sign-tool` 完成签名：
-
-   - **DevEco Studio**：打开 `app/` 工程 → `File > Project Structure > Signing Configs` 登录并自动生成调试签名，或使用命令行工具签入已下载的 `.hap`。
-   - **hap-sign-tool**（HarmonyOS SDK 自带）：
-
-     ```sh
-     java -jar hap-sign-tool.jar sign-app \
-       -mode localSign -signAlg SHA256withECDSA \
-       -keyAlias <alias> -keyPwd <keyPwd> \
-       -keystoreFile <keystore.p12> -keystorePwd <storePwd> \
-       -appCertFile <cert.cer> -profileFile <profile.p7b> \
-       -inFile <name>-unsigned.hap -outFile <name>-signed.hap
-     ```
-
-3. 安装到已开启开发者模式的设备：
-
-   ```sh
-   hdc install -r <name>-signed.hap
-   ```
-
-### 从源码构建与测试
-
-**前置条件**
-
-- DevEco Studio（含 HarmonyOS SDK）与 Node.js
-- 预置 `arm64-v8a` 动态库放置于 `app/entry/libs/arm64-v8a/`（仓内 `.gitignore` 排除 `*.so`）：
-  - `libclashic_core.so`（由 `native/` 交叉编译）
-  - `libssl.so.4`、`libcrypto.so.4`、`libquictlsbridge.so`（QuicTLS 及 C 桥）
-  - 对应的 Cangjie 运行时与 `libc++.so` / `libboundscheck.so` / `libpcre2-8.so.0`
-
-**运行单测**
+**MCP 运维入口（`clashic-core mcp`）**
 
 ```sh
-node --test app/tools/**/*.test.mjs
+clashic-core mcp --controller http://127.0.0.1:9090
 ```
 
-**构建 HAP（未签名）**
+完整工具列表、安全护栏与 Claude Desktop / Qoder 配置示例见 [docs/MCP.md](docs/MCP.md)。
 
-```sh
-cd app
-hvigorw assembleHap --mode module -p product=default --no-daemon
-```
+**各端构建指引**
 
-产物位于 `app/entry/build/default/outputs/default/entry-default-unsigned.hap`。
+- **Linux（`core/` 与 `mutsumi` 单测）**：准备仓颉 1.2.1 SDK 与 OpenSSL 3.5+/4.x，将 `quic_tls_bridge.c` 编译为 `libquictlsbridge.so` 并导出 `CLASHIC_QUICTLS_RPATH=<libquictlsbridge所在目录>` 后执行：
+  - `cjpm test`（于 `mutsumi/` 或 `core/` 目录）
+  - `cjpm build`（于 `core/` 或 `adapter/` 目录）
+- **Android（`platforms/android/`）**：使用 `scripts/build-mutsumi-android-arm64.sh`（支持 `DEPS_LIB_DIR` / `OUT_SO` 环境变量覆盖）交叉编译 16KB 对齐 `libmutsumi.so`，配合 16 符号 `libquictlsbridge.so` 与仓颉 Android 运行时放入 `jniLibs/arm64-v8a/` 后运行 `gradle :app:assembleDebug`。
+- **Windows（`platforms/windows/`）**：先编译 `core/` 与 `quictlsbridge.dll`，再运行 `platforms/windows/build.ps1`（自动成对探测 OpenSSL 4/3 DLL）。
+- **HarmonyOS（`app/`）**：使用 DevEco Studio 打开 `app/` 并预置 `arm64-v8a` 原生库至 `app/entry/libs/arm64-v8a/`，运行 `hvigorw assembleHap --mode module -p product=default --no-daemon`。未签名 `.hap` 需使用 `hap-sign-tool` 或 DevEco Studio 自签名后通过 `hdc install -r` 安装。
 
 ### 开源协议与免责声明
 
@@ -103,88 +64,38 @@ hvigorw assembleHap --mode module -p product=default --no-daemon
 
 ## English
 
-### Key Features
+### Key Features (v2.0.0)
 
 | Area | Details |
 | --- | --- |
-| Startup & Forwarding | ~`70–80 ms` cold start; high-throughput userspace TUN forwarding via `VpnExtensionAbility` / `multitun` |
-| Config Parsing | Core-native `Lenient` parser that skips unsupported transport nodes and prunes dangling proxy groups without mutating the original config |
-| Root CA Fallback | Built-in Mozilla Root CA bundle; independent of system CA file paths |
-| Proxy Control | Dynamic `Selector` group switching (with URL encoding) and real-time millisecond delay testing |
-| Runtime Base | Dedicated persistent worker thread (`core_worker.c`) to avoid FFRT thread-reclaim conflicts; `c_pal` cross-platform thin C abstraction |
-| Form Factors | Bundle `tgw.clashic.mutsumi`, supporting `phone`, `tablet`, and `2in1` |
+| Three-family Kernel | Pure Cangjie 1.2.1 workspace with 11 modules: `mutsumi` (data plane, 8 modules), `mortis/ctl` (control plane & 11-symbol embed C ABI), and `raana` (`pal` + `clash` translator) |
+| TLS & Bridge | Thread-safe in-memory CA pool and 16-symbol `quictlsbridge` (`qh_tls_new_client_with_ca`), building cleanly with `-Wall -Wextra -Werror` on OpenSSL 4.1.1 |
+| Observability & Stability | `/memory` real RSS and `oslimit` (Linux `/proc` + cgroup, Windows Win32 APIs); `/version` live build metadata & feature flags; graceful shutdown and leak-free hot reload |
+| Lenient Parsing | Skips unsupported outbound nodes and prunes dangling groups; `GET /raana/report` diagnostics with redaction; top-level `tls.custom-certificates` support |
+| AI / MCP Server | Built-in `clashic-core mcp` stdio JSON-RPC 2.0 subcommand (11 tools, loopback-only SSRF guard, 28-key redaction, preflight-gated reload); see [docs/MCP.md](docs/MCP.md) |
+| Multi-platform Clients | Android (Kotlin/Compose + JNI), Windows (Win32 C + Edge App UI), and HarmonyOS (ArkUI + N-API) |
 
 ### Repository Layout
 
 | Path | Role |
 | --- | --- |
-| `app/` | HarmonyOS project: `mortis` ArkTS control plane, `ClashicVpnAbility`, and C/NAPI bridge (`app/entry/src/main/cpp/`) |
-| `app/tools/` | Automated unit tests and build helpers (`*.test.mjs`, `build-hap-linux.sh`) |
-| `adapter/` | Single thin adapter pointing to the [mutsumi](https://github.com/ZEN24426/mutsumi) core (`adapter/kernel.path`) |
-| `native/` | OHOS shared library wrapper exporting `Clashic*` C ABI symbols for NAPI |
-| `core/` | Linux core host executable (Unix socket JSON IPC) |
-| `app-cj/` | Cangjie app layer (subscription parsing, `kernel_api` interface, test suite) |
-| `scripts/` | `sync-deps.sh` (dependency sync) and `verify-bridge.sh` (TLS bridge symbol check) |
-| `third_party/` | QuicTLS C bridge source and host/OHOS bridge libraries |
+| `mutsumi/` | Bundled 11-module Cangjie 1.2.1 kernel (`modules/mutsumi/*`, `modules/mortis/ctl`, `modules/raana/{pal,clash}`) |
+| `core/` | Host executable `clashiccore` (IPC / `--standalone` / `mcp` subcommand) |
+| `adapter/` | Kernel path pointer and frozen manifest (`adapter/kernel.path`, `adapter/src/kernel/frozen.cj`) |
+| `third_party/quictls/` | QuicTLS C bridge source `quic_tls_bridge.c` (16 `qh_tls_*` exports) |
+| `platforms/android/` | Android client (Kotlin/Compose + `clashic_jni.c`) |
+| `platforms/windows/` | Windows client (Win32 C `main.c` + `ui.html` + `build.ps1`) |
+| `app/` | HarmonyOS client (ArkTS UI, `ClashicVpnAbility`, C/NAPI bridge) |
+| `docs/` | Architecture contracts and guides ([docs/MCP.md](docs/MCP.md), [docs/CROSS_PLATFORM_UI_CONTRACT.md](docs/CROSS_PLATFORM_UI_CONTRACT.md)) |
+| `app-cj/`, `native/` | Frozen legacy HarmonyOS Cangjie wrapper directories (excluded from mainline builds) |
 
-### Installation (Self-Signing Required)
+### Build & MCP Quick Start
 
-GitHub [Releases](https://github.com/ZEN24426/CLASHIC/releases) only distribute **`arm64-v8a` unsigned packages (`*-unsigned.hap`)** alongside `SHA256SUMS.txt` (latest: `v1.0.2`). Verify the checksum and sign the package with your own HarmonyOS developer certificate before installing.
-
-1. Verify the checksum:
-
-   ```sh
-   sha256sum -c SHA256SUMS.txt
-   ```
-
-   ```powershell
-   certutil -hashfile entry-default-unsigned.hap SHA256
-   ```
-
-2. Sign using DevEco Studio or `hap-sign-tool`:
-
-   - **DevEco Studio**: Open `app/` → `File > Project Structure > Signing Configs` to sign in and generate a debug signature, or sign the downloaded `.hap` via CLI.
-   - **hap-sign-tool** (bundled with HarmonyOS SDK):
-
-     ```sh
-     java -jar hap-sign-tool.jar sign-app \
-       -mode localSign -signAlg SHA256withECDSA \
-       -keyAlias <alias> -keyPwd <keyPwd> \
-       -keystoreFile <keystore.p12> -keystorePwd <storePwd> \
-       -appCertFile <cert.cer> -profileFile <profile.p7b> \
-       -inFile <name>-unsigned.hap -outFile <name>-signed.hap
-     ```
-
-3. Install onto a device with Developer Mode enabled:
-
-   ```sh
-   hdc install -r <name>-signed.hap
-   ```
-
-### Build & Test from Source
-
-**Prerequisites**
-
-- DevEco Studio (with HarmonyOS SDK) and Node.js
-- Prebuilt `arm64-v8a` shared libraries placed under `app/entry/libs/arm64-v8a/` (`*.so` files are git-ignored):
-  - `libclashic_core.so` (cross-compiled from `native/`)
-  - `libssl.so.4`, `libcrypto.so.4`, `libquictlsbridge.so` (QuicTLS and C bridge)
-  - Matching Cangjie runtime libraries plus `libc++.so`, `libboundscheck.so`, `libpcre2-8.so.0`
-
-**Run unit tests**
-
-```sh
-node --test app/tools/**/*.test.mjs
-```
-
-**Assemble unsigned HAP**
-
-```sh
-cd app
-hvigorw assembleHap --mode module -p product=default --no-daemon
-```
-
-Output: `app/entry/build/default/outputs/default/entry-default-unsigned.hap`.
+- **MCP server**: `clashic-core mcp --controller http://127.0.0.1:9090` — see [docs/MCP.md](docs/MCP.md) for all 11 tools and client JSON examples.
+- **Linux**: Build `libquictlsbridge.so`, export `CLASHIC_QUICTLS_RPATH=<bridge-dir>`, then run `cjpm test` / `cjpm build` in `mutsumi/`, `core/`, or `adapter/`.
+- **Android**: Cross-compile 16KB-aligned `libmutsumi.so` via `scripts/build-mutsumi-android-arm64.sh` (supports `DEPS_LIB_DIR` / `OUT_SO`), place the `.so` set into `platforms/android/app/src/main/jniLibs/arm64-v8a/`, and run `gradle :app:assembleDebug`.
+- **Windows**: Build `core/` and `quictlsbridge.dll`, then run `platforms/windows/build.ps1` (auto-detects paired OpenSSL 4/3 DLLs).
+- **HarmonyOS**: Open `app/` in DevEco Studio with prebuilt `arm64-v8a` libraries in `app/entry/libs/arm64-v8a/` and run `hvigorw assembleHap --mode module -p product=default --no-daemon`. Unsigned `.hap` packages require self-signing before `hdc install -r`.
 
 ### License & Disclaimer
 
