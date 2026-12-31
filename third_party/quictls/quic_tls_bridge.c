@@ -18,6 +18,12 @@
 #define QH_TLS_API __attribute__((visibility("default")))
 #endif
 
+#if defined(_MSC_VER)
+#define QH_TLS_THREAD_LOCAL __declspec(thread)
+#else
+#define QH_TLS_THREAD_LOCAL __thread
+#endif
+
 #define QH_TLS_MAX_BUF_BYTES ((size_t)4 * 1024 * 1024)
 
 typedef struct {
@@ -370,7 +376,7 @@ QH_TLS_API void qh_tls_free(void *handle) {
 }
 
 QH_TLS_API const char *qh_tls_last_error(void) {
-    static __thread char buf[256];
+    static QH_TLS_THREAD_LOCAL char buf[256];
     unsigned long e = ERR_get_error();
     if (e == 0) return "";
     ERR_error_string_n(e, buf, sizeof(buf));
