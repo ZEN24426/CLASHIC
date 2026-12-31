@@ -3,7 +3,7 @@
 `clashic-core mcp` 是内置于 `core/` 的零外部依赖纯仓颉 stdio MCP（Model Context Protocol）子命令。它通过标准输入/输出（JSON-RPC 2.0）为支持 MCP 的 AI 客户端提供对**本机回环** `external-controller` REST 控制面的受控观测与运维能力，不侵入 `mutsumi` 数据面核心。
 
 - **协议版本**：`2024-11-05`
-- **服务标识**：`clashic-core-mcp` `2.1.0`
+- **服务标识**：`clashic-core-mcp` `2.1.1`
 - **传输方式**：`stdio`（`stdin` 逐行接收 JSON-RPC 2.0 请求，`stdout` 仅输出合法单行 JSON-RPC 帧）
 
 ---
