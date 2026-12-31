@@ -1321,6 +1321,10 @@ private fun KernelDiagnosticsScreen(
                 }
             }
 
+            ConnectionsPanelCard(repo = repo, running = running)
+            LiveLogsPanelCard(repo = repo, running = running)
+            RuleMatchPanelCard(repo = repo, running = running)
+
             SectionCard {
                 Text("订阅翻译报告 (GET /raana/report)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(6.dp))
@@ -1687,6 +1691,327 @@ private fun StatusTile(modifier: Modifier, label: String, value: String) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun ConnectionsPanelCard(repo: ClashicCoreRepository, running: Boolean) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    var snapshot by remember { mutableStateOf<com.clashic.android.ConnectionsSnapshot?>(null) }
+
+    SectionCard {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "连接管理 (/connections)" + (snapshot?.let { " · ${it.connections.size}" } ?: ""),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            snapshot?.let { s ->
+                Text(
+                    text = "总上传 ${formatMemoryMb(s.uploadTotal)} · 总下载 ${formatMemoryMb(s.downloadTotal)} · 活跃 ${s.connections.size}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            OutlinedTextField(
+                value = filter,
+                onValueChange = { filter = it },
+                label = { Text("按域名 / IP / 规则 / 策略筛选") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val r = repo.fetchConnections()
+                            if (r.isSuccess) {
+                                snapshot = r.getOrNull()
+                                status = "已刷新"
+                            } else {
+                                status = "刷新失败: ${r.exceptionOrNull()?.message}"
+                            }
+                        }
+                    },
+                    enabled = running,
+                    modifier = Modifier.weight(1f)
+                ) { Text("刷新") }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val r = repo.closeAllConnections()
+                            status = if (r.isSuccess) "已清空全部连接" else "清空失败: ${r.exceptionOrNull()?.message}"
+                            repo.fetchConnections().onSuccess { snapshot = it }
+                        }
+                    },
+                    enabled = running,
+                    modifier = Modifier.weight(1f)
+                ) { Text("一键全清") }
+            }
+            if (status.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            val q = filter.trim().lowercase()
+            val items = snapshot?.connections.orEmpty().filter { c ->
+                q.isEmpty() ||
+                    c.host.lowercase().contains(q) ||
+                    c.destinationIp.lowercase().contains(q) ||
+                    c.rule.lowercase().contains(q) ||
+                    c.rulePayload.lowercase().contains(q) ||
+                    c.chains.any { it.lowercase().contains(q) }
+            }.take(50)
+            Spacer(Modifier.height(6.dp))
+            if (items.isEmpty()) {
+                Text(
+                    text = if (!running) "内核未运行" else "暂无匹配连接",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items.forEach { c ->
+                        val target = "${c.host.ifBlank { c.destinationIp }}:${c.destinationPort}"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(target, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = "${c.network}/${c.type} · ${c.rule}:${c.rulePayload} · ${c.chains.joinToString(" → ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        val r = repo.closeConnection(c.id)
+                                        status = if (r.isSuccess) "已断开 $target" else "断开失败: ${r.exceptionOrNull()?.message}"
+                                        repo.fetchConnections().onSuccess { snapshot = it }
+                                    }
+                                },
+                                enabled = running
+                            ) { Text("断开") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveLogsPanelCard(repo: ClashicCoreRepository, running: Boolean) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var level by remember { mutableStateOf("info") }
+    var autoRefresh by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var entries by remember { mutableStateOf<List<com.clashic.android.KernelLogEntry>>(emptyList()) }
+
+    LaunchedEffect(expanded, autoRefresh, level, running) {
+        if (expanded && autoRefresh && running) {
+            while (true) {
+                val r = repo.fetchLogs(level = level, maxLines = 50, readTimeoutMs = 1500)
+                if (r.isSuccess) {
+                    val snap = r.getOrThrow()
+                    if (snap.entries.isNotEmpty()) {
+                        entries = (entries + snap.entries).takeLast(200)
+                        status = "已拉取 ${snap.entries.size} 条"
+                    } else if (snap.windowOnly) {
+                        status = "当前窗口暂无新日志"
+                    }
+                } else {
+                    status = "拉取失败: ${r.exceptionOrNull()?.message}"
+                }
+                kotlinx.coroutines.delay(2000L)
+            }
+        }
+    }
+
+    SectionCard {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "实时日志 (/logs) · ${entries.size}",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf("debug", "info", "warning", "error").forEach { lv ->
+                    FilterChip(
+                        selected = level == lv,
+                        onClick = { level = lv },
+                        label = { Text(lv, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val r = repo.fetchLogs(level = level, maxLines = 50, readTimeoutMs = 1500)
+                            if (r.isSuccess) {
+                                val snap = r.getOrThrow()
+                                if (snap.entries.isNotEmpty()) {
+                                    entries = (entries + snap.entries).takeLast(200)
+                                    status = "已拉取 ${snap.entries.size} 条"
+                                } else {
+                                    status = "当前窗口暂无新日志"
+                                }
+                            } else {
+                                status = "拉取失败: ${r.exceptionOrNull()?.message}"
+                            }
+                        }
+                    },
+                    enabled = running
+                ) { Text("拉取") }
+                TextButton(onClick = { entries = emptyList(); status = "已清空" }) { Text("清空") }
+                Spacer(Modifier.weight(1f))
+                Text("自动", style = MaterialTheme.typography.labelSmall)
+                Switch(checked = autoRefresh, onCheckedChange = { autoRefresh = it })
+            }
+            if (status.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (entries.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    entries.takeLast(50).forEach { e ->
+                        Text(
+                            text = "[${e.level}] ${e.time} ${e.payload}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuleMatchPanelCard(repo: ClashicCoreRepository, running: Boolean) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var host by remember { mutableStateOf("") }
+    var portText by remember { mutableStateOf("443") }
+    var network by remember { mutableStateOf("tcp") }
+    var busy by remember { mutableStateOf(false) }
+    var errorText by remember { mutableStateOf("") }
+    var result by remember { mutableStateOf<com.clashic.android.RuleMatchResult?>(null) }
+
+    SectionCard {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "规则命中干跑诊断 (POST /rules/match)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
+        if (expanded) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = host,
+                onValueChange = { host = it },
+                label = { Text("域名或目标 Host") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+                    label = { Text("端口") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(selected = network == "tcp", onClick = { network = "tcp" }, label = { Text("TCP") })
+                FilterChip(selected = network == "udp", onClick = { network = "udp" }, label = { Text("UDP") })
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    val p = portText.toIntOrNull() ?: -1
+                    busy = true
+                    errorText = ""
+                    scope.launch {
+                        val r = repo.matchRule(host = host, dstPort = p, network = network)
+                        busy = false
+                        if (r.isSuccess) {
+                            result = r.getOrNull()
+                        } else {
+                            result = null
+                            errorText = r.exceptionOrNull()?.message ?: "匹配失败"
+                        }
+                    }
+                },
+                enabled = running && !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (busy) "检测中…" else "测试命中")
+            }
+            if (errorText.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(errorText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+            }
+            result?.let { m ->
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = buildString {
+                        appendLine("mode=${m.mode} · matched=${m.matched}")
+                        appendLine("rule=${m.ruleType}: ${m.rulePayload}")
+                        appendLine("adapter=${m.adapter}")
+                        append("chain=${m.chain.joinToString(" → ")}")
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
