@@ -1079,7 +1079,7 @@ func mcpToolText(payload: Any, secret: String): String {
     return mcpScrub(text, secret)
 }
 
-// ============================ 段 5：11 个工具 ============================
+// ============================ 段 5：13 个工具 ============================
 
 func callTool(name: String, args: HashMap<String, Any>, ctx: McpContext): (Any, Bool) {
     match (name) {
@@ -1094,6 +1094,8 @@ func callTool(name: String, args: HashMap<String, Any>, ctx: McpContext): (Any, 
         case "clashic_set_mode" => return toolSetMode(args, ctx)
         case "clashic_close_connections" => return toolCloseConnections(args, ctx)
         case "clashic_reload_config" => return toolReloadConfig(args, ctx)
+        case "clashic_match_rule" => return toolMatchRule(args, ctx)
+        case "clashic_group_delay_test" => return toolGroupDelayTest(args, ctx)
         case _ => return (mcpErrorObject("unknown tool: ${name}"), true)
     }
 }
@@ -1742,7 +1744,82 @@ public func mcpToolDefs(): ArrayList<Any> {
         "Gated write: requires --allow-reload AND a passing in-process config.Parse preflight before PUT /configs[?force=true].",
         pReload, mcpStrList("")))
 
+    let pMatch = HashMap<String, Any>()
+    pMatch.add("host", mcpStrProp("Target hostname (host or dst_ip is required)"))
+    pMatch.add("dst_ip", mcpStrProp("Target IP address (host or dst_ip is required)"))
+    pMatch.add("dst_port", mcpIntProp("Target port", 0, 65535, 443))
+    pMatch.add("network", mcpEnumProp("Network protocol (default tcp)", mcpStrList("tcp,udp")))
+    pMatch.add("src_ip", mcpStrProp("Optional source IP address"))
+    pMatch.add("process", mcpStrProp("Optional process name for PROCESS-NAME rules"))
+    tools.add(mcpToolDef("clashic_match_rule",
+        "Read-only dry-run POST /rules/match: returns matched rule and expanded proxy chain without dialing.",
+        pMatch, mcpStrList("")))
+
+    let pGroupDelay = HashMap<String, Any>()
+    pGroupDelay.add("name", mcpStrProp("Proxy group name"))
+    pGroupDelay.add("url", mcpStrProp("Test url, defaults to ${mcpDefaultDelayUrl}"))
+    pGroupDelay.add("timeout_ms", mcpIntProp("Delay timeout in milliseconds", 500, 30000, 5000))
+    pGroupDelay.add("expected", mcpStrProp("Optional expected HTTP status expression, e.g. 204"))
+    tools.add(mcpToolDef("clashic_group_delay_test",
+        "Read-only batch reachability probe: GET /group/{name}/delay?url=&timeout=[&expected=].",
+        pGroupDelay, mcpStrList("name")))
+
     return tools
+}
+
+// 12. clashic_match_rule：只读干跑 POST /rules/match。
+func toolMatchRule(args: HashMap<String, Any>, ctx: McpContext): (Any, Bool) {
+    let host = mcpTrimStr(mcpArgString(args, "host"))
+    let dstIp = mcpTrimStr(mcpArgString(args, "dst_ip"))
+    let srcIp = mcpTrimStr(mcpArgString(args, "src_ip"))
+    let process = mcpTrimStr(mcpArgString(args, "process"))
+    if (host == "" && dstIp == "") {
+        return (mcpErrorObject("host or dst_ip is required"), true)
+    }
+    let dstPort = mcpArgInt(args, "dst_port", 443)
+    if (dstPort < 0 || dstPort > 65535) {
+        return (mcpErrorObject("invalid dst_port: ${dstPort} (must be 0..65535)"), true)
+    }
+    var network = utils.ToLower(mcpTrimStr(mcpArgString(args, "network")))
+    if (network == "") {
+        network = "tcp"
+    }
+    if (network != "tcp" && network != "udp") {
+        return (mcpErrorObject("invalid network: ${network} (use tcp or udp)"), true)
+    }
+    let body = HashMap<String, Any>()
+    if (host != "") { body.add("host", host) }
+    if (dstIp != "") { body.add("dst_ip", dstIp) }
+    if (srcIp != "") { body.add("src_ip", srcIp) }
+    if (process != "") { body.add("process", process) }
+    body.add("dst_port", dstPort)
+    body.add("network", network)
+    let res = ctx.target.httpRequest(ctx.secret, "POST", "/rules/match", json.MarshalNoEscapeHTML(body), mcpDefaultTimeoutMs)
+    if (!res.ok()) {
+        return (mcpErrorObject("match rule failed: ${res.failText()}"), true)
+    }
+    return (mcpJsonOrText(res.body), false)
+}
+
+// 13. clashic_group_delay_test：批量测速 GET /group/{name}/delay。
+func toolGroupDelayTest(args: HashMap<String, Any>, ctx: McpContext): (Any, Bool) {
+    let name = mcpTrimStr(mcpArgString(args, "name"))
+    if (name == "") {
+        return (mcpErrorObject("missing required argument: name"), true)
+    }
+    let urlArg = mcpTrimStr(mcpArgString(args, "url"))
+    let testUrl = if (urlArg == "") { mcpDefaultDelayUrl } else { urlArg }
+    let timeoutMs = mcpClamp(mcpArgInt(args, "timeout_ms", 5000), 500, 30000)
+    let expected = mcpTrimStr(mcpArgString(args, "expected"))
+    var path = "/group/${percentEncodeSegment(name)}/delay?url=${percentEncodeQuery(testUrl)}&timeout=${timeoutMs}"
+    if (expected != "") {
+        path = "${path}&expected=${percentEncodeQuery(expected)}"
+    }
+    let res = ctx.target.httpRequest(ctx.secret, "GET", path, "", timeoutMs + 2000)
+    if (!res.ok()) {
+        return (mcpErrorObject("group delay test failed: ${res.failText()}"), true)
+    }
+    return (mcpJsonOrText(res.body), false)
 }
 
 func toolListPayload(): HashMap<String, Any> {
