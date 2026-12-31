@@ -5,21 +5,25 @@ package mortis_ctl.hub.route
 // PATCH /configs（动态树解析 configSchema）、PUT /configs（path/payload + force）、
 // POST /configs/geo。
 // 差异（[-]）：
-//   1. POST /geo [-]：updater.UpdateGeoDatabases 未移植（无 HTTP 下载客户端），
-//      返回 500 解释性错误；
+//   1. POST /geo：复用 mutsumi_core.component.resource.httpGet 原子下载并触发 GeoDB 缓存失效/重载；
 //   2. GET /configs 的 tun/tuic-server 手工构建（LC.Tun.Stack 为 enum）；
 //   3. PATCH 端口默认值取 GetPorts()（移植版 Ports 无 ss/vmess 字段，
 //      ss-config/vmess-config 默认值取 GetGeneral().Inbound）。
 
 import std.collection.ArrayList
 import std.collection.HashMap
+import std.fs
 
 import mutsumi_inbound.adapter.inbound
 import mutsumi_schema.common.json
 import mutsumi_base.common.netip
+import mutsumi_base.common.utils
 import mutsumi_core.component.dialer
+import mutsumi_core.component.geodata
+import mutsumi_core.component.mmdb
 import mutsumi_core.component.process
 import mutsumi_core.component.resolver
+import mutsumi_core.component.resource
 import mortis_ctl.config
 import mutsumi_contract.constant
 import mortis_ctl.hub.executor
@@ -850,9 +854,287 @@ func updateConfigs(w: ResponseWriter, r: Request): Unit {
 
 // ===== POST /configs/geo =====
 
-// updateGeoDatabases [-]：updater.UpdateGeoDatabases 未移植（无 HTTP 下载客户端）。
+let geoUpdateTimeout: Duration = Duration.second * 30
+
+func isAllowedGeoScheme(rawUrl: String): Bool {
+    let lower = utils.ToLower(utils.TrimSpace(rawUrl))
+    if (lower.startsWith("http://")) {
+        return lower.size > 7
+    }
+    if (lower.startsWith("https://")) {
+        return lower.size > 8
+    }
+    return false
+}
+
+func isSafeGeoTargetPath(targetPath: String): Bool {
+    if (targetPath == "") {
+        return false
+    }
+    if (targetPath.contains("..")) {
+        return false
+    }
+    let home = constant.Path.HomeDir()
+    if (home == "") {
+        return false
+    }
+    let normHome = if (home.endsWith("/")) { home } else { "${home}/" }
+    if (!targetPath.startsWith(normHome)) {
+        return false
+    }
+    return true
+}
+
+func sanitizeGeoUrlForError(rawUrl: String): String {
+    let trimmed = utils.TrimSpace(rawUrl)
+    let withoutQuery = match (trimmed.indexOf("?")) {
+        case Some(i) => trimmed[0..i]
+        case None => trimmed
+    }
+    let withoutFrag = match (withoutQuery.indexOf("#")) {
+        case Some(i) => withoutQuery[0..i]
+        case None => withoutQuery
+    }
+    return withoutFrag
+}
+
+func removeTmpFileQuietly(tmpPath: String): Unit {
+    if (tmpPath == "") {
+        return
+    }
+    try {
+        if (fs.exists(tmpPath)) {
+            fs.remove(tmpPath)
+        }
+    } catch (_: Exception) {
+        ()
+    }
+}
+
+func atomicDownloadGeoFile(name: String, urlStr: String, targetPath: String): Option<String> {
+    if (!isAllowedGeoScheme(urlStr)) {
+        return Some("${name}: unsupported url scheme")
+    }
+    if (!isSafeGeoTargetPath(targetPath)) {
+        return Some("${name}: unsafe target path")
+    }
+    let tmpPath = "${targetPath}.tmp"
+    let maxBytes = resource.DEFAULT_MAX_HTTP_RESPONSE_BYTES
+    try {
+        let resp = resource.httpGet(urlStr, HashMap<String, String>(), geoUpdateTimeout, maxBytes, "")
+        if (resp.StatusCode != 200) {
+            return Some("${name}: unexpected HTTP status ${resp.StatusCode}")
+        }
+        if (resp.Body.size == 0) {
+            return Some("${name}: empty response body")
+        }
+        if (resp.Body.size > maxBytes) {
+            return Some("${name}: response body exceeds 64 MiB limit")
+        }
+        let f = fs.File(tmpPath, fs.OpenMode.Write)
+        try {
+            f.write(resp.Body)
+            f.flush()
+        } finally {
+            f.close()
+        }
+        let written = fs.FileInfo(tmpPath)
+        if (written.size <= 0 || written.size != resp.Body.size) {
+            removeTmpFileQuietly(tmpPath)
+            return Some("${name}: incomplete temp file write")
+        }
+        fs.rename(tmpPath, to: targetPath, overwrite: true)
+        return None
+    } catch (e: Exception) {
+        removeTmpFileQuietly(tmpPath)
+        let safeUrl = sanitizeGeoUrlForError(urlStr)
+        return Some("${name} (${safeUrl}): ${e.message}")
+    }
+}
+
+func parseGeoOverrideString(tree: HashMap<String, Any>, key: String): (Bool, String, Bool) {
+    match (tree.get(key)) {
+        case None => return (false, "", true)
+        case Some(v) =>
+            if (v is json.JsonNull) {
+                return (false, "", true)
+            }
+            if (v is String) {
+                return (true, utils.TrimSpace((v as String).getOrThrow()), true)
+            }
+            return (true, "", false)
+    }
+}
+
+// updateGeoDatabases：POST /configs/geo 原子更新 Geo 数据库并热刷新内存缓存。
+// 约定：
+//   - 空请求体或 `{}`：更新当前配置的全部非空 GeoXUrl 项；
+//   - 非空 JSON 对象：支持显式覆盖/指定 mmdb / geoip(geo-ip) / geosite(geo-site) / asn；
+//   - 严格校验仅允许 http:// 或 https:// scheme，目标路径限定在 HomeDir 内且拒绝 `..`；
+//   - 全部成功返回 204 No Content；无配置项或非法参数返回 400；任一下载/写入失败返回 500 且不破坏旧文件。
 func updateGeoDatabases(w: ResponseWriter, r: Request): Unit {
-    log.Errorln("[GEO] update GEO databases is not supported in this port [-]")
-    w.WriteHeader(500)
-    renderJSON(w, r, newError("update GEO databases is not supported in this port"))
+    let general = executor.GetGeneral()
+    var mmdbUrl = utils.TrimSpace(general.GeoXUrl.Mmdb)
+    var geoIpUrl = utils.TrimSpace(general.GeoXUrl.GeoIp)
+    var geoSiteUrl = utils.TrimSpace(general.GeoXUrl.GeoSite)
+    var asnUrl = utils.TrimSpace(general.GeoXUrl.ASN)
+
+    let targets = ArrayList<(String, String, String)>()
+    var hasExplicitFilter = false
+
+    if (r.Body.size > 0) {
+        let bodyOpt = decodeJSONBody(r)
+        let tree: HashMap<String, Any> = match (bodyOpt) {
+            case Some(v) =>
+                let mv = v as HashMap<String, Any>
+                if (mv.isSome()) {
+                    mv.getOrThrow()
+                } else {
+                    w.WriteHeader(400)
+                    renderJSON(w, r, ErrBadRequest)
+                    return
+                }
+            case None =>
+                w.WriteHeader(400)
+                renderJSON(w, r, ErrBadRequest)
+                return
+        }
+        if (tree.size > 0) {
+            let (hasMmdb, valMmdb, okMmdb) = parseGeoOverrideString(tree, "mmdb")
+            let (hasGeoIp1, valGeoIp1, okGeoIp1) = parseGeoOverrideString(tree, "geoip")
+            let (hasGeoIp2, valGeoIp2, okGeoIp2) = parseGeoOverrideString(tree, "geo-ip")
+            let (hasGeoSite1, valGeoSite1, okGeoSite1) = parseGeoOverrideString(tree, "geosite")
+            let (hasGeoSite2, valGeoSite2, okGeoSite2) = parseGeoOverrideString(tree, "geo-site")
+            let (hasAsn, valAsn, okAsn) = parseGeoOverrideString(tree, "asn")
+            if (!okMmdb || !okGeoIp1 || !okGeoIp2 || !okGeoSite1 || !okGeoSite2 || !okAsn) {
+                w.WriteHeader(400)
+                renderJSON(w, r, newError("geo database URL override must be a string"))
+                return
+            }
+            if (hasMmdb) {
+                hasExplicitFilter = true
+                mmdbUrl = valMmdb
+                if (mmdbUrl != "") {
+                    targets.add(("mmdb", mmdbUrl, constant.Path.MMDB()))
+                }
+            }
+            if (hasGeoIp1 || hasGeoIp2) {
+                hasExplicitFilter = true
+                geoIpUrl = if (hasGeoIp1) { valGeoIp1 } else { valGeoIp2 }
+                if (geoIpUrl != "") {
+                    targets.add(("geoip", geoIpUrl, constant.Path.GeoIP()))
+                }
+            }
+            if (hasGeoSite1 || hasGeoSite2) {
+                hasExplicitFilter = true
+                geoSiteUrl = if (hasGeoSite1) { valGeoSite1 } else { valGeoSite2 }
+                if (geoSiteUrl != "") {
+                    targets.add(("geosite", geoSiteUrl, constant.Path.GeoSite()))
+                }
+            }
+            if (hasAsn) {
+                hasExplicitFilter = true
+                asnUrl = valAsn
+                if (asnUrl != "") {
+                    targets.add(("asn", asnUrl, constant.Path.ASN()))
+                }
+            }
+        }
+    }
+
+    if (!hasExplicitFilter) {
+        if (mmdbUrl != "") {
+            targets.add(("mmdb", mmdbUrl, constant.Path.MMDB()))
+        }
+        if (geoIpUrl != "") {
+            targets.add(("geoip", geoIpUrl, constant.Path.GeoIP()))
+        }
+        if (geoSiteUrl != "") {
+            targets.add(("geosite", geoSiteUrl, constant.Path.GeoSite()))
+        }
+        if (asnUrl != "") {
+            targets.add(("asn", asnUrl, constant.Path.ASN()))
+        }
+    }
+
+    if (targets.size == 0) {
+        w.WriteHeader(400)
+        renderJSON(w, r, newError("no geo database URLs configured"))
+        return
+    }
+
+    for ((name, urlStr, targetPath) in targets) {
+        if (!isAllowedGeoScheme(urlStr)) {
+            w.WriteHeader(400)
+            renderJSON(w, r, newError("${name}: only http:// and https:// URLs are allowed"))
+            return
+        }
+        if (!isSafeGeoTargetPath(targetPath)) {
+            w.WriteHeader(400)
+            renderJSON(w, r, newError("${name}: target path is outside home dir or unsafe"))
+            return
+        }
+    }
+
+    let errors = ArrayList<String>()
+    var updatedMmdb = false
+    var updatedGeoIp = false
+    var updatedGeoSite = false
+    var updatedAsn = false
+
+    for ((name, urlStr, targetPath) in targets) {
+        match (atomicDownloadGeoFile(name, urlStr, targetPath)) {
+            case Some(errMsg) =>
+                log.Warnln("[GEO] update failed: ${errMsg}")
+                errors.add(errMsg)
+            case None =>
+                log.Infoln("[GEO] updated ${name} -> ${targetPath}")
+                if (name == "mmdb") {
+                    updatedMmdb = true
+                } else if (name == "geoip") {
+                    updatedGeoIp = true
+                } else if (name == "geosite") {
+                    updatedGeoSite = true
+                } else if (name == "asn") {
+                    updatedAsn = true
+                }
+        }
+    }
+
+    if (errors.size > 0) {
+        w.WriteHeader(500)
+        renderJSON(w, r, newError("update GEO databases failed: ${String.join(errors.toArray(), delimiter: "; ")}"))
+        return
+    }
+
+    if (updatedMmdb) {
+        mmdb.ReloadIP()
+    }
+    if (updatedGeoIp) {
+        geodata.ClearGeoIPCache()
+    }
+    if (updatedGeoSite) {
+        geodata.ClearGeoSiteCache()
+    }
+    if (updatedAsn) {
+        mmdb.ReloadASN()
+    }
+    renderNoContent(w, r)
+}
+
+// Public test/hub hooks (avoids std.unittest.testmacro.Tag vs json.Tag macro collision inside hub.route package).
+public func HandleGeoUpdate(w: ResponseWriter, r: Request): Unit {
+    updateGeoDatabases(w, r)
+}
+
+public func IsSafeGeoTargetPath(targetPath: String): Bool {
+    return isSafeGeoTargetPath(targetPath)
+}
+
+public func HandleRuleMatch(w: ResponseWriter, r: Request): Unit {
+    matchRule(w, r)
+}
+
+public func ResolveRuleMatchChain(startAdapter: String): ArrayList<String> {
+    return resolveProxyChain(startAdapter)
 }

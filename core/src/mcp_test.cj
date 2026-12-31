@@ -443,6 +443,40 @@ func tCallText(tool: String, argsJson: String, ctx: McpContext): (String, Bool) 
         @Assert(isErr, true)
         @Assert(text.contains("unknown tool: clashic_no_such_tool"), true)
     }
+
+    @TestCase func testMatchRuleParamValidation() {
+        let ctx = tCtx(false)
+
+        let (t1, e1) = tCallText("clashic_match_rule", "{}", ctx)
+        @Assert(e1, true)
+        @Assert(t1.contains("host or dst_ip is required"), true)
+
+        let (t2, e2) = tCallText("clashic_match_rule", "{\"host\":\"example.com\",\"network\":\"icmp\"}", ctx)
+        @Assert(e2, true)
+        @Assert(t2.contains("invalid network"), true)
+
+        let (t3, e3) = tCallText("clashic_match_rule", "{\"host\":\"example.com\",\"dst_port\":70000}", ctx)
+        @Assert(e3, true)
+        @Assert(t3.contains("invalid dst_port"), true)
+
+        let (t4, e4) = tCallText("clashic_match_rule", "{\"host\":\"example.com\",\"dst_port\":-1}", ctx)
+        @Assert(e4, true)
+        @Assert(t4.contains("invalid dst_port"), true)
+    }
+
+    @TestCase func testGroupDelayTestParamValidationAndEncoding() {
+        let ctx = tCtx(false)
+
+        let (t1, e1) = tCallText("clashic_group_delay_test", "{}", ctx)
+        @Assert(e1, true)
+        @Assert(t1.contains("missing required argument: name"), true)
+
+        let (t2, e2) = tCallText("clashic_group_delay_test", "{\"name\":\"   \"}", ctx)
+        @Assert(e2, true)
+        @Assert(t2.contains("missing required argument: name"), true)
+
+        @Assert(percentEncodeSegment("香港节点"), "%E9%A6%99%E6%B8%AF%E8%8A%82%E7%82%B9")
+    }
 }
 
 func tJsonString(s: String): String {
