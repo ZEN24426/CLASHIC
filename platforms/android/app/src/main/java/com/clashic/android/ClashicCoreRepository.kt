@@ -908,8 +908,11 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
         val xhttpCap = if (o.has("xhttp") && !o.isNull("xhttp")) {
             o.optBoolean("xhttp", false)
         } else null
+        val verStr = o.optString("version", "2.0.0").ifBlank { "2.0.0" }
+        val hostVerStr = o.optString("host_version", "").ifBlank { verStr }
         return KernelVersionInfo(
-            version = o.optString("version", "2.0.0").ifBlank { "2.0.0" },
+            version = verStr,
+            hostVersion = hostVerStr,
             meta = o.optBoolean("meta", false),
             mutsumi = comps?.optString("mutsumi", "").orEmpty(),
             mortis = comps?.optString("mortis", "").orEmpty(),
@@ -1202,4 +1205,260 @@ class ClashicCoreRepository private constructor(private val appCtx: Context) {
             HttpResult(-1, null, "${e.javaClass.simpleName}: ${e.message}")
         }
     }
+
+    private fun httpDeleteDetailed(path: String): HttpResult {
+        val url = apiUrl(path)
+        return try {
+            val c = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "DELETE"
+                connectTimeout = 2500
+                readTimeout = 4000
+                applyAuthHeader(this)
+            }
+            val code = c.responseCode
+            if (code in 200..299) {
+                HttpResult(code, runCatching { c.inputStream.bufferedReader().use { it.readText() } }.getOrNull(), "")
+            } else {
+                val errBody = runCatching { c.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty().take(160)
+                HttpResult(code, null, "HTTP $code${if (errBody.isNotEmpty()) " $errBody" else ""}")
+            }
+        } catch (e: Throwable) {
+            HttpResult(-1, null, "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    suspend fun testGroupDelay(
+        groupName: String,
+        url: String = "https://www.gstatic.com/generate_204",
+        timeoutMs: Int = 5000
+    ): Result<Map<String, Int>> = withContext(Dispatchers.IO) {
+        val encName = URLEncoder.encode(groupName, "UTF-8").replace("+", "%20")
+        val encUrl = URLEncoder.encode(url, "UTF-8")
+        val res = httpGetDetailed("/group/$encName/delay?url=$encUrl&timeout=$timeoutMs")
+        if (res.code !in 200..299 || res.body == null) {
+            return@withContext Result.failure(IllegalStateException(res.error.ifBlank { "HTTP ${res.code}" }))
+        }
+        runCatching {
+            val obj = JSONObject(res.body)
+            val map = LinkedHashMap<String, Int>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optInt(k, -1)
+                if (v > 0) map[k] = v
+            }
+            if (map.isNotEmpty()) {
+                nodeDelays.value = nodeDelays.value + map
+                testGeneration.value = testGeneration.value + 1
+            }
+            map.toMap()
+        }
+    }
+
+    suspend fun fetchConnections(): Result<ConnectionsSnapshot> = withContext(Dispatchers.IO) {
+        val res = httpGetDetailed("/connections")
+        if (res.code !in 200..299 || res.body == null) {
+            return@withContext Result.failure(IllegalStateException(res.error.ifBlank { "HTTP ${res.code}" }))
+        }
+        runCatching {
+            val root = JSONObject(res.body)
+            val list = mutableListOf<ConnectionItem>()
+            val arr = root.optJSONArray("connections")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val md = o.optJSONObject("metadata")
+                    val chains = mutableListOf<String>()
+                    val cArr = o.optJSONArray("chains")
+                    if (cArr != null) {
+                        for (j in 0 until cArr.length()) {
+                            chains.add(cArr.optString(j, ""))
+                        }
+                    }
+                    list.add(
+                        ConnectionItem(
+                            id = o.optString("id", ""),
+                            host = md?.optString("host", "").orEmpty(),
+                            destinationIp = md?.optString("destinationIP", "").orEmpty(),
+                            destinationPort = md?.optString("destinationPort", "").orEmpty(),
+                            network = md?.optString("network", "").orEmpty(),
+                            type = md?.optString("type", "").orEmpty(),
+                            chains = chains,
+                            rule = o.optString("rule", ""),
+                            rulePayload = o.optString("rulePayload", ""),
+                            upload = o.optLong("upload", 0L),
+                            download = o.optLong("download", 0L),
+                            start = o.optString("start", "")
+                        )
+                    )
+                }
+            }
+            ConnectionsSnapshot(
+                downloadTotal = root.optLong("downloadTotal", 0L),
+                uploadTotal = root.optLong("uploadTotal", 0L),
+                connections = list
+            )
+        }
+    }
+
+    suspend fun closeConnection(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val enc = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+        val res = httpDeleteDetailed("/connections/$enc")
+        if (res.code in 200..299) Result.success(Unit)
+        else Result.failure(IllegalStateException(res.error.ifBlank { "HTTP ${res.code}" }))
+    }
+
+    suspend fun closeAllConnections(): Result<Unit> = withContext(Dispatchers.IO) {
+        val res = httpDeleteDetailed("/connections")
+        if (res.code in 200..299) Result.success(Unit)
+        else Result.failure(IllegalStateException(res.error.ifBlank { "HTTP ${res.code}" }))
+    }
+
+    suspend fun fetchLogs(
+        level: String = "info",
+        maxLines: Int = 100,
+        readTimeoutMs: Int = 1500
+    ): Result<LogsSnapshot> = withContext(Dispatchers.IO) {
+        val cappedLines = maxLines.coerceIn(1, 500)
+        val encLevel = URLEncoder.encode(level, "UTF-8")
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(apiUrl("/logs?level=$encLevel&format=structured")).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2500
+                readTimeout = readTimeoutMs.coerceIn(300, 10000)
+                applyAuthHeader(this)
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty().take(160)
+                return@withContext Result.failure(IllegalStateException("HTTP $code${if (errBody.isNotEmpty()) " $errBody" else ""}"))
+            }
+            val entries = mutableListOf<KernelLogEntry>()
+            val deadline = System.currentTimeMillis() + readTimeoutMs.coerceIn(300, 10000)
+            try {
+                conn.inputStream.bufferedReader().use { reader ->
+                    while (entries.size < cappedLines && System.currentTimeMillis() < deadline) {
+                        val line = reader.readLine() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty()) continue
+                        runCatching {
+                            val o = JSONObject(trimmed)
+                            entries.add(
+                                KernelLogEntry(
+                                    level = o.optString("type", level),
+                                    payload = o.optString("payload", ""),
+                                    time = o.optString("time", "")
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (_: java.net.SocketTimeoutException) {
+                // Empty or quiet window after HTTP 200 headers is valid.
+            }
+            Result.success(LogsSnapshot(entries = entries, windowOnly = true))
+        } catch (e: Throwable) {
+            Result.failure(e)
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    suspend fun matchRule(
+        host: String,
+        dstIp: String = "",
+        dstPort: Int = 443,
+        network: String = "tcp"
+    ): Result<RuleMatchResult> = withContext(Dispatchers.IO) {
+        val h = host.trim()
+        val ip = dstIp.trim()
+        val net = network.trim().lowercase()
+        if (h.isEmpty() && ip.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("host 或 dst_ip 至少填一个"))
+        }
+        if (net != "tcp" && net != "udp") {
+            return@withContext Result.failure(IllegalArgumentException("network 仅支持 tcp 或 udp"))
+        }
+        if (dstPort !in 0..65535) {
+            return@withContext Result.failure(IllegalArgumentException("dst_port 须在 0..65535"))
+        }
+        val body = JSONObject().apply {
+            if (h.isNotEmpty()) put("host", h)
+            if (ip.isNotEmpty()) put("dst_ip", ip)
+            put("dst_port", dstPort)
+            put("network", net)
+        }.toString()
+        val res = httpRequestDetailed("POST", "/rules/match", body)
+        if (res.code !in 200..299 || res.body == null) {
+            return@withContext Result.failure(IllegalStateException(res.error.ifBlank { "HTTP ${res.code}" }))
+        }
+        runCatching {
+            val o = JSONObject(res.body)
+            val chain = mutableListOf<String>()
+            val cArr = o.optJSONArray("chain")
+            if (cArr != null) {
+                for (i in 0 until cArr.length()) {
+                    chain.add(cArr.optString(i, ""))
+                }
+            }
+            RuleMatchResult(
+                mode = o.optString("mode", ""),
+                matched = o.optBoolean("matched", false),
+                ruleType = o.optString("rule_type", ""),
+                rulePayload = o.optString("rule_payload", ""),
+                adapter = o.optString("adapter", ""),
+                chain = chain
+            )
+        }
+    }
+
+    suspend fun updateGeoDatabases(): Result<Unit> = withContext(Dispatchers.IO) {
+        val res = httpRequestDetailed("POST", "/configs/geo", "{}")
+        if (res.code in 200..299) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalStateException(res.error.ifBlank { "HTTP ${res.code}" }))
+        }
+    }
 }
+
+data class ConnectionItem(
+    val id: String,
+    val host: String,
+    val destinationIp: String,
+    val destinationPort: String,
+    val network: String,
+    val type: String,
+    val chains: List<String>,
+    val rule: String,
+    val rulePayload: String,
+    val upload: Long,
+    val download: Long,
+    val start: String
+)
+
+data class ConnectionsSnapshot(
+    val downloadTotal: Long,
+    val uploadTotal: Long,
+    val connections: List<ConnectionItem>
+)
+
+data class KernelLogEntry(
+    val level: String,
+    val payload: String,
+    val time: String
+)
+
+data class LogsSnapshot(
+    val entries: List<KernelLogEntry>,
+    val windowOnly: Boolean
+)
+
+data class RuleMatchResult(
+    val mode: String,
+    val matched: Boolean,
+    val ruleType: String,
+    val rulePayload: String,
+    val adapter: String,
+    val chain: List<String>
+)
