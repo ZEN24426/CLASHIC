@@ -2,6 +2,16 @@
 
 本文件记录 CLASHIC 的主要版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 
+## [2.1.1] - 2026-12-31
+
+### Fixed (Windows / MSVC)
+
+- 修复 `third_party/quictls/quic_tls_bridge.c` 中 GCC 专属 `__thread` 在 MSVC `/WX` 下报错（`C4431` / `C2143`）的问题，引入跨平台 `QH_TLS_THREAD_LOCAL` 宏（MSVC 使用 `__declspec(thread)`，GCC/Clang 保持 `__thread`）。
+
+### Verified (Windows x64)
+
+- 在 Windows 11 x64（MSVC 17.14.47 + OpenSSL 4.1.1 Dev + Cangjie 1.2.1）完成 `quictlsbridge.dll`（0 告警、16 符号 ABI）、`clashic-core.exe`（`memory_windows.cj` 0 告警）与 `clashic.exe`（0 告警）全链路编译及活体冒烟（`/version`、流式 `/memory` 原生 Win32 内存遥测、`/rules/match` 与 `mcp initialize` 全通）。
+
 ## [2.1.0] - 2026-12-31
 
 ### 控制面与内核（`mortis/ctl` / `mutsumi`）
