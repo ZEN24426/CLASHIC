@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quic-tls-bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev
+      - name: Compile libquictlsbridge.so (-Werror) and verify 16 symbols
+        run: |
+          gcc -O2 -fPIC -shared -Wall -Wextra -Werror \
+            third_party/quictls/quic_tls_bridge.c \
+            -o /tmp/libquictlsbridge.so \
+            -lssl -lcrypto
+          SYMS=$(nm -D --defined-only /tmp/libquictlsbridge.so | grep " qh_tls_" || true)
+          echo "$SYMS"
+          COUNT=$(printf "%s\n" "$SYMS" | grep -c " qh_tls_" || true)
+          echo "Exported qh_tls_* count: $COUNT"
+          test "$COUNT" -eq 16
+          printf "%s\n" "$SYMS" | grep -q " qh_tls_new_client_with_ca$"
+
+  ohos-control-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run HarmonyOS control-client unit tests
+        run: node --test app/tools/control-client/clashic-control-client.test.mjs
+      - name: Strict TypeScript check
+        run: >-
+          npx --yes --package=typescript@5 tsc --noEmit --strict
+          --target ES2022 --module ESNext --moduleResolution bundler
+          --allowImportingTsExtensions
+          app/entry/src/main/ets/ClashicControlClient.ts
+          app/entry/src/main/ets/control/types.ts
+
+  windows-ui-syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate inline script syntax in platforms/windows/ui.html
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const vm = require('node:vm');
+            const html = fs.readFileSync('platforms/windows/ui.html', 'utf8');
+            const re = /<script(?![^>]*\\bsrc\\s*=)[^>]*>([\\s\\S]*?)<\\/script>/gi;
+            let m;
+            let count = 0;
+            while ((m = re.exec(html)) !== null) {
+              count += 1;
+              new vm.Script(m[1], { filename: 'platforms/windows/ui.html' });
+            }
+            if (count < 1) {
+              throw new Error('No inline <script> blocks found in platforms/windows/ui.html');
+            }
+            console.log('Validated inline <script> blocks:', count);
+          "
+
+  repo-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Ensure no tracked binary artifacts
+        run: |
+          BINS=$(git ls-files | grep -iE "\.(so|dll|apk|hap|exe|dylib|a|lib)$" || true)
+          if [ -n "$BINS" ]; then
+            echo "ERROR: tracked binary artifacts detected:"
+            echo "$BINS"
+            exit 1
+          fi
+          echo "Tracked binary check: 0 violations"
+      - name: Ensure no personal absolute paths in added lines
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="${{ github.event.pull_request.base.sha }}..HEAD"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            RANGE="${{ github.event.before }}..HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RANGE="HEAD~1..HEAD"
+          else
+            echo "No commit range available; skipping diff check."
+            exit 0
+          fi
+          HITS=$(git diff -U0 "$RANGE" -- . ':!.github/workflows/ci.yml' | grep -E '^\+[^+]' | grep -E '([CD]:[/\\]dev[/\\]|/home/(zen|antigravity)/)' || true)
+          if [ -n "$HITS" ]; then
+            echo "ERROR: personal absolute path found in added lines:"
+            echo "$HITS"
+            exit 1
+          fi
+          echo "Personal absolute path check ($RANGE): 0 violations"
