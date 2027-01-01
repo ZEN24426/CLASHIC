@@ -3,45 +3,87 @@ package mutsumi_core.component.geodata
 // 对齐 mihomo component/geodata/utils.go：geoMode/geoLoaderName/geoSiteMatcher
 // 全局态、Verify、LoadGeoSiteMatcher/LoadGeoIPMatcher（双层 singleflight）与缓存清理。
 
+import std.sync.{Mutex, AtomicBool, AtomicInt64}
+
 import mutsumi_base.common.singleflight.Group
 import mutsumi_base.common.utils.{ToLower, TrimSpace}
 import mutsumi_core.component.geodata.router
 import mutsumi_contract.constant
 import mutsumi_log.log.{Infoln, Warnln}
 
-private var geoMode: Bool = false
+private let geoMode: AtomicBool = AtomicBool(false)
+private let geoParamMutex: Mutex = Mutex()
 private var geoLoaderName: String = "memconservative"
 private var geoSiteMatcher: String = "succinct"
+private let geoSiteGeneration: AtomicInt64 = AtomicInt64(0)
+private let geoIPGeneration: AtomicInt64 = AtomicInt64(0)
 
 public func GeodataMode(): Bool {
-    return geoMode
+    return geoMode.load()
+}
+
+public func GeoSiteGeneration(): Int64 {
+    return geoSiteGeneration.load()
+}
+
+public func GeoIPGeneration(): Int64 {
+    return geoIPGeneration.load()
 }
 
 public func LoaderName(): String {
-    return geoLoaderName
+    geoParamMutex.lock()
+    try {
+        return geoLoaderName
+    } finally {
+        geoParamMutex.unlock()
+    }
 }
 
 public func SiteMatcherName(): String {
-    return geoSiteMatcher
+    geoParamMutex.lock()
+    try {
+        return geoSiteMatcher
+    } finally {
+        geoParamMutex.unlock()
+    }
 }
 
 public func SetGeodataMode(newGeodataMode: Bool): Unit {
-    geoMode = newGeodataMode
+    geoMode.store(newGeodataMode)
 }
 
 public func SetLoader(newLoader: String): Unit {
-    if (newLoader == "memc") {
-        geoLoaderName = "memconservative"
-        return
+    let normalized = if (newLoader == "memc") { "memconservative" } else { newLoader }
+    var changed = false
+    geoParamMutex.lock()
+    try {
+        if (geoLoaderName != normalized) {
+            geoLoaderName = normalized
+            changed = true
+        }
+    } finally {
+        geoParamMutex.unlock()
     }
-    geoLoaderName = newLoader
+    if (changed) {
+        ClearGeoIPCache()
+        ClearGeoSiteCache()
+    }
 }
 
 public func SetSiteMatcher(newMatcher: String): Unit {
-    if (newMatcher == "mph" || newMatcher == "hybrid") {
-        geoSiteMatcher = "mph"
-    } else {
-        geoSiteMatcher = "succinct"
+    let normalized = if (newMatcher == "mph" || newMatcher == "hybrid") { "mph" } else { "succinct" }
+    var changed = false
+    geoParamMutex.lock()
+    try {
+        if (geoSiteMatcher != normalized) {
+            geoSiteMatcher = normalized
+            changed = true
+        }
+    } finally {
+        geoParamMutex.unlock()
+    }
+    if (changed) {
+        ClearGeoSiteCache()
     }
 }
 
@@ -110,10 +152,12 @@ public func LoadGeoSiteMatcher(countryCode: String): (Option<router.DomainMatche
         listName
     }
     let rawCC = cc // 闭包中转（不可捕获 var）
+    let loaderName = LoaderName()
+    let siteMatcherImpl = SiteMatcherName()
     let (matcherOpt, err, shared) = loadGeoSiteMatcherSF.Do(matcherName, { =>
         Infoln("Load GeoSite rule: ${matcherName}")
         let (domainsOpt, lerr, lshared) = loadGeoSiteMatcherListSF.Do(listName, { =>
-            let (loaderOpt, gerr) = GetGeoDataLoader(geoLoaderName)
+            let (loaderOpt, gerr) = GetGeoDataLoader(loaderName)
             if (gerr.isSome()) {
                 return (Array<router.Domain>(0, { _ => router.Domain() }), gerr)
             }
@@ -146,7 +190,7 @@ public func LoadGeoSiteMatcher(countryCode: String): (Option<router.DomainMatche
             }
             domains = Array<router.Domain>(n, { i => filteredDomains[i] })
         }
-        if (geoSiteMatcher == "mph") {
+        if (siteMatcherImpl == "mph") {
             let (m, err) = router.NewMphMatcherGroup(domains)
             if (err.isSome()) {
                 return (router.NewEmptyDomainMatcher(), err)
@@ -186,9 +230,10 @@ public func LoadGeoIPMatcher(country: String): (Option<router.IPMatcher>, Option
     }
     c = ToLower(c)
     let key = c // 闭包捕获中转（不可捕获 var）
+    let loaderName = LoaderName()
     let (matcherOpt, err, shared) = loadGeoIPMatcherSF.Do(key, { =>
         Infoln("Load GeoIP rule: ${key}")
-        let (loaderOpt, gerr) = GetGeoDataLoader(geoLoaderName)
+        let (loaderOpt, gerr) = GetGeoDataLoader(loaderName)
         if (gerr.isSome()) {
             return (router.NewEmptyIPMatcher(), gerr)
         }
@@ -220,9 +265,11 @@ public func LoadGeoIPMatcher(country: String): (Option<router.IPMatcher>, Option
 public func ClearGeoSiteCache(): Unit {
     loadGeoSiteMatcherListSF.Reset()
     loadGeoSiteMatcherSF.Reset()
+    geoSiteGeneration.fetchAdd(1)
 }
 
 // ClearGeoIPCache 对齐 utils.go ClearGeoIPCache。
 public func ClearGeoIPCache(): Unit {
     loadGeoIPMatcherSF.Reset()
+    geoIPGeneration.fetchAdd(1)
 }

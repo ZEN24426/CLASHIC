@@ -462,13 +462,7 @@ public class QuicServerConn {
 
     // 在途未确认字节（含各 space），与 client.inflightBytes 同口径。
     private func inflightBytes(): Int64 {
-        var total: Int64 = 0
-        for (space in spaces) {
-            for ((_, sp) in space.sent) {
-                total += sp.size
-            }
-        }
-        return total
+        return spaces[0].sentBytes + spaces[1].sentBytes + spaces[2].sentBytes
     }
 
     init(listener: QuicServerListener, options: QuicServerOptions, remote: IPSocketAddress,
@@ -1071,9 +1065,9 @@ public class QuicServerConn {
             if (eliciting) {
                 if (level == 2) {
                     // 1-RTT 重传走 sentRefs/流级队列，不保留包载荷；frames 指向复用缓冲。
-                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, true))
+                    space.TrackSent(pn, SentPacket(pn, NowUs(), true, plen, true))
                 } else {
-                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, frames))
+                    space.TrackSent(pn, SentPacket(pn, NowUs(), true, plen, frames))
                 }
                 inflight += plen
                 if (level == 2 && refs.size > 0) {
@@ -1242,7 +1236,7 @@ public class QuicServerConn {
             if (let Some(sp) <- spaces[2].sent.get(pn)) {
                 sp.declaredLost = true
             }
-            let _ = spaces[2].sent.remove(pn)
+            let _ = spaces[2].RemoveSent(pn)
             if (let Some(rs) <- sentRefs.remove(pn)) {
                 for (ref in rs) {
                     if (let Some(st) <- streams.get(ref.id)) {

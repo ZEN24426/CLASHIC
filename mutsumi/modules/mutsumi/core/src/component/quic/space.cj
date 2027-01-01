@@ -58,8 +58,29 @@ public class PacketNumberSpace {
     public var ackRanges: ArrayList<AckRange> = ArrayList<AckRange>()
     public var ackElicitingPending: Bool = false
     public var sent: HashMap<Int64, SentPacket> = HashMap<Int64, SentPacket>()
+    // sent 中包的字节总和增量维护，inflightBytes() 由 O(在途包数) 降为 O(1)。
+    public var sentBytes: Int64 = 0
 
     public init() {
+    }
+
+    public func TrackSent(pn: Int64, sp: SentPacket): Unit {
+        if (let Some(old) <- sent.get(pn)) {
+            sentBytes -= old.size
+        }
+        sent.add(pn, sp)
+        sentBytes += sp.size
+    }
+
+    public func RemoveSent(pn: Int64): Option<SentPacket> {
+        if (let Some(sp) <- sent.remove(pn)) {
+            sentBytes -= sp.size
+            if (sentBytes < 0) {
+                sentBytes = 0
+            }
+            return Some(sp)
+        }
+        return None
     }
 
     public func NextPacketNumber(): Int64 {
@@ -141,10 +162,13 @@ public class PacketNumberSpace {
             }
         }
         for (pn in hit) {
-            if (let Some(sp) <- sent.remove(pn)) {
+            if (let Some(sp) <- RemoveSent(pn)) {
                 if (sp.ackEliciting) {
                     ackElicitingPending = sent.size > 0
                 }
+                // 确认即断开强引用，避免业务流引用旧帧数组的时间超过在途窗口。
+                sp.payload = NoPayloadBytes
+                sp.hasPayload = false
             }
         }
         for (r in ranges) {
@@ -237,7 +261,10 @@ public class PacketNumberSpace {
             }
         }
         for (pn in expired) {
-            let _ = sent.remove(pn)
+            if (let Some(sp) <- RemoveSent(pn)) {
+                sp.payload = NoPayloadBytes
+                sp.hasPayload = false
+            }
         }
         return out
     }

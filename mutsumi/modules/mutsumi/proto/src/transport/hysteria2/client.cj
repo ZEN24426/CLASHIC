@@ -36,9 +36,9 @@ public class Hysteria2Options {
 public class Hysteria2TCPConn {
     private let client: Hysteria2Client
     private let streamId: Int64
-    private var buffer: ByteQueue = ByteQueue()
+    var buffer: ByteQueue = ByteQueue()
     private let readBuf: Array<Byte> = Array<Byte>(65536, repeat: 0)
-    private var responseParsed: Bool = false
+    var responseParsed: Bool = false
     private var fin: Bool = false
     private let lock: Mutex = Mutex()
     private let writeMux: Mutex = Mutex()
@@ -152,6 +152,78 @@ public class Hysteria2TCPConn {
             client.WaitRecv(Duration.millisecond * 2)
         }
         return Some(Array<Byte>(0, repeat: 0))
+    }
+
+    // 直接把流字节读入调用方缓冲，不再经共享 readBuf 中转也不在堆上新分配 out 数组。
+    // 返回值 >0 为读到的字节数，0 表示 EOF/关闭/空缓冲且已关闭；不暴露 readBuf 别名。
+    public func ReadInto(dst: Array<Byte>, offset: Int64, length: Int64): Int64 {
+        if (length <= 0 || offset < 0 || offset + length > Int64(dst.size)) {
+            return 0
+        }
+        while (true) {
+            lock.lock()
+            try {
+                if (closed) {
+                    if (responseParsed && buffer.Size() > 0) {
+                        return buffer.ReadInto(dst, offset, length)
+                    }
+                    return 0
+                }
+                if (responseParsed && buffer.Size() > 0) {
+                    return buffer.ReadInto(dst, offset, length)
+                }
+                if (responseParsed && buffer.Size() == 0) {
+                    if (let Some(q) <- client.TryQuic()) {
+                        if (let Some(n) <- q.ReadStreamInto(streamId, dst, offset, length)) {
+                            if (n > 0) {
+                                return n
+                            }
+                            fin = true
+                        }
+                    }
+                } else {
+                    fillLocked()
+                    if (!responseParsed && buffer.Size() > 0) {
+                        let flat = buffer.ReadAll()
+                        if (let Some(parsed) <- parseResponsePrefix(flat)) {
+                            let (ok, msg, payload) = parsed
+                            if (!ok) {
+                                client.setError("tcp request rejected: ${msg}")
+                                closed = true
+                                return 0
+                            }
+                            buffer.Add(payload)
+                            responseParsed = true
+                        } else {
+                            buffer.Add(flat)
+                        }
+                    }
+                    if (responseParsed && buffer.Size() > 0) {
+                        return buffer.ReadInto(dst, offset, length)
+                    }
+                }
+                if (fin) {
+                    if (responseParsed && buffer.Size() > 0) {
+                        return buffer.ReadInto(dst, offset, length)
+                    }
+                    return 0
+                }
+                match (client.TryQuic()) {
+                    case Some(q) =>
+                        if (q.IsClosed()) {
+                            fin = true
+                            return 0
+                        }
+                    case None =>
+                        fin = true
+                        return 0
+                }
+            } finally {
+                lock.unlock()
+            }
+            client.WaitRecv(Duration.millisecond * 2)
+        }
+        return 0
     }
 
     public func Write(data: Array<Byte>): Bool {

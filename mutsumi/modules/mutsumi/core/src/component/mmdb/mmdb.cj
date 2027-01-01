@@ -1,26 +1,31 @@
 package mutsumi_core.component.mmdb
 
 // 对齐 mihomo component/mmdb/mmdb.go：LoadFromBytes/Verify/IPInstance/ASNInstance/
-// ReloadIP/ReloadASN（sync.Once 实例管理）。
-// 差异：Go 加载失败 log.Fatalln 退出进程；Cangjie 侧改为抛异常
-// （Once 已置位，后续 Instance 调用将持续抛错，等效"进程内不可用"）。
+// ReloadIP/ReloadASN。与 Go sync.Once 的差异：首次加载抛异常不毒化后续重试，
+// 且 Reload 与懒加载在同一互斥锁内完成，消除 Reset 解锁后才清空引用的并发窗口；
+// Reload 只失效不立即解析文件，下次访问时懒加载（热更新接口写入假字节时不会同步抛错）。
 
 import std.fs
+import std.sync.Mutex
 
-import mutsumi_base.common.once.{Once, Reset}
 import mutsumi_contract.constant
 import mutsumi_log.log.Infoln
 
-let ipOnce = Once()
-let asnOnce = Once()
+private let ipLoadMutex: Mutex = Mutex()
+private let asnLoadMutex: Mutex = Mutex()
 var ipReaderRef: Option<IPReader> = None
 var asnReaderRef: Option<ASNReader> = None
 
-// LoadFromBytes 从字节加载 GeoIP 库（与 IPInstance 共用 Once）。
+// LoadFromBytes 从字节加载 GeoIP 库（仅在尚未加载时生效，与旧 Once 首次生效语义一致）。
 public func LoadFromBytes(buffer: Array<UInt8>): Unit {
-    ipOnce.Do {
-        let reader = MmdbReader.FromBytes(buffer)
-        ipReaderRef = Some(NewIPReader(reader))
+    ipLoadMutex.lock()
+    try {
+        if (ipReaderRef.isNone()) {
+            let reader = MmdbReader.FromBytes(buffer)
+            ipReaderRef = Some(NewIPReader(reader))
+        }
+    } finally {
+        ipLoadMutex.unlock()
     }
 }
 
@@ -38,44 +43,58 @@ public func Verify(path: String): Bool {
     }
 }
 
-// IPInstance 返回 GeoIP 库单例（首次调用按 C.Path.MMDB() 加载）。
+// IPInstance 返回 GeoIP 库单例（首次调用按 C.Path.MMDB() 懒加载并缓存 reader）。
 public func IPInstance(): IPReader {
-    ipOnce.Do {
+    ipLoadMutex.lock()
+    try {
+        if (let Some(r) <- ipReaderRef) {
+            return r
+        }
         let mmdbPath = constant.Path.MMDB()
         Infoln("Load MMDB file: ${mmdbPath}")
         let buffer = fs.File.readFrom(mmdbPath)
-        let reader = MmdbReader.FromBytes(buffer)
-        ipReaderRef = Some(NewIPReader(reader))
-    }
-    match (ipReaderRef) {
-        case Some(r) => return r
-        case None => throw IllegalStateException("mmdb ip instance not initialized")
+        let inst = NewIPReader(MmdbReader.FromBytes(buffer))
+        ipReaderRef = Some(inst)
+        return inst
+    } finally {
+        ipLoadMutex.unlock()
     }
 }
 
 // ASNInstance 返回 ASN 库单例。
 public func ASNInstance(): ASNReader {
-    asnOnce.Do {
+    asnLoadMutex.lock()
+    try {
+        if (let Some(r) <- asnReaderRef) {
+            return r
+        }
         let asnPath = constant.Path.ASN()
         Infoln("Load ASN file: ${asnPath}")
         let buffer = fs.File.readFrom(asnPath)
-        let reader = MmdbReader.FromBytes(buffer)
-        asnReaderRef = Some(ASNReader(reader))
-    }
-    match (asnReaderRef) {
-        case Some(r) => return r
-        case None => throw IllegalStateException("mmdb asn instance not initialized")
+        let inst = ASNReader(MmdbReader.FromBytes(buffer))
+        asnReaderRef = Some(inst)
+        return inst
+    } finally {
+        asnLoadMutex.unlock()
     }
 }
 
-// ReloadIP 重置 GeoIP 单例（下次 IPInstance 重新加载）。
+// ReloadIP 失效 GeoIP 单例（下次 IPInstance 重新懒加载，不在本调用内同步读文件）。
 public func ReloadIP(): Unit {
-    Reset(ipOnce)
-    ipReaderRef = None
+    ipLoadMutex.lock()
+    try {
+        ipReaderRef = None
+    } finally {
+        ipLoadMutex.unlock()
+    }
 }
 
-// ReloadASN 重置 ASN 单例。
+// ReloadASN 失效 ASN 单例（下次 ASNInstance 重新懒加载）。
 public func ReloadASN(): Unit {
-    Reset(asnOnce)
-    asnReaderRef = None
+    asnLoadMutex.lock()
+    try {
+        asnReaderRef = None
+    } finally {
+        asnLoadMutex.unlock()
+    }
 }

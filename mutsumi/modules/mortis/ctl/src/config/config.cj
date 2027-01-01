@@ -377,8 +377,6 @@ func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
 
         config.Listeners = parseListeners(rawCfg)
 
-        log.Infoln("Geodata Loader mode: ${geodata.LoaderName()}")
-        log.Infoln("Geosite Matcher implementation: ${geodata.SiteMatcherName()}")
         config.RuleProviders = parseRuleProviders(rawCfg)
 
         config.SubRules = parseSubRules(rawCfg, proxies, config.RuleProviders)
@@ -416,6 +414,12 @@ func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
         }
 
         config.Sniffer = parseSniffer(rawCfg.Sniffer, config.RuleProviders)
+
+        // 仅当本配置确实声明了 GEOIP/GEOSITE 规则（InitGeo* 已置位）时打印加载器信息，空载不刷。
+        if (geodata.GeoIpEnable() || geodata.GeoSiteEnable()) {
+            log.Infoln("Geodata Loader mode: ${geodata.LoaderName()}")
+            log.Infoln("Geosite Matcher implementation: ${geodata.SiteMatcherName()}")
+        }
     } finally {
         geodata.SetGeodataMode(oldGeodataMode)
         geodata.SetLoader(oldLoader)

@@ -131,6 +131,13 @@ func putVarintAt(out: Array<Byte>, at: Int64, value: UInt64): Int64 {
 
 public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>, fin: Bool,
     withLength: Bool): Array<Byte> {
+    return EncodeStreamFramePart(streamId, offset, data, 0, Int64(data.size), fin, withLength)
+}
+
+// 直接按源数组偏移/长度编码，避免调用方先构造 data[off..off+take] 切片对象。
+public func EncodeStreamFramePart(streamId: Int64, offset: Int64, data: Array<Byte>, srcOff: Int64,
+    dataLen: Int64, fin: Bool, withLength: Bool): Array<Byte> {
+    let dlen = dataLen
     var kind = FrameStream
     if (fin) {
         kind |= 0x01
@@ -146,9 +153,8 @@ public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>,
         hlen += VarintLen(UInt64(offset))
     }
     if (withLength) {
-        hlen += VarintLen(UInt64(data.size))
+        hlen += VarintLen(UInt64(dlen))
     }
-    let dlen = Int64(data.size)
     let out = Array<Byte>(hlen + dlen, repeat: 0)
     out[0] = UInt8(kind)
     var p = putVarintAt(out, 1, UInt64(streamId))
@@ -159,10 +165,11 @@ public func EncodeStreamFrame(streamId: Int64, offset: Int64, data: Array<Byte>,
         p = putVarintAt(out, p, UInt64(dlen))
     }
     if (dlen > 0) {
-        out[hlen..(hlen + dlen)] = data
+        copyRangeBytes(out, hlen, data, srcOff, dlen)
     }
     return out
 }
+
 
 // 帧头（≤21B 小列表）+ 载荷：一次精确分配，载荷整段切片赋值。
 // 旧实现对载荷逐字节 out.add，1100B 分片每帧要过一遍单元素循环 + ArrayList 扩容。

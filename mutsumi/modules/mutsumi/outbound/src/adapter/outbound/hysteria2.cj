@@ -41,9 +41,6 @@ class Hy2NetConn <: net.Conn & net.WriteCloser {
     private let inner: hy.Hysteria2TCPConn
     private let local: net.Addr
     private let remote: net.Addr
-    // 流数据一次可能大于调用方缓冲区，未拷完的部分必须保留，丢弃会造成字节流缺口。
-    private var leftover: Array<Byte> = Array<Byte>(0, repeat: 0)
-    private var leftoverPos: Int64 = 0
 
     init(inner: hy.Hysteria2TCPConn, local: String, remote: String) {
         this.inner = inner
@@ -51,23 +48,13 @@ class Hy2NetConn <: net.Conn & net.WriteCloser {
         this.remote = Hy2Addr(remote)
     }
 
+    // 由 Hysteria2TCPConn.ReadInto 直接写调用方缓冲，去除中间数组分配与二次拷贝。
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        if (leftoverPos >= leftover.size) {
-            match (inner.Read()) {
-                case Some(data) =>
-                    if (data.size == 0) {
-                        return (0, Some(net.EOFException()))
-                    }
-                    leftover = data
-                    leftoverPos = 0
-                case None =>
-                    return (0, Some(net.NetTimeoutException("hysteria2 read timeout")))
-            }
+        let n = inner.ReadInto(buffer, offset, length)
+        if (n > 0) {
+            return (n, None)
         }
-        let n = min(leftover.size - leftoverPos, length)
-        buffer[offset..(offset + n)] = leftover[leftoverPos..(leftoverPos + n)]
-        leftoverPos += n
-        return (n, None)
+        return (0, Some(net.EOFException()))
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
