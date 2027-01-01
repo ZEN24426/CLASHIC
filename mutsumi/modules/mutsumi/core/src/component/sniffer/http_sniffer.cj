@@ -15,10 +15,8 @@ import mutsumi_contract.constant.sniffer.{Sniffer, SniffResult}
 
 let errNoClueResult = SniffResult.Fail // ErrNoClue：信息不足，永久放弃
 
-// RFC 9113 §3.4
-func h2ClientPreface(): Array<Byte> {
-    return "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".toArray()
-}
+// RFC 9113 §3.4（模块级只读常量，避免每次 SniffData 重复分配）
+let h2PrefaceBytes: Array<Byte> = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".toArray()
 
 // RFC 9113 §4.1
 let h2FrameHeaderLen: Int64 = 9
@@ -61,7 +59,7 @@ public class HTTPSniffer <: Sniffer {
     }
 
     public func SniffData(b: Array<Byte>): SniffResult {
-        let preface = h2ClientPreface()
+        let preface = h2PrefaceBytes
         if (b.size < preface.size) {
             if (bytesHasPrefix(preface, b)) {
                 // 增量推进，失配时可回退 HTTP/1 而不必等完整 preface
@@ -80,10 +78,15 @@ public class HTTPSniffer <: Sniffer {
 let httpMethodStrs: Array<String> = [
     "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "CONNECT", "PATCH", "TRACE"
 ]
+let httpMethodBytes: Array<Array<Byte>> = Array<Array<Byte>>(httpMethodStrs.size, { i => httpMethodStrs[i].toArray() })
+let crlfSeqBytes: Array<Byte> = "\r\n".toArray()
+let hostKeyBytes: Array<Byte> = "host".toArray()
+let schemeSepBytes: Array<Byte> = "://".toArray()
+let uriTermChars: Array<Byte> = "/?#".toArray()
 
 func isHTTPMethod(method: Array<Byte>): Bool {
-    for (m in httpMethodStrs) {
-        if (bytesEqualFold(method, m.toArray())) {
+    for (mb in httpMethodBytes) {
+        if (bytesEqualFold(method, mb)) {
             return true
         }
     }
@@ -91,10 +94,18 @@ func isHTTPMethod(method: Array<Byte>): Bool {
 }
 
 func isHTTPMethodPrefix(prefix: Array<Byte>): Bool {
-    for (m in httpMethodStrs) {
-        let mb = m.toArray()
-        if (prefix.size <= mb.size && bytesEqualFold(prefix, mb[0..prefix.size])) {
-            return true
+    for (mb in httpMethodBytes) {
+        if (prefix.size <= mb.size) {
+            var matched = true
+            for (i in 0..prefix.size) {
+                if (asciiLower(prefix[i]) != asciiLower(mb[i])) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) {
+                return true
+            }
         }
     }
     return false
@@ -112,8 +123,11 @@ func sniffHTTP1(b: Array<Byte>): SniffResult {
         return SniffResult.Fail
     }
 
-    let (req, _, found2) = bytesCutSeq(b, "\r\n".toArray())
+    let (req, _, found2) = bytesCutSeq(b, crlfSeqBytes)
     if (!found2) {
+        if (b.size >= maxSniffBufferSize) {
+            return SniffResult.Fail
+        }
         return SniffResult.NeedMore(b.size + 1)
     }
     if (req.size < 14) {
@@ -135,12 +149,12 @@ func sniffHTTP1(b: Array<Byte>): SniffResult {
         return parseHeaderHostH1(b)
     }
     // RFC 9112 §3.2.2
-    let (_, afterScheme, foundScheme) = bytesCutSeq(uri, "://".toArray())
+    let (_, afterScheme, foundScheme) = bytesCutSeq(uri, schemeSepBytes)
     if (foundScheme) {
         uri = afterScheme
     }
     // RFC 3986 §3.2
-    let i = bytesIndexAny(uri, "/?#".toArray())
+    let i = bytesIndexAny(uri, uriTermChars)
     if (i >= 0) {
         uri = uri[0..i]
     }
@@ -159,22 +173,53 @@ func sniffHTTP1(b: Array<Byte>): SniffResult {
 }
 
 func parseHeaderHostH1(b: Array<Byte>): SniffResult {
-    var rest = b
+    var pos: Int64 = 0
     while (true) {
-        let (line, tail, found) = bytesCutSeq(rest, "\r\n".toArray())
-        if (!found) {
+        var lineEnd: Int64 = -1
+        for (j in pos..b.size - 1) {
+            if (b[j] == 13 && b[j + 1] == 10) {
+                lineEnd = j
+                break
+            }
+        }
+        if (lineEnd < 0) {
+            if (b.size >= maxSniffBufferSize) {
+                return SniffResult.Fail
+            }
             return SniffResult.NeedMore(b.size + 1)
         }
-        if (line.size == 0) {
+        if (lineEnd == pos) {
             return errNoClueResult
         }
-        rest = tail
-        let (key, val, foundColon) = bytesCut(line, 58 /* : */)
-        if (!foundColon || !bytesEqualFold(key, "host".toArray())) { // RFC 9110 §7.2
-            continue
+        var colonIdx: Int64 = -1
+        for (j in pos..lineEnd) {
+            if (b[j] == 58) {
+                colonIdx = j
+                break
+            }
         }
-        // 完整 Host 字段即足够；等 header 区结束会因无关大字段拖延嗅探
-        return parseHost(bytesTrimSpace(val))
+        if (colonIdx >= pos && colonIdx - pos == hostKeyBytes.size) {
+            var keyMatch = true
+            for (k in 0..hostKeyBytes.size) {
+                if (asciiLower(b[pos + k]) != asciiLower(hostKeyBytes[k])) {
+                    keyMatch = false
+                    break
+                }
+            }
+            if (keyMatch) {
+                // 完整 Host 字段即足够；等 header 区结束会因无关大字段拖延嗅探
+                var vStart = colonIdx + 1
+                var vEnd = lineEnd
+                while (vStart < vEnd && (b[vStart] == 32 || b[vStart] == 9)) {
+                    vStart += 1
+                }
+                while (vEnd > vStart && (b[vEnd - 1] == 32 || b[vEnd - 1] == 9)) {
+                    vEnd -= 1
+                }
+                return parseHost(b[vStart..vEnd])
+            }
+        }
+        pos = lineEnd + 2
     }
     throw IllegalStateException("unreachable")
 }
@@ -187,7 +232,7 @@ class HostCapture {
 }
 
 func sniffHTTP2(b: Array<Byte>): SniffResult {
-    let preface = h2ClientPreface()
+    let preface = h2PrefaceBytes
     let total = b.size
     var buf = b[preface.size..b.size]
 

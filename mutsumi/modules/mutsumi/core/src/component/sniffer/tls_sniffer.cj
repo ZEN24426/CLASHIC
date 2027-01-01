@@ -9,12 +9,14 @@ package mutsumi_core.component.sniffer
 import mutsumi_base.common.utils.{IntRanges, NewUInt16RangesFromList}
 import mutsumi_contract.constant
 import mutsumi_contract.constant.sniffer.{Sniffer, SniffResult}
+import std.collection.ArrayList
 
 let tlsRecordHeaderLen: Int64 = 5
 let tlsHandshakeHeaderLen: Int64 = 4
 let tlsRecordTypeHandshake: Byte = 0x16
 let tlsHandshakeTypeClientHello: Byte = 0x01
 let tlsMaxPlaintext: Int64 = 1 << 14
+let tlsMaxClientHelloSize: Int64 = 64 * 1024
 
 public class TLSSniffer <: Sniffer {
     private let base: BaseSniffer
@@ -79,64 +81,91 @@ func clientHelloSize(data: Array<Byte>): Int64 {
     return tlsHandshakeHeaderLen + bodyLen
 }
 
+// 合法 SNI 主机名字节预检（可打印非空白 ASCII，33..126），杜绝非法 UTF-8 / NUL 注入。
+func isValidSniBytes(data: Array<Byte>, start: Int64, end: Int64): Bool {
+    if (end - start < 1 || end - start > 253) {
+        return false
+    }
+    if (data[start] == UInt8(46) || data[end - 1] == UInt8(46)) { // 首尾点均非法
+        return false
+    }
+    for (i in start..end) {
+        let c = data[i]
+        if (c < 33 || c > 126) {
+            return false
+        }
+    }
+    return true
+}
+
 // ReadClientHello：从含 4 字节 handshake 头的 ClientHello 前缀中尽早提取 server_name。
 // 对照 Go ReadClientHello（crypto/tls handshake_messages 提取版）。
 func ReadClientHello(data: Array<Byte>): SniffResult {
-    if (data.size == 0) {
-        return SniffResult.NeedMore(1)
-    }
-    if (data[0] != tlsHandshakeTypeClientHello) {
+    return ReadClientHelloRange(data, 0, data.size)
+}
+
+// ReadClientHelloRange：原地按绝对下标区间 [base, availEnd) 解析 ClientHello，
+// 不创建切片视图与中间子数组；返回的 NeedMore(n) 仍以 ClientHello 起点为基准。
+func ReadClientHelloRange(data: Array<Byte>, base: Int64, availEnd: Int64): SniffResult {
+    if (base < 0 || availEnd > data.size || availEnd < base) {
         return SniffResult.Fail
     }
-    if (data.size < tlsHandshakeHeaderLen) {
+    let dSize = availEnd - base
+    if (dSize == 0) {
+        return SniffResult.NeedMore(1)
+    }
+    if (data[base] != tlsHandshakeTypeClientHello) {
+        return SniffResult.Fail
+    }
+    if (dSize < tlsHandshakeHeaderLen) {
         return SniffResult.NeedMore(tlsHandshakeHeaderLen)
     }
 
-    let helloSize = clientHelloSize(data)
-    var d = data
-    if (d.size > helloSize) {
-        d = d[0..helloSize]
+    let bodyLen = (Int64(data[base + 1]) << 16) | (Int64(data[base + 2]) << 8) | Int64(data[base + 3])
+    let helloSize = tlsHandshakeHeaderLen + bodyLen
+    if (helloSize > tlsMaxClientHelloSize) {
+        return SniffResult.Fail
     }
 
     var offset = tlsHandshakeHeaderLen + 2 + 32 // legacy_version + random
-    var st = needCheck(offset + 1, d.size, helloSize)
+    var st = needCheck(offset + 1, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
-    let sessionIDLen = Int64(d[offset])
+    let sessionIDLen = Int64(data[base + offset])
     if (sessionIDLen > 32) {
         return SniffResult.Fail
     }
     offset += 1
-    st = needCheck(offset + sessionIDLen, d.size, helloSize)
+    st = needCheck(offset + sessionIDLen, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
     offset += sessionIDLen
 
     // cipherSuiteLen 为 uint16 个数，必须为偶数字节数
-    st = needCheck(offset + 2, d.size, helloSize)
+    st = needCheck(offset + 2, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
-    let cipherSuiteLen = (Int64(d[offset]) << 8) | Int64(d[offset + 1])
-    if (cipherSuiteLen % 2 == 1) {
+    let cipherSuiteLen = (Int64(data[base + offset]) << 8) | Int64(data[base + offset + 1])
+    if (cipherSuiteLen % 2 == 1 || cipherSuiteLen == 0) {
         return SniffResult.Fail
     }
     offset += 2
-    st = needCheck(offset + cipherSuiteLen, d.size, helloSize)
+    st = needCheck(offset + cipherSuiteLen, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
     offset += cipherSuiteLen
 
-    st = needCheck(offset + 1, d.size, helloSize)
+    st = needCheck(offset + 1, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
-    let compressionMethodsLen = Int64(d[offset])
+    let compressionMethodsLen = Int64(data[base + offset])
     offset += 1
-    st = needCheck(offset + compressionMethodsLen, d.size, helloSize)
+    st = needCheck(offset + compressionMethodsLen, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
@@ -145,12 +174,12 @@ func ReadClientHello(data: Array<Byte>): SniffResult {
     if (offset == helloSize) {
         return SniffResult.Fail
     }
-    st = needCheck(offset + 2, d.size, helloSize)
+    st = needCheck(offset + 2, dSize, helloSize)
     if (let Some(r) <- needResult(st)) {
         return r
     }
 
-    let extensionsLength = (Int64(d[offset]) << 8) | Int64(d[offset + 1])
+    let extensionsLength = (Int64(data[base + offset]) << 8) | Int64(data[base + offset + 1])
     offset += 2
     let extensionsEnd = offset + extensionsLength
     if (extensionsEnd != helloSize) {
@@ -158,12 +187,12 @@ func ReadClientHello(data: Array<Byte>): SniffResult {
     }
 
     while (offset < extensionsEnd) {
-        st = needCheck(offset + 4, d.size, helloSize)
+        st = needCheck(offset + 4, dSize, helloSize)
         if (let Some(r) <- needResult(st)) {
             return r
         }
-        let extension = (UInt32(d[offset]) << 8) | UInt32(d[offset + 1])
-        let length = (Int64(d[offset + 2]) << 8) | Int64(d[offset + 3])
+        let extension = (UInt32(data[base + offset]) << 8) | UInt32(data[base + offset + 1])
+        let length = (Int64(data[base + offset + 2]) << 8) | Int64(data[base + offset + 3])
         offset += 4
         let extensionEnd = offset + length
         if (extensionEnd > extensionsEnd) {
@@ -174,36 +203,41 @@ func ReadClientHello(data: Array<Byte>): SniffResult {
             if (length < 2) {
                 return SniffResult.Fail
             }
-            st = needCheck(offset + 2, d.size, helloSize)
+            st = needCheck(offset + 2, dSize, helloSize)
             if (let Some(r) <- needResult(st)) {
                 return r
             }
-            let namesLen = (Int64(d[offset]) << 8) | Int64(d[offset + 1])
+            let namesLen = (Int64(data[base + offset]) << 8) | Int64(data[base + offset + 1])
             offset += 2
             let namesEnd = offset + namesLen
             if (namesEnd != extensionEnd) {
                 return SniffResult.Fail
             }
             while (offset < namesEnd) {
-                st = needCheck(offset + 3, d.size, helloSize)
+                st = needCheck(offset + 3, dSize, helloSize)
                 if (let Some(r) <- needResult(st)) {
                     return r
                 }
-                let nameType = d[offset]
-                let nameLen = (Int64(d[offset + 1]) << 8) | Int64(d[offset + 2])
+                let nameType = data[base + offset]
+                let nameLen = (Int64(data[base + offset + 1]) << 8) | Int64(data[base + offset + 2])
                 offset += 3
                 let nameEnd = offset + nameLen
                 if (nameEnd > namesEnd) {
                     return SniffResult.Fail
                 }
-                st = needCheck(nameEnd, d.size, helloSize)
+                st = needCheck(nameEnd, dSize, helloSize)
                 if (let Some(r) <- needResult(st)) {
                     return r
                 }
                 if (nameType == 0) {
-                    let serverName = bytesToString(d[offset..nameEnd])
-                    // RFC 6066 §3：SNI 值不得以点结尾
-                    if (serverName.endsWith(".")) {
+                    if (!isValidSniBytes(data, base + offset, base + nameEnd)) {
+                        return SniffResult.Fail
+                    }
+                    let nameStart = base + offset
+                    let nameBytes = Array<Byte>(nameLen, { i => data[nameStart + i] })
+                    let serverName = try {
+                        bytesToString(nameBytes)
+                    } catch (_: Exception) {
                         return SniffResult.Fail
                     }
                     return SniffResult.Host(serverName)
@@ -215,7 +249,7 @@ func ReadClientHello(data: Array<Byte>): SniffResult {
                 // 最后一个扩展：其后不可能再有改变结论的 server_name
                 return SniffResult.Fail // errNotTLS
             }
-            st = needCheck(extensionEnd, d.size, helloSize)
+            st = needCheck(extensionEnd, dSize, helloSize)
             if (let Some(r) <- needResult(st)) {
                 return r
             }
@@ -227,8 +261,9 @@ func ReadClientHello(data: Array<Byte>): SniffResult {
 }
 
 // SniffTLS：跨 TLS record 拼接 ClientHello 并提取 SNI。
+// 首条完整 record 直接原地解析（零视图零拷贝），仅跨 record 时启用单一复用拼装缓冲。
 public func SniffTLS(b: Array<Byte>): SniffResult {
-    var clientHello = Array<Byte>(0, repeat: 0)
+    var chBuf: Option<ArrayList<Byte>> = None
     var wireOffset: Int64 = 0
 
     while (true) {
@@ -253,37 +288,44 @@ public func SniffTLS(b: Array<Byte>): SniffResult {
         if (payloadEnd > recordEnd) {
             payloadEnd = recordEnd
         }
-        if (payloadEnd < payloadOffset) {
-            payloadEnd = payloadOffset
+
+        if (chBuf.isNone()) {
+            match (ReadClientHelloRange(b, payloadOffset, payloadEnd)) {
+                case SniffResult.Host(host) =>
+                    return SniffResult.Host(host)
+                case SniffResult.Fail =>
+                    return SniffResult.Fail
+                case SniffResult.NeedMore(n) =>
+                    if (payloadEnd < recordEnd) {
+                        // 将所需 ClientHello 前缀长度换算回 wire 偏移，封顶于本 record 边界
+                        var missing = n - (payloadEnd - payloadOffset)
+                        let remaining = recordEnd - payloadEnd
+                        if (missing > remaining) {
+                            missing = remaining
+                        }
+                        return SniffResult.NeedMore(payloadEnd + missing)
+                    }
+            }
         }
 
-        let payload = b[payloadOffset..payloadEnd]
-        if (wireOffset == 0) {
-            clientHello = payload
-        } else {
-            let merged = Array<Byte>(clientHello.size + payload.size, repeat: 0)
-            for (i in 0..clientHello.size) {
-                merged[i] = clientHello[i]
-            }
-            for (i in 0..payload.size) {
-                merged[clientHello.size + i] = payload[i]
-            }
-            clientHello = merged
+        var buf = ArrayList<Byte>()
+        match (chBuf) {
+            case Some(existing) => buf = existing
+            case None => ()
         }
+        for (i in payloadOffset..recordEnd) {
+            buf.add(b[i])
+        }
+        if (buf.size > tlsMaxClientHelloSize) {
+            return SniffResult.Fail
+        }
+        chBuf = Some(buf)
 
-        match (ReadClientHello(clientHello)) {
+        match (ReadClientHello(buf.toArray())) {
             case SniffResult.Host(host) =>
                 return SniffResult.Host(host)
-            case SniffResult.NeedMore(n) =>
-                if (payloadEnd < recordEnd) {
-                    // 将所需 ClientHello 前缀长度换算回 wire 偏移，封顶于本 record 边界
-                    var missing = n - clientHello.size
-                    let remaining = recordEnd - payloadEnd
-                    if (missing > remaining) {
-                        missing = remaining
-                    }
-                    return SniffResult.NeedMore(payloadEnd + missing)
-                }
+            case SniffResult.NeedMore(_) =>
+                ()
             case SniffResult.Fail =>
                 return SniffResult.Fail
         }

@@ -197,34 +197,20 @@ func isIPRequest(q: dnsmsg.Question): Bool {
 func transform(servers: Array<NameServer>, r: Option<resolver.Resolver>): Array<DnsClient> {
     let ret = ArrayList<DnsClient>()
     for (s in servers) {
-        var c: Option<DnsClient> = None
-        match (s.Net) {
-            case "tls" =>
-                c = Some(NewDoTClient(s.Addr, r, s.Params, s.ProxyAdapter, s.ProxyName))
-            case "https" =>
-                c = Some(NewDoHClient(s.Addr, r, s.PreferH3, s.Params, s.ProxyAdapter, s.ProxyName))
-            case "quic" =>
-                log.Warnln("[DNS] transport [quic] is not supported on this platform, skip ${s.Addr}")
+        let c: DnsClient = match (s.Net) {
+            case "tls" => NewDoTClient(s.Addr, r, s.Params, s.ProxyAdapter, s.ProxyName)
+            case "https" => NewDoHClient(s.Addr, r, s.PreferH3, s.Params, s.ProxyAdapter, s.ProxyName)
+            case "quic" => NewDoQClient(s.Addr, r, s.Params, s.ProxyAdapter, s.ProxyName)
             case "dhcp" =>
                 // s.Addr 为接口名（"dhcp://lo" 解析后 Addr="lo"）
-                c = Some(NewDhcpClient(s.Addr))
-            case "system" =>
-                c = Some(NewSystemClient())
-            case "tailscale" =>
-                c = Some(NewTailscaleClient(s.Addr))
-            case "easytier" =>
-                c = Some(NewEasyTierClient(s.Addr))
-            case "rcode" =>
-                c = Some(NewRCodeClient(s.Addr))
-            case _ =>
-                c = Some(NewClient(s.Addr, r, s.Net, s.Params, s.ProxyAdapter, s.ProxyName))
+                NewDhcpClient(s.Addr)
+            case "system" => NewSystemClient()
+            case "tailscale" => NewTailscaleClient(s.Addr)
+            case "easytier" => NewEasyTierClient(s.Addr)
+            case "rcode" => NewRCodeClient(s.Addr)
+            case _ => NewClient(s.Addr, r, s.Net, s.Params, s.ProxyAdapter, s.ProxyName)
         }
-        match (c) {
-            case Some(client) =>
-                ret.add(rewrapClient(client, s.Params))
-            case None =>
-                ()
-        }
+        ret.add(rewrapClient(c, s.Params))
     }
     return ret.toArray()
 }

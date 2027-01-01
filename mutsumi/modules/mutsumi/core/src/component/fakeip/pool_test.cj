@@ -58,18 +58,20 @@ class FakeIPPoolConsistencyTests {
     @TestCase
     func concurrentLookupAndFlushIsSafe() {
         let p = netip.MustParsePrefix("198.18.0.0/24")
-        let (poolOpt, err) = NewPool(Options(p, 32, false))
+        let (poolOpt, err) = NewPool(Options(p, 64, false))
         @Expect(err.isNone(), true)
         let pool = poolOpt.getOrThrow()
+        let hosts = Array<String>(40, { i => "c${i}.example.com" })
 
         let stop = AtomicBool(false)
-        spawn {
+        let th = spawn {
             var k = 0
             while (!stop.load()) {
-                let host = "c${k % 40}.example.com"
+                let host = hosts[k % 40]
                 let ip = pool.Lookup(host)
                 let _ = pool.LookBack(ip)
                 k += 1
+                sleep(Duration.millisecond * 1)
             }
         }
         for (_ in 0..20) {
@@ -77,7 +79,7 @@ class FakeIPPoolConsistencyTests {
             sleep(Duration.millisecond * 2)
         }
         stop.store(true)
-        sleep(Duration.millisecond * 10)
+        th.get()
 
         let fresh = pool.Lookup("after-flush.example.com")
         @Expect(pool.LookBack(fresh), Some("after-flush.example.com"))

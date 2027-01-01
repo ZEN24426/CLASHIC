@@ -101,6 +101,40 @@ func nextCtxPollWaitMs(ctx: context.Context, maxPollMs: Int64): Int64 {
     return maxPollMs
 }
 
+// PooledDnsConn 连接池空闲条目（id 代际内唯一，idleSinceMs 用于惰性空闲 TTL 淘汰）。
+class PooledDnsConn {
+    let id: Int64
+    let conn: net.Conn
+    var idleSinceMs: Int64
+
+    init(id: Int64, conn: net.Conn) {
+        this.id = id
+        this.conn = conn
+        this.idleSinceMs = 0
+    }
+}
+
+func closeConnQuietly(c: net.Conn): Unit {
+    try {
+        c.Close()
+    } catch (_: Exception) {}
+}
+
+func writeAllBytes(conn: net.Conn, buf: Array<Byte>): Option<Exception> {
+    var off: Int64 = 0
+    while (off < buf.size) {
+        let (n, werr) = conn.Write(buf, off, buf.size - off)
+        if (werr.isSome()) {
+            return werr
+        }
+        if (n <= 0) {
+            return Some(Exception("dns: short write"))
+        }
+        off += n
+    }
+    return None
+}
+
 // Client 裸 UDP/TCP 传输客户端
 public class Client <: DnsClient {
     let port: String

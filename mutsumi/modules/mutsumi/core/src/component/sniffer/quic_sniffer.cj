@@ -805,8 +805,7 @@ public class QuicPacketSender <: constant.PacketSender {
                 }
             }
 
-            let prefix = this.buffer[0..Int64(this.contiguousCryptoEnd)]
-            match (ReadClientHello(prefix)) {
+            match (ReadClientHelloRange(this.buffer, 0, Int64(this.contiguousCryptoEnd))) {
                 case sniffer.SniffResult.Host(domain) =>
                     return (domain, None)
                 case sniffer.SniffResult.NeedMore(n) =>

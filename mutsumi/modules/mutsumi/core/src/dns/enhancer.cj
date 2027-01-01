@@ -250,6 +250,21 @@ public class ResolverEnhancer <: resolver.Enhancer {
         }
     }
 
+    public func CloseFakePoolState(): Unit {
+        match (fakeIPPool) {
+            case Some(pool) =>
+                pool.Close()
+            case None =>
+                ()
+        }
+        match (fakeIPPool6) {
+            case Some(pool6) =>
+                pool6.Close()
+            case None =>
+                ()
+        }
+    }
+
     public func StoreFakePoolState(): Unit {
         match (fakeIPPool) {
             case Some(pool) =>
