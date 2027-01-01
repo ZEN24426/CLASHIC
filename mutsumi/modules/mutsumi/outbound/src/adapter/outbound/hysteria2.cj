@@ -37,7 +37,7 @@ class Hy2Addr <: net.ProxyAddr {
     }
 }
 
-class Hy2NetConn <: net.Conn {
+class Hy2NetConn <: net.Conn & net.WriteCloser {
     private let inner: hy.Hysteria2TCPConn
     private let local: net.Addr
     private let remote: net.Addr
@@ -80,6 +80,11 @@ class Hy2NetConn <: net.Conn {
 
     public func Close(): Unit {
         inner.Close()
+    }
+
+    // 透传流级半关闭：本地上行结束只发 FIN，不把整条流 Close 掉导致对端回包被丢弃。
+    public func CloseWrite(): Unit {
+        inner.CloseWrite()
     }
 
     public func LocalAddr(): net.Addr {

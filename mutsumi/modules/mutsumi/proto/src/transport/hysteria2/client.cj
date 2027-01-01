@@ -41,7 +41,9 @@ public class Hysteria2TCPConn {
     private var responseParsed: Bool = false
     private var fin: Bool = false
     private let lock: Mutex = Mutex()
+    private let writeMux: Mutex = Mutex()
     private var closed: Bool = false
+    private var writeFinSent: Bool = false
 
     init(client: Hysteria2Client, streamId: Int64) {
         this.client = client
@@ -57,25 +59,18 @@ public class Hysteria2TCPConn {
         }
     }
 
-    private func markClosed(): Bool {
-        lock.lock()
-        try {
-            if (closed) {
-                return false
-            }
-            closed = true
-            return true
-        } finally {
-            lock.unlock()
+    // 调用方须持有 lock。
+    private func fillLocked(): Unit {
+        let qOpt = client.TryQuic()
+        if (qOpt.isNone()) {
+            return
         }
-    }
-
-    private func fill(): Unit {
-        client.Poll()
+        let q = qOpt.getOrThrow()
+        q.Poll()
         var guard: Int64 = 0
         while (guard < 64) {
             guard += 1
-            match (client.Quic().ReadStream(streamId)) {
+            match (q.ReadStream(streamId)) {
                 case Some(chunk) =>
                     if (chunk.size == 0) {
                         fin = true
@@ -88,74 +83,122 @@ public class Hysteria2TCPConn {
     }
 
     // 首个服务器数据前有 TCPResponse 头；解析后返回剩余载荷。
+    // 返回的数组一律是独立拷贝，不暴露复用 readBuf 的切片别名。
+    // 状态检查与收包缓冲读取在 lock 内完成；WaitRecv 睡眠一律在锁外，避免 Close 被读侧卡住。
     public func Read(): Option<Array<Byte>> {
-        if (isClosed()) {
-            return Some(Array<Byte>(0, repeat: 0))
-        }
-        while (!isClosed()) {
-            if (responseParsed && buffer.Size() == 0) {
-                // 响应头已解析后的热路径：直接读进复用缓冲，零分配返回临时视图。
-                if (let Some(n) <- client.Quic().ReadStreamInto(streamId, readBuf)) {
-                    if (n > 0) {
-                        return Some(readBuf[0..n])
+        while (true) {
+            lock.lock()
+            try {
+                if (closed) {
+                    if (responseParsed && buffer.Size() > 0) {
+                        return Some(buffer.ReadAll())
                     }
-                    fin = true
                     return Some(Array<Byte>(0, repeat: 0))
                 }
-            } else {
-                fill()
-                if (!responseParsed && buffer.Size() > 0) {
-                    let flat = buffer.ReadAll()
-                    if (let Some(parsed) <- parseResponsePrefix(flat)) {
-                        let (ok, msg, payload) = parsed
-                        if (!ok) {
-                            client.setError("tcp request rejected: ${msg}")
-                            let _ = markClosed()
+                if (responseParsed && buffer.Size() > 0) {
+                    return Some(buffer.ReadAll())
+                }
+                if (responseParsed && buffer.Size() == 0) {
+                    if (let Some(q) <- client.TryQuic()) {
+                        if (let Some(n) <- q.ReadStreamInto(streamId, readBuf)) {
+                            if (n > 0) {
+                                let out = Array<Byte>(n, repeat: 0)
+                                out[0..n] = readBuf[0..n]
+                                return Some(out)
+                            }
+                            fin = true
+                        }
+                    }
+                } else {
+                    fillLocked()
+                    if (!responseParsed && buffer.Size() > 0) {
+                        let flat = buffer.ReadAll()
+                        if (let Some(parsed) <- parseResponsePrefix(flat)) {
+                            let (ok, msg, payload) = parsed
+                            if (!ok) {
+                                client.setError("tcp request rejected: ${msg}")
+                                closed = true
+                                return Some(Array<Byte>(0, repeat: 0))
+                            }
+                            buffer.Add(payload)
+                            responseParsed = true
+                        } else {
+                            buffer.Add(flat)
+                        }
+                    }
+                    if (responseParsed && buffer.Size() > 0) {
+                        return Some(buffer.ReadAll())
+                    }
+                }
+                if (fin) {
+                    if (responseParsed && buffer.Size() > 0) {
+                        return Some(buffer.ReadAll())
+                    }
+                    return Some(Array<Byte>(0, repeat: 0))
+                }
+                match (client.TryQuic()) {
+                    case Some(q) =>
+                        if (q.IsClosed()) {
+                            fin = true
                             return Some(Array<Byte>(0, repeat: 0))
                         }
-                        // payload 已是头之后的独立数组，直接回队，省掉旧代码逐字节的 remain 重建。
-                        buffer.Add(payload)
-                        responseParsed = true
-                        if (payload.size > 0) {
-                            break
-                        }
-                    } else {
-                        // 头还没收全：字节原样放回，不能丢。
-                        buffer.Add(flat)
-                    }
-                } else if (buffer.Size() > 0) {
-                    break
+                    case None =>
+                        fin = true
+                        return Some(Array<Byte>(0, repeat: 0))
                 }
+            } finally {
+                lock.unlock()
             }
-            if (fin) {
-                break
-            }
-            if (client.Quic().IsClosed()) {
-                fin = true
-                break
-            }
-            client.Quic().WaitRecv(Duration.millisecond * 2)
+            client.WaitRecv(Duration.millisecond * 2)
         }
-        if (buffer.Size() == 0) {
-            if (fin) {
-                return Some(Array<Byte>(0, repeat: 0))
-            }
-            return None
-        }
-        return Some(buffer.ReadAll())
+        return Some(Array<Byte>(0, repeat: 0))
     }
 
     public func Write(data: Array<Byte>): Bool {
-        if (isClosed()) {
+        writeMux.lock()
+        try {
+            if (isClosed() || writeFinSent) {
+                return false
+            }
+            if (let Some(q) <- client.TryQuic()) {
+                return q.WriteStream(streamId, data, false)
+            }
             return false
+        } finally {
+            writeMux.unlock()
         }
-        return client.Quic().WriteStream(streamId, data, false)
+    }
+
+    // 流级半关闭：只发送一次 FIN，不置 closed、不清接收缓冲，服务端后续回包照常可读。
+    public func CloseWrite(): Unit {
+        writeMux.lock()
+        try {
+            lock.lock()
+            if (writeFinSent) {
+                lock.unlock()
+                return
+            }
+            writeFinSent = true
+            lock.unlock()
+            if (let Some(q) <- client.TryQuic()) {
+                let _ = q.WriteStream(streamId, Array<Byte>(0, repeat: 0), true)
+            }
+        } finally {
+            writeMux.unlock()
+        }
     }
 
     public func Close(): Unit {
-        if (markClosed()) {
-            let _ = client.Quic().WriteStream(streamId, Array<Byte>(0, repeat: 0), true)
-            client.Quic().CloseStream(streamId)
+        lock.lock()
+        let needFin = !writeFinSent
+        closed = true
+        writeFinSent = true
+        lock.unlock()
+        if (let Some(q) <- client.TryQuic()) {
+            if (needFin) {
+                let _ = q.WriteStream(streamId, Array<Byte>(0, repeat: 0), true)
+            }
+            q.CloseStream(streamId)
         }
     }
 }
@@ -447,6 +490,11 @@ public class Hysteria2Client {
 
     public func Quic(): QuicClient {
         return getQuic().getOrThrow()
+    }
+
+    // 连接已回收时安全返回 None，不抛 getOrThrow 异常。
+    public func TryQuic(): Option<QuicClient> {
+        return getQuic()
     }
 
     // 连接失效后适配层应重建，而不是永久复用已关闭的客户端。
