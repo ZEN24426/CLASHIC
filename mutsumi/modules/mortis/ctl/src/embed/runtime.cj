@@ -8,6 +8,7 @@ import mortis_ctl.hub
 import mortis_ctl.hub.executor
 import mortis_ctl.hub.route
 import raana_pal as raana
+import mutsumi_contract.constant
 import mutsumi_core.tunnel
 import mutsumi_inbound.listener
 
@@ -67,6 +68,9 @@ public class EmbedSession {
         this.id = id
         ensureEmbedPolicy()
         this.homeDir = homeDir
+        if (homeDir != "") {
+            constant.Path.SetHomeDir(homeDir)
+        }
         this.lowMemory = lowMemory
         this.lenientMode = lenientMode
     }
@@ -117,6 +121,7 @@ public class EmbedSession {
             }
             executor.TraceNativeStage("parse_ok")
             let cfg = cfgOpt.getOrThrow()
+            applyEmbedDefaults(cfg)
             // Apply synchronously (single YAML parse, zero @C spawn/WaitReady race)
             try {
                 hub.ApplyConfig(cfg)
@@ -168,6 +173,7 @@ public class EmbedSession {
                 case None => ()
             }
             let cfg = cfgOpt.getOrThrow()
+            applyEmbedDefaults(cfg)
             if (cfg.Controller.ExternalController != this.controllerAddr) {
                 route.CloseServers()
             }
@@ -315,6 +321,13 @@ public class EmbedSession {
             this.mu.unlock()
         }
     }
+}
+
+func applyEmbedDefaults(cfg: config.Config): Unit {
+    // 嵌入面：TUN 由宿主经 attach_tun_fd 注入，配置里的 tun.enable 不参与自建。
+    // 外部 f8efcd5 的 controller/secret 默认值未移植：CLASHIC 嵌入面无控制器即不开服务、
+    // 空 secret 即免鉴权是既有契约，且默认 9090 会撞在线出口端口。
+    cfg.General.Inbound.Tun.Enable = false
 }
 
 private let nextSessionId: AtomicInt64 = AtomicInt64(1)

@@ -6,6 +6,7 @@ import std.unittest.*
 import std.unittest.testmacro.*
 
 import mutsumi_base.common.mmap.{CurrentPid, MRuleRegistry, NextTmpNonce}
+import mortis_ctl.config
 import mutsumi_core.component.resource.FileVehicle
 import mutsumi_core.rules.provider.RuleSetProvider
 import mutsumi_core.tunnel
@@ -97,6 +98,16 @@ class EmbedControllerTests {
         @Assert(c.WaitReady(3000))
         @Assert(embedTestIsState(c.State(), "running"))
         @Assert(c.LastError().isSome())
+        // C-44b 修复面：options 钩子随 Reload 提交执行一次；成功重载必须清掉旧 lastError。
+        let rhit = Array<Int64>(1, repeat: 0)
+        let ropts = Array<(config.Config) -> Unit>(1, repeat: { cfg: config.Config =>
+            let _ = cfg.Controller.Secret
+            rhit[0] += 1
+        })
+        @Assert(c.Reload(valid, options: ropts).isNone())
+        @Assert(c.WaitReady(3000))
+        @Assert(c.LastError().isNone())
+        @Assert(rhit[0] == 1)
         let fxKeep = EmbedProviderFixture("embed-keep-1", "keep.example")
         @Assert(fxKeep.provider.Count() == 1)
         @Assert(MRuleRegistry.Live() == 1)

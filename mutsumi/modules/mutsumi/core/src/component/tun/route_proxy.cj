@@ -22,6 +22,7 @@ class RouteTcpFlow {
     let proxy: TcpRouteProxy
     let key: String
     let version: Int64
+    let mtu: Int64
     let srcIP: Array<Byte>
     let dstIP: Array<Byte>
     let srcPort: Int64
@@ -33,6 +34,7 @@ class RouteTcpFlow {
     var eof = false
     var clientNext: Int64
     var serverNext: Int64
+    var peerAck: Int64
     var window: Int64 = 65535
     let recv = ArrayList<Array<Byte>>()
     var recvOff: Int64 = 0
@@ -43,12 +45,14 @@ class RouteTcpFlow {
         this.proxy = proxy
         this.key = flowKey(seg.SrcIP, seg.DstIP, seg.SrcPort, seg.DstPort)
         this.version = seg.Version
+        this.mtu = proxy.mtu
         this.srcIP = seg.SrcIP
         this.dstIP = seg.DstIP
         this.srcPort = seg.SrcPort
         this.dstPort = seg.DstPort
         this.clientNext = seg.Seq + 1
         this.serverNext = isn + 1
+        this.peerAck = isn + 1
         this.mon.lock()
         this.cid = this.mon.condition()
         this.mon.unlock()
@@ -72,11 +76,12 @@ class RouteTcpFlow {
     }
 
     func handle(seg: TcpSegment): Unit {
-        if ((seg.Flags & TcpFlagRST) != 0) {
-            this.closeFlow()
-            return
-        }
+        // RST 由 OnSegment 在锁外裁决 closeFlow（std.sync.Mutex 不可重入，
+        // 持 f.mux 调 closeFlow 会自锁死）；此处只处理 ACK/数据/FIN。
         if ((seg.Flags & TcpFlagACK) != 0) {
+            if (seg.Ack > this.peerAck) {
+                this.peerAck = if (seg.Ack > this.serverNext) { this.serverNext } else { seg.Ack }
+            }
             var i: Int64 = 0
             while (i < this.retx.size) {
                 let e = this.retx[i]
@@ -142,24 +147,49 @@ class RouteTcpFlow {
         return (0, Some(io.EOFException()))
     }
 
+    func maxSegPayload(): Int64 {
+        // 40 = IPv4(20) + TCP(20)；IPv6 再扣 20 字节扩展头余量。
+        let overhead = if (this.version == 4) { 40 } else { 60 }
+        let m = this.mtu - overhead
+        if (m < 512) { 512 } else { m }
+    }
+
     func writeBuf(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         if (length <= 0) {
             return (0, None)
         }
-        let payload = Array<Byte>(length, repeat: 0)
-        for (i in 0..length) {
-            payload[i] = b[offset + i]
-        }
-        this.mux.lock()
-        if (this.closed) {
+        let maxSeg = this.maxSegPayload()
+        var sent: Int64 = 0
+        while (sent < length) {
+            this.mux.lock()
+            if (this.closed) {
+                this.mux.unlock()
+                if (sent > 0) {
+                    return (sent, None)
+                }
+                return (0, Some(Exception("tun: tcp stream closed")))
+            }
+            let inflight = this.serverNext - this.peerAck
+            let space = this.window - inflight
+            if (space < 1) {
+                this.mux.unlock()
+                sleep(Duration.millisecond * 5)
+                continue
+            }
+            var n = length - sent
+            if (n > maxSeg) { n = maxSeg }
+            if (n > space) { n = space }
+            let payload = Array<Byte>(n, repeat: 0)
+            for (i in 0..n) {
+                payload[i] = b[offset + sent + i]
+            }
+            let seq = this.serverNext
+            this.serverNext += n
+            this.send(seq, this.clientNext, TcpFlagPSH | TcpFlagACK, payload, true)
             this.mux.unlock()
-            return (0, Some(Exception("tun: tcp stream closed")))
+            sent += n
         }
-        let seq = this.serverNext
-        this.serverNext += length
-        this.send(seq, this.clientNext, TcpFlagPSH | TcpFlagACK, payload, true)
-        this.mux.unlock()
-        return (length, None)
+        return (sent, None)
     }
 
     func closeFlow(): Unit {
@@ -259,14 +289,16 @@ func netipZeroPort(): netip.AddrPort {
 public class TcpRouteProxy {
     private let handler: TunTcpRouteHandler
     private let writer: TunPacketWriter
+    let mtu: Int64
     private let mux = Mutex()
     private let flows = HashMap<String, RouteTcpFlow>()
     private let isn = Random()
     private var closed = false
 
-    public init(handler: TunTcpRouteHandler, writer: TunPacketWriter) {
+    public init(handler: TunTcpRouteHandler, writer: TunPacketWriter, mtu!: Int64 = 1500) {
         this.handler = handler
         this.writer = writer
+        this.mtu = if (mtu >= 576) { mtu } else { 1500 }
     }
 
     func write(pkt: Array<Byte>): Unit { this.writer(pkt) }
@@ -296,6 +328,11 @@ public class TcpRouteProxy {
         if (let Some(f) <- existing) {
             f.mux.lock()
             if (!f.closed) {
+                if ((seg.Flags & TcpFlagRST) != 0) {
+                    f.mux.unlock()
+                    f.closeFlow()
+                    return
+                }
                 f.handle(seg)
             }
             f.mux.unlock()
