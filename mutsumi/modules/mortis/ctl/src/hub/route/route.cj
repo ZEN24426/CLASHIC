@@ -18,7 +18,7 @@ import std.collection.HashMap
 
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.context
-import mutsumi_schema.common.json.Tag
+import mutsumi_schema.common.json.{Tag, JsonSerializable, WriteEscapedString}
 import mutsumi_schema.common.json
 import std.fs
 import mutsumi_base.common.net
@@ -55,7 +55,7 @@ public func SetEmbedMode(embed: Bool): Unit {
 // ===== 数据结构 =====
 
 // Traffic：/traffic 输出。
-public class Traffic {
+public class Traffic <: JsonSerializable {
     @Tag["up"]
     public let Up: Int64
     @Tag["down"]
@@ -71,10 +71,15 @@ public class Traffic {
         this.UpTotal = upTotal
         this.DownTotal = downTotal
     }
+
+    public func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit {
+        let _ = escapeHTML
+        sb.append("{\"up\":${Up},\"down\":${Down},\"upTotal\":${UpTotal},\"downTotal\":${DownTotal}}")
+    }
 }
 
 // MemoryUsage：/memory 输出。
-public class MemoryUsage {
+public class MemoryUsage <: JsonSerializable {
     @Tag["inuse"]
     public let Inuse: UInt64
     @Tag["oslimit"]
@@ -84,10 +89,15 @@ public class MemoryUsage {
         this.Inuse = inuse
         this.OSLimit = oslimit
     }
+
+    public func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit {
+        let _ = escapeHTML
+        sb.append("{\"inuse\":${Inuse},\"oslimit\":${OSLimit}}")
+    }
 }
 
 // Log：/logs 输出。
-public class Log {
+public class Log <: JsonSerializable {
     @Tag["type"]
     public let Type: String
     @Tag["payload"]
@@ -97,10 +107,18 @@ public class Log {
         this.Type = logType
         this.Payload = payload
     }
+
+    public func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit {
+        sb.append("{\"type\":")
+        WriteEscapedString(sb, Type, escapeHTML)
+        sb.append(",\"payload\":")
+        WriteEscapedString(sb, Payload, escapeHTML)
+        sb.append("}")
+    }
 }
 
 // LogStructured：/logs?format=structured 输出。
-public class LogStructured {
+public class LogStructured <: JsonSerializable {
     @Tag["time"]
     public let Time: String
     @Tag["level"]
@@ -114,12 +132,31 @@ public class LogStructured {
         this.Time = time
         this.Level = level
         this.Message = message
-        // json.Marshal 不支持定长 Array<T>，与上游恒为空切片等价
+        // 与上游恒为空切片等价
         this.Fields = ArrayList<LogStructuredField>()
+    }
+
+    public func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit {
+        sb.append("{\"time\":")
+        WriteEscapedString(sb, Time, escapeHTML)
+        sb.append(",\"level\":")
+        WriteEscapedString(sb, Level, escapeHTML)
+        sb.append(",\"message\":")
+        WriteEscapedString(sb, Message, escapeHTML)
+        sb.append(",\"fields\":[")
+        var i: Int64 = 0
+        while (i < Fields.size) {
+            if (i > 0) {
+                sb.append(",")
+            }
+            Fields[i].WriteJson(sb, escapeHTML)
+            i += 1
+        }
+        sb.append("]}")
     }
 }
 
-public class LogStructuredField {
+public class LogStructuredField <: JsonSerializable {
     @Tag["key"]
     public let Key: String
     @Tag["value"]
@@ -128,6 +165,14 @@ public class LogStructuredField {
     public init(key: String, value: String) {
         this.Key = key
         this.Value = value
+    }
+
+    public func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit {
+        sb.append("{\"key\":")
+        WriteEscapedString(sb, Key, escapeHTML)
+        sb.append(",\"value\":")
+        WriteEscapedString(sb, Value, escapeHTML)
+        sb.append("}")
     }
 }
 

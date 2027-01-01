@@ -13,6 +13,7 @@
 #   MUTSUMI_STD_MODE      default: dy-std (or static-std)
 #   MUTSUMI_OPT_FLAGS     default: -O2 --lto=thin -s
 #   MUTSUMI_LINK_FLAGS    default: --gc-sections -Bsymbolic
+#   MUTSUMI_DISABLE_REFLECT  default: 0 (set to 1 to pass --disable-reflection)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,6 +32,11 @@ BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-ohos-build.XXXXXX
 MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
 MUTSUMI_OPT_FLAGS="${MUTSUMI_OPT_FLAGS:--O2 --lto=thin -s}"
 MUTSUMI_LINK_FLAGS="${MUTSUMI_LINK_FLAGS:---gc-sections -Bsymbolic}"
+MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-0}"
+MUTSUMI_REFLECT_FLAGS=""
+if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
+    MUTSUMI_REFLECT_FLAGS="--disable-reflection"
+fi
 KEEP_BUILD_ROOT="${KEEP_BUILD_ROOT:-0}"
 
 LLVM_HOME="$OHOS_NATIVE/llvm"
@@ -91,9 +97,50 @@ mutsumi_contract = { path = "../modules/mutsumi/contract" }
 mutsumi_log = { path = "../modules/mutsumi/log" }
 
 [target.aarch64-linux-ohos]
-compile-option = "$MUTSUMI_OPT_FLAGS --$MUTSUMI_STD_MODE --sysroot=$SYSROOT -B $OHOS_CRT_DIR"
+compile-option = "$MUTSUMI_OPT_FLAGS ${MUTSUMI_REFLECT_FLAGS:+$MUTSUMI_REFLECT_FLAGS }--$MUTSUMI_STD_MODE --sysroot=$SYSROOT -B $OHOS_CRT_DIR"
 link-option = "-L$SYSROOT/usr/lib/aarch64-linux-ohos -L$LLVM_HOME/lib/aarch64-linux-ohos -L$LLVM_HOME/lib/clang/15.0.4/lib/aarch64-linux-ohos -L$OPENSSL_OHOS_DIR/lib -lquictlsbridge -lssl -lcrypto -ldl -lm $MUTSUMI_LINK_FLAGS"
 EOF
+
+if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
+    python3 - "$BUILD_ROOT/src/modules" "aarch64-linux-ohos" <<'PY'
+import glob
+import os
+import sys
+
+modules_root, triple = sys.argv[1], sys.argv[2]
+target_header = f"[target.{triple}]"
+for path in glob.glob(os.path.join(modules_root, "**", "cjpm.toml"), recursive=True):
+    lines = open(path).read().splitlines()
+    out = []
+    in_target = False
+    found_target = False
+    found_co = False
+
+    for line in lines:
+        if line.startswith("["):
+            if in_target and not found_co:
+                out.append('compile-option = "--disable-reflection"')
+            in_target = False
+            found_co = False
+            if line == target_header:
+                in_target = True
+                found_target = True
+        if in_target and line.startswith("compile-option") and not line.startswith("#"):
+            found_co = True
+            if "--disable-reflection" not in line:
+                line = line.rstrip('"') + ' --disable-reflection"'
+        out.append(line)
+    if in_target and not found_co:
+        out.append('compile-option = "--disable-reflection"')
+    if not found_target:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(target_header)
+        out.append('compile-option = "--disable-reflection"')
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+PY
+fi
 
 cat > "$BUILD_ROOT/src/mutsumi_so/src/mutsumi_so.cj" <<'EOF'
 package mutsumi_so
@@ -138,11 +185,13 @@ DT_NEEDED="$("$LLVM_BIN/llvm-readelf" -dW "$SO_PATH" | sed -n 's/.*Shared librar
 STD_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std' || true)"
 SSL_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -Ec '^lib(ssl|crypto)\.so\.4$' || true)"
 BRIDGE_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libquictlsbridge\.so$' || true)"
+REFLECT_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-reflect\.so' || true)"
 
 echo "MUTSUMI_CJ_COUNT=$MUTSUMI_CJ_COUNT"
 echo "STD_NEEDED_COUNT=$STD_NEEDED_COUNT"
 echo "SSL_NEEDED_COUNT=$SSL_NEEDED_COUNT"
 echo "BRIDGE_NEEDED_COUNT=$BRIDGE_NEEDED_COUNT"
+echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
 
 if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ]; then
     echo "ERROR: verification gate failed!" >&2
@@ -150,6 +199,10 @@ if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE
 fi
 if [ "$MUTSUMI_STD_MODE" = "static-std" ] && [ "$STD_NEEDED_COUNT" -ne 0 ]; then
     echo "ERROR: static-std still has $STD_NEEDED_COUNT libcangjie-std DT_NEEDED" >&2
+    exit 1
+fi
+if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ] && [ "$REFLECT_NEEDED_COUNT" -ne 0 ]; then
+    echo "ERROR: --disable-reflection still has $REFLECT_NEEDED_COUNT libcangjie-std-reflect DT_NEEDED" >&2
     exit 1
 fi
 
