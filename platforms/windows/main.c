@@ -16,7 +16,15 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 #include <stdint.h>
 #include <ctype.h>
 #include "ca_export.h"
+#include "proxy_policy.h"
 #include "ui_html_gen.h"
+
+#define PP_ASSERT_CONST(cond, tag) typedef char pp_assert_##tag[(cond) ? 1 : -1]
+PP_ASSERT_CONST(PP_CTRL_C_EVENT == CTRL_C_EVENT, ctrl_c);
+PP_ASSERT_CONST(PP_CTRL_BREAK_EVENT == CTRL_BREAK_EVENT, ctrl_break);
+PP_ASSERT_CONST(PP_CTRL_CLOSE_EVENT == CTRL_CLOSE_EVENT, ctrl_close);
+PP_ASSERT_CONST(PP_CTRL_LOGOFF_EVENT == CTRL_LOGOFF_EVENT, ctrl_logoff);
+PP_ASSERT_CONST(PP_CTRL_SHUTDOWN_EVENT == CTRL_SHUTDOWN_EVENT, ctrl_shutdown);
 
 #define swprintf _snwprintf
 
@@ -54,6 +62,7 @@ static PROCESS_INFORMATION g_core_pi;
 static BOOL    g_core_running = FALSE;
 static BOOL    g_headless = FALSE;
 static BOOL    g_sysproxy_on = FALSE;
+static volatile LONG g_proxy_restore_done = 0;
 static volatile LONG g_running = 1;
 static int     g_mixed_port = 17890;
 static char    g_ctrl_host[64] = "127.0.0.1";
@@ -389,22 +398,80 @@ static char *ensure_controller_in_yaml(const char *raw, size_t raw_len, size_t *
 
 static BOOL set_wininet_proxy(BOOL enable, int port) {
     if (g_headless) return TRUE; /* Never touch host WinINET in headless test */
+    EnterCriticalSection(&g_lock);
     HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_INET_SETTINGS, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS)
+    BOOL ok = FALSE;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_INET_SETTINGS, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+        LeaveCriticalSection(&g_lock);
         return FALSE;
+    }
     DWORD en = enable ? 1 : 0;
-    RegSetValueExW(hKey, L"ProxyEnable", 0, REG_DWORD, (const BYTE *)&en, sizeof(en));
-    if (enable) {
+    ok = (RegSetValueExW(hKey, L"ProxyEnable", 0, REG_DWORD, (const BYTE *)&en, sizeof(en)) == ERROR_SUCCESS);
+    if (enable && ok) {
         wchar_t srv[64];
         swprintf(srv, 64, L"127.0.0.1:%d", port);
-        RegSetValueExW(hKey, L"ProxyServer", 0, REG_SZ, (const BYTE *)srv, (DWORD)((wcslen(srv) + 1) * sizeof(wchar_t)));
-        RegSetValueExW(hKey, L"ProxyOverride", 0, REG_SZ, (const BYTE *)PROXY_OVERRIDE, (DWORD)((wcslen(PROXY_OVERRIDE) + 1) * sizeof(wchar_t)));
+        srv[63] = L'\0';
+        ok = (RegSetValueExW(hKey, L"ProxyServer", 0, REG_SZ, (const BYTE *)srv, (DWORD)((wcslen(srv) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+        if (ok) {
+            ok = (RegSetValueExW(hKey, L"ProxyOverride", 0, REG_SZ, (const BYTE *)PROXY_OVERRIDE, (DWORD)((wcslen(PROXY_OVERRIDE) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+        }
     }
     RegCloseKey(hKey);
     InternetSetOptionW(NULL, INTERNET_OPTION_SETTINGS_CHANGED, NULL, 0);
     InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0);
-    g_sysproxy_on = enable;
+    if (ok) g_sysproxy_on = enable;
+    LeaveCriticalSection(&g_lock);
+    return ok;
+}
+
+/* Idempotent, lock-free and heap-free restore: safe from Ctrl handler / SEH / atexit.
+ * Only disables ProxyEnable when ProxyServer is still a 127.0.0.1 loopback endpoint,
+ * so a user proxy changed mid-session is never clobbered. */
+static void emergency_proxy_restore(void) {
+    if (InterlockedCompareExchange(&g_proxy_restore_done, 1, 0) != 0) return;
+    if (g_headless) return;
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_INET_SETTINGS, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hKey) != ERROR_SUCCESS)
+        return;
+    DWORD en = 0, en_sz = sizeof(en), type = 0;
+    wchar_t srv[128] = {0};
+    DWORD srv_sz = sizeof(srv);
+    BOOL touched = FALSE;
+    if (RegQueryValueExW(hKey, L"ProxyEnable", NULL, &type, (BYTE *)&en, &en_sz) == ERROR_SUCCESS &&
+        type == REG_DWORD && en == 1 &&
+        RegQueryValueExW(hKey, L"ProxyServer", NULL, &type, (BYTE *)srv, &srv_sz) == ERROR_SUCCESS &&
+        type == REG_SZ && srv_sz >= sizeof(wchar_t) && srv_sz <= sizeof(srv)) {
+        srv[(srv_sz / sizeof(wchar_t)) - 1] = L'\0';
+        if (proxy_policy_is_loopback_proxy_server(srv)) {
+            DWORD zero = 0;
+            touched = (RegSetValueExW(hKey, L"ProxyEnable", 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero)) == ERROR_SUCCESS);
+        }
+    }
+    RegCloseKey(hKey);
+    if (touched) {
+        InternetSetOptionW(NULL, INTERNET_OPTION_SETTINGS_CHANGED, NULL, 0);
+        InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0);
+    }
+    g_sysproxy_on = FALSE;
+}
+
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (!proxy_policy_ctrl_is_shutdown_event((unsigned long)ctrl_type)) return FALSE;
+    InterlockedExchange(&g_running, 0);
+    emergency_proxy_restore();
+    HWND h = g_hwnd;
+    if (h) PostMessageW(h, WM_CLOSE, 0, 0);
     return TRUE;
+}
+
+static void atexit_proxy_restore(void) {
+    emergency_proxy_restore();
+}
+
+static LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS *info) {
+    (void)info;
+    emergency_proxy_restore();
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 static void cleanup_stale_proxy_on_boot(void) {
@@ -412,14 +479,19 @@ static void cleanup_stale_proxy_on_boot(void) {
     HKEY hKey = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_INET_SETTINGS, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
         return;
-    DWORD en = 0, en_sz = sizeof(en);
+    DWORD en = 0, en_sz = sizeof(en), en_type = 0;
     wchar_t srv[128] = {0};
-    DWORD srv_sz = sizeof(srv);
-    RegQueryValueExW(hKey, L"ProxyEnable", NULL, NULL, (BYTE *)&en, &en_sz);
-    RegQueryValueExW(hKey, L"ProxyServer", NULL, NULL, (BYTE *)srv, &srv_sz);
+    DWORD srv_sz = sizeof(srv), srv_type = 0;
+    BOOL valid = (RegQueryValueExW(hKey, L"ProxyEnable", NULL, &en_type, (BYTE *)&en, &en_sz) == ERROR_SUCCESS &&
+        en_type == REG_DWORD && en_sz == sizeof(en) &&
+        RegQueryValueExW(hKey, L"ProxyServer", NULL, &srv_type, (BYTE *)srv, &srv_sz) == ERROR_SUCCESS &&
+        srv_type == REG_SZ && srv_sz >= sizeof(wchar_t) && srv_sz <= sizeof(srv));
     RegCloseKey(hKey);
-    if (en == 1 && wcsstr(srv, L"127.0.0.1:") == srv) {
-        set_wininet_proxy(FALSE, 0);
+    if (valid) {
+        srv[(srv_sz / sizeof(wchar_t)) - 1] = L'\0';
+        if (en == 1 && proxy_policy_is_loopback_proxy_server(srv)) {
+            set_wininet_proxy(FALSE, 0);
+        }
     }
 }
 
@@ -681,11 +753,12 @@ static void handle_client(SOCKET client) {
         BOOL want = (strstr(body, "true") != NULL);
         EnterCriticalSection(&g_lock);
         int port = g_mixed_port;
+        BOOL ok = set_wininet_proxy(want, port);
+        BOOL cur = g_sysproxy_on;
         LeaveCriticalSection(&g_lock);
-        set_wininet_proxy(want, port);
         char json[128];
-        int jn = snprintf(json, sizeof(json), "{\"ok\":true,\"enabled\":%s}", g_sysproxy_on ? "true" : "false");
-        send_http(client, 200, "OK", "application/json", json, (size_t)jn);
+        int jn = snprintf(json, sizeof(json), "{\"ok\":%s,\"enabled\":%s}", ok ? "true" : "false", cur ? "true" : "false");
+        send_http(client, ok ? 200 : 500, ok ? "OK" : "Internal Server Error", "application/json", json, (size_t)jn);
     } else if (strncmp(path, "/api/core/", 10) == 0) {
         proxy_to_core(client, method, path + 9, body, body_len, ctype);
     } else {
@@ -788,14 +861,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
             }
             return 0;
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
         case WM_ENDSESSION:
-            set_wininet_proxy(FALSE, 0);
-            EnterCriticalSection(&g_lock);
-            stop_core_locked();
-            LeaveCriticalSection(&g_lock);
+            if (wp == TRUE) {
+                InterlockedExchange(&g_running, 0);
+                emergency_proxy_restore();
+                EnterCriticalSection(&g_lock);
+                stop_core_locked();
+                LeaveCriticalSection(&g_lock);
+                PostQuitMessage(0);
+            }
             return 0;
         case WM_DESTROY:
+            InterlockedExchange(&g_running, 0);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
+            emergency_proxy_restore();
             PostQuitMessage(0);
             return 0;
     }
@@ -807,6 +889,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     if (lpCmd && strstr(lpCmd, "--headless-test")) g_headless = TRUE;
 
     InitializeCriticalSection(&g_lock);
+    SetUnhandledExceptionFilter(unhandled_exception_filter);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    atexit(atexit_proxy_restore);
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
@@ -840,9 +925,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     LeaveCriticalSection(&g_lock);
 
     if (!start_http_server()) {
+        emergency_proxy_restore();
         EnterCriticalSection(&g_lock);
         stop_core_locked();
         LeaveCriticalSection(&g_lock);
+        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+        SetUnhandledExceptionFilter(NULL);
+        WSACleanup();
+        DeleteCriticalSection(&g_lock);
         return 1;
     }
 
@@ -882,13 +972,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
         }
     }
 
-    g_running = 0;
+    InterlockedExchange(&g_running, 0);
     if (g_listen_sock != INVALID_SOCKET) closesocket(g_listen_sock);
-    set_wininet_proxy(FALSE, 0);
+    emergency_proxy_restore();
     EnterCriticalSection(&g_lock);
     stop_core_locked();
     LeaveCriticalSection(&g_lock);
     if (g_job) CloseHandle(g_job);
+    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+    SetUnhandledExceptionFilter(NULL);
     WSACleanup();
     DeleteCriticalSection(&g_lock);
     return 0;

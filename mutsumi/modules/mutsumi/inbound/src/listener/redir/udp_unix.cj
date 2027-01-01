@@ -7,15 +7,24 @@ package mutsumi_inbound.listener.redir
 //   - 回包 socket 以 IP_TRANSPARENT bind 到原目的地址，从该地址发给客户端。
 // 仅 IPv4；IPv6 透明 UDP 暂未实现。
 
+@When[os != "Windows"]
 import std.collection.{HashMap}
+@When[os != "Windows"]
 import std.convert.*
+@When[os != "Windows"]
 import std.sync.Mutex
 
+@When[os != "Windows"]
 import mutsumi_inbound.adapter.inbound
+@When[os != "Windows"]
 import mutsumi_base.common.net
+@When[os != "Windows"]
 import mutsumi_base.common.netip
+@When[os != "Windows"]
 import raana_pal as raana
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
+@When[os != "Windows"]
 import mutsumi_contract.constant
 
 // ===== libc FFI =====

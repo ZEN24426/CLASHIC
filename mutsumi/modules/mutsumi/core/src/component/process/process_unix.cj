@@ -12,13 +12,20 @@ package mutsumi_core.component.process
 // /proc/net/tcp 行格式（proc(5)）：
 //   sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ...
 
+@When[os != "Windows"]
 import std.collection.ArrayList
+@When[os != "Windows"]
 import std.fs
+@When[os != "Windows"]
 import std.sort.sort
 
+@When[os != "Windows"]
 import mutsumi_base.common.netip
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{SmallSlabPool}
+@When[os != "Windows"]
 import mutsumi_base.common.utils
+@When[os != "Windows"]
 import mutsumi_contract.constant
 
 // ===== libc FFI：readlink(2) =====

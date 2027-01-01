@@ -7,10 +7,14 @@ package mutsumi_base.common.net
 //   - 关闭先 EPOLL_CTL_DEL、置 closed，活跃 syscall 归零后再 close(fd)；
 //   - 读写各自带绝对 Unix 毫秒 deadline（0 表示无限等待）。
 
+@When[os != "Windows"]
 import std.sync.Mutex
 
+@When[os != "Windows"]
 import mutsumi_base.common.netip
+@When[os != "Windows"]
 import raana_pal as raana
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool,
     SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 

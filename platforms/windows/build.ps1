@@ -40,10 +40,35 @@ $BridgeC = Join-Path $RepoRoot "third_party\quictls\quic_tls_bridge.c"
 # The bridge must export every qh_tls_* the kernel declares (verify-bridge.sh checks the same
 # set on Linux). qh_tls_new_client_with_ca is the marker of the CA-injecting build: an older DLL
 # loads fine but kills the core at TLS client setup, so it is asserted explicitly.
-$BridgeRequiredExports = 16
 $BridgeMarkerExport = "qh_tls_new_client_with_ca"
 
 function Die { param([string]$Message) throw $Message }
+
+$AbiEnv = @{}
+$AbiEnvPath = Join-Path $RepoRoot "scripts\build-abi-matrix.env"
+if (-not (Test-Path -LiteralPath $AbiEnvPath)) { Die "missing ABI matrix env: $AbiEnvPath" }
+foreach ($line in (Get-Content -LiteralPath $AbiEnvPath)) {
+    $t = $line.Trim()
+    if (-not $t -or $t.StartsWith("#")) { continue }
+    $eq = $t.IndexOf("=")
+    if ($eq -gt 0) { $AbiEnv[$t.Substring(0, $eq).Trim()] = $t.Substring($eq + 1).Trim() }
+}
+$BridgeRequiredExports = [int]$AbiEnv["QUICTLS_EXPECTED_BRIDGE_COUNT"]
+$ExpectedCabiCount = [int]$AbiEnv["MUTSUMI_EXPECTED_CABI_COUNT"]
+$DisableReflect = ($AbiEnv["MUTSUMI_DEFAULT_DISABLE_REFLECT"] -eq "1")
+if ($env:MUTSUMI_DISABLE_REFLECT) { $DisableReflect = ($env:MUTSUMI_DISABLE_REFLECT -ne "0") }
+if ($BridgeRequiredExports -le 0 -or $ExpectedCabiCount -le 0) {
+    Die "invalid ABI matrix values in ${AbiEnvPath}: bridge=$BridgeRequiredExports cabi=$ExpectedCabiCount"
+}
+$KernelRoot = $env:CLASHIC_KERNEL_ROOT
+if (-not $KernelRoot) {
+    $kernelPathFile = Join-Path $RepoRoot "adapter\kernel.path"
+    if (Test-Path -LiteralPath $kernelPathFile) {
+        $relKernel = @(Get-Content -LiteralPath $kernelPathFile | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith("#") } | Select-Object -First 1)
+        if ($relKernel.Count -gt 0) { $KernelRoot = Join-Path $RepoRoot $relKernel[0].Trim() }
+    }
+}
+if (-not $KernelRoot) { $KernelRoot = Join-Path $RepoRoot "mutsumi" }
 
 function Find-FirstExisting {
     param([string[]]$Candidates)
@@ -351,9 +376,9 @@ $BridgeDll = Join-Path $BridgeDir "quictlsbridge.dll"
 $BridgeLib = Join-Path $BridgeDir "quictlsbridge.lib"
 
 if (-not $ShellOnly) {
-    Step "target 1/3: quictlsbridge.dll (/O2 /W3 /WX /LD)"
+    Step "target 1/3: quictlsbridge.dll (/O2 /W3 /WX /LD, OpenSSL no-deprecated)"
     $incArg = if ($OpenSslDev.IncludeDir) { "/I`"$($OpenSslDev.IncludeDir)`"" } else { "" }
-    $bridgeCmd = "cl.exe /nologo /O2 /W3 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS " +
+    $bridgeCmd = "cl.exe /nologo /O2 /W3 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DOPENSSL_NO_DEPRECATED=1 " +
         "/I`"$WinDir`" $incArg /Fo`"$ObjDir\quic_tls_bridge.obj`" " +
         "/Fe`"$BridgeDll`" `"$BridgeC`" " +
         "/link /DLL /IMPLIB:`"$BridgeLib`" `"$($OpenSslDev.SslLib)`" `"$($OpenSslDev.CryptoLib)`" ws2_32.lib"
@@ -363,19 +388,32 @@ if (-not $ShellOnly) {
         Die "quictlsbridge.dll build failed (rc=$($bridge.Rc)), see $($bridge.Log)"
     }
     $bridgeWarn = @($bridge.Text | Where-Object { $_ -match "warning" })
+    if ($bridgeWarn.Count -gt 0) { Die "quictlsbridge.dll build emitted $($bridgeWarn.Count) warning line(s) (gate: 0)." }
     Write-Output "    bridge: 0 error / $($bridgeWarn.Count) warning -> $BridgeDll"
 
     $exp = Invoke-Vc -CmdLine "$DumpbinCmd /EXPORTS `"$BridgeDll`"" -LogName "bridge-exports.log"
     if ($exp.Rc -ne 0) { Die "dumpbin /EXPORTS failed (rc=$($exp.Rc)), see $($exp.Log)" }
     $qhExports = @($exp.Text | ForEach-Object { ($_.Trim() -split "\s+")[-1] } |
         Where-Object { $_ -like "qh_tls_*" } | Sort-Object -Unique)
-    if ($qhExports.Count -lt $BridgeRequiredExports) {
-        Die "quictlsbridge.dll exports only $($qhExports.Count) qh_tls_* symbols (need >= $BridgeRequiredExports): this is not the CA-injecting bridge build."
+    $kernelModules = Join-Path $KernelRoot "modules"
+    if (-not (Test-Path -LiteralPath $kernelModules)) { Die "kernel modules dir not found: $kernelModules" }
+    $qhDeclared = @(Get-ChildItem -Path $kernelModules -Recurse -Filter "*.cj" -File |
+        Select-String -Pattern "qh_tls_[A-Za-z0-9_]+" -AllMatches |
+        ForEach-Object { $_.Matches } | ForEach-Object { $_.Value } | Sort-Object -Unique)
+    if ($qhExports.Count -ne $BridgeRequiredExports -or $qhDeclared.Count -ne $BridgeRequiredExports -or
+        (Compare-Object -ReferenceObject $qhExports -DifferenceObject $qhDeclared)) {
+        Die "quictlsbridge.dll export set mismatch: exported=$($qhExports.Count) declared=$($qhDeclared.Count) expected=$BridgeRequiredExports; diff=$((Compare-Object -ReferenceObject $qhExports -DifferenceObject $qhDeclared | ForEach-Object { $_.InputObject }) -join ',')"
     }
     if (-not ($qhExports -contains $BridgeMarkerExport)) {
         Die "quictlsbridge.dll lacks ${BridgeMarkerExport}: an older bridge would load fine and then fail every TLS client handshake."
     }
-    Write-Output "    exports: $($qhExports.Count) qh_tls_* (gate >= $BridgeRequiredExports, $BridgeMarkerExport present)"
+    $cabiSrc = Join-Path $KernelRoot "modules\mortis\ctl\src\embed\cabi.cj"
+    if (-not (Test-Path -LiteralPath $cabiSrc)) { Die "missing kernel C ABI source: $cabiSrc" }
+    $cabiDeclCount = ([regex]::Matches([System.IO.File]::ReadAllText($cabiSrc), 'func\s+mutsumi_cj_[A-Za-z0-9_]+\s*\(')).Count
+    if ($cabiDeclCount -ne $ExpectedCabiCount) {
+        Die "kernel cabi.cj declares $cabiDeclCount mutsumi_cj_* functions, expected $ExpectedCabiCount"
+    }
+    Write-Output "    exports: $($qhExports.Count)/$BridgeRequiredExports qh_tls_* exact set match ($BridgeMarkerExport present); cabi.cj declares $cabiDeclCount/$ExpectedCabiCount mutsumi_cj_*"
 
     # ---------------------------------------------------------------- 2. import library shims
     Step "link shims: lld-coff import library copies -> $LibDir"
@@ -399,8 +437,11 @@ if (-not $ShellOnly) {
     }
     Write-Output "    LIBRARY_PATH (child process only) = $LibDir"
 
-    Step "target 2/3: clashic-core.exe (cjpm build --release)"
+    Step "target 2/3: clashic-core.exe (cjpm build --release, disable-reflection=$DisableReflect)"
     $CjpmExe = $CangjieSdk.CjpmExe
+    $CoreCjpm = Join-Path $CoreDir "cjpm.toml"
+    $prevCjpmBytes = [System.IO.File]::ReadAllBytes($CoreCjpm)
+    $cjpmPatched = $false
     $prevPath = $env:PATH
     $prevLibraryPath = $env:LIBRARY_PATH
     try {
@@ -408,30 +449,59 @@ if (-not $ShellOnly) {
         $pathParts = @(@($CjBin, $CjToolsBin) + $CjRuntimeDirs + @($OpenSslDev.BinDir) + @($prevPath)) |
             Where-Object { $_ }
         $env:PATH = $pathParts -join ";"
+        if ($DisableReflect) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $tomlText = [System.IO.File]::ReadAllText($CoreCjpm, $utf8NoBom)
+            $eol = if ($tomlText.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $targetHeader = "[target.x86_64-w64-mingw32]"
+            if (-not $tomlText.Contains($targetHeader)) {
+                Die "core/cjpm.toml has no $targetHeader section for temporary --disable-reflection patch"
+            }
+            # compile-option covers the root package; override-compile-option appends to all dependencies.
+            # Restored byte-for-byte in finally so the tracked manifest never stays modified.
+            $coLine = 'compile-option = "-O2 --disable-reflection"'
+            $overrideLine = 'override-compile-option = "--disable-reflection"'
+            $sectionPattern = '(?m)(\[target\.x86_64-w64-mingw32\]\r?\n)compile-option\s*=\s*"[^"]*"'
+            if ([regex]::IsMatch($tomlText, $sectionPattern)) {
+                $tomlText = [regex]::Replace($tomlText, $sectionPattern, "`$1" + $coLine + $eol + $overrideLine)
+            } else {
+                $tomlText = $tomlText.Replace($targetHeader, $targetHeader + $eol + $coLine + $eol + $overrideLine)
+            }
+            [System.IO.File]::WriteAllText($CoreCjpm, $tomlText, $utf8NoBom)
+            $cjpmPatched = $true
+        }
         $core = Invoke-Vc -NoVcVars -CmdLine "cd /d `"$CoreDir`" && `"$CjpmExe`" build --release" -LogName "cjpm-build-release.log"
         foreach ($l in $core.Text) { Write-Output "    $l" }
         $coreRc = $core.Rc
         $coreLog = $core.Log
     } finally {
+        if ($cjpmPatched -and (Test-Path -LiteralPath $CoreCjpm)) {
+            [System.IO.File]::WriteAllBytes($CoreCjpm, $prevCjpmBytes)
+        }
         if ($null -eq $prevPath) { Remove-Item Env:\PATH -ErrorAction SilentlyContinue } else { $env:PATH = $prevPath }
         if ($null -eq $prevLibraryPath) { Remove-Item Env:\LIBRARY_PATH -ErrorAction SilentlyContinue } else { $env:LIBRARY_PATH = $prevLibraryPath }
     }
     if ($coreRc -ne 0 -or -not (Test-Path -LiteralPath $CoreExe)) {
         Die "cjpm build --release failed (rc=$coreRc), see $coreLog"
     }
-    # cjpm prints a diagnostic across two lines ("warning: ..." then " ==> path:line:col:"), so the
-    # path line is the only thing that identifies the offending file; filtering on the word "warning"
-    # would never see a path and the gate would sit at zero whatever the compiler emitted.
-    $coreLogLines = @(Get-Content -LiteralPath $coreLog -ErrorAction SilentlyContinue)
-    $coreSrcWin = (Join-Path $CoreDir "src") + "\"
-    $coreSrcPos = ((Join-Path $CoreDir "src") -replace "\\", "/") + "/"
-    $coreDiag = @($coreLogLines | Where-Object { $_.Contains($coreSrcWin) -or $_.Contains($coreSrcPos) })
-    $warnLines = @($coreLogLines | Where-Object { $_ -match "warning" }).Count
-    if ($coreDiag.Count -gt 0) {
-        foreach ($l in $coreDiag | Select-Object -First 8) { Write-Output "      $l" }
-        Die "core/src emitted $($coreDiag.Count) diagnostic line(s) on the Windows target (gate: 0)."
+    $escChar = [char]27
+    $coreLogLines = @(Get-Content -LiteralPath $coreLog -ErrorAction SilentlyContinue | ForEach-Object {
+        $_ -replace ($escChar + "\[[0-9;]*m"), ""
+    })
+    $warnLines = @($coreLogLines | Where-Object { $_ -match "^\s*warning:" }).Count
+    $errLines = @($coreLogLines | Where-Object { $_ -match "^\s*error:" }).Count
+    if ($warnLines -gt 0 -or $errLines -gt 0) {
+        foreach ($l in ($coreLogLines | Where-Object { $_ -match "^\s*(warning|error):" } | Select-Object -First 8)) { Write-Output "      $l" }
+        Die "clashic-core.exe Windows build log has $warnLines warning / $errLines error lines (gate: 0)."
     }
-    Write-Output "    clashic-core.exe built: core/src diagnostics $($coreDiag.Count) of $warnLines warning lines in log (gate: 0)"
+    Write-Output "    clashic-core.exe built: 0 error / $warnLines warning lines in full log (gate: 0)"
+    if ($DisableReflect) {
+        $coreDeps = Invoke-Vc -CmdLine "$DumpbinCmd /DEPENDENTS `"$CoreExe`"" -LogName "core-dependents.log"
+        if ($coreDeps.Rc -ne 0) { Die "dumpbin /DEPENDENTS failed for $CoreExe (rc=$($coreDeps.Rc))" }
+        $reflectDeps = @($coreDeps.Text | Where-Object { $_ -match "reflect.*\.dll" })
+        if ($reflectDeps.Count -gt 0) { Die "clashic-core.exe still depends on reflect runtime DLL: $($reflectDeps -join ', ')" }
+        Write-Output "    core imports: 0 reflect runtime DLL (reflect gate passed)"
+    }
 }
 
 # ---------------------------------------------------------------- 3. clashic.exe
@@ -439,7 +509,7 @@ if (-not $ShellOnly) {
 Step "target 3/3: clashic.exe ($SelectedCompiler)"
 $OutExe = Join-Path $OutDir "clashic.exe"
 if ($SelectedCompiler -eq "clang") {
-    & $ClangExe -O2 -mwindows `
+    & $ClangExe -O2 -Wall -Wextra -Werror -mwindows `
         -I"$WinDir" `
         -o $OutExe `
         $MainC `
@@ -453,6 +523,7 @@ if ($SelectedCompiler -eq "clang") {
     if ($shell.Rc -ne 0 -or -not (Test-Path -LiteralPath $OutExe)) { Die "clashic.exe build failed (rc=$($shell.Rc)), see $($shell.Log)" }
     $shellWarn = @($shell.Text | Where-Object { $_ -match "warning" })
     Write-Output "    clashic.exe: 0 error / $($shellWarn.Count) warning"
+    if ($shellWarn.Count -gt 0) { Die "clashic.exe emitted $($shellWarn.Count) warning line(s) (gate: 0)." }
 }
 
 if ($ShellOnly) {

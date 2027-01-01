@@ -17,11 +17,16 @@ package mutsumi_base.common.net
 // （x86_64 与 aarch64-linux/OHOS 同值），无架构相关 syscall 号；
 // 非 Linux 目标可 keep sysnet.cj 的 std.net 适配层做回退。
 
+@When[os != "Windows"]
 import std.sync.Mutex
+@When[os != "Windows"]
 import std.time.DateTime
 
+@When[os != "Windows"]
 import mutsumi_base.common.netip
+@When[os != "Windows"]
 import raana_pal as raana
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{RawSlab, DefaultRawSlabPool, RelaySlabPool, CopyArrayToRaw, CopyRawToArray}
 
 // ---------------------------------------------------------------------------

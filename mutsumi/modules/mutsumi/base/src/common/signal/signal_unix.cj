@@ -1,6 +1,8 @@
 package mutsumi_base.common.signal
 
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{TinySlabPool, CopyArrayToRaw, CopyRawToArray}
+@When[os != "Windows"]
 import raana_pal as raana
 
 // 信号处理（对齐上游 main.go:237-252 的 signal.Notify 语义）。
