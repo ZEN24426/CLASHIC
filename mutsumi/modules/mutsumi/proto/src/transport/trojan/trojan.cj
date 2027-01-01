@@ -105,6 +105,7 @@ let trojanReadFlushWaitMs: Int64 = 15
 public class StreamConn <: net.Conn & net.SlabConn & net.WithUpstream {
     private let conn: net.Conn
     private let slabInner: Option<net.SlabConn>
+    private var slabScratch: Array<Byte> = Array<Byte>(0, repeat: 0)
     private let header: Array<Byte>
     private let readFlushWaitMs: Int64
     private let headerSent: AtomicBool = AtomicBool(false)
@@ -216,10 +217,13 @@ public class StreamConn <: net.Conn & net.SlabConn & net.WithUpstream {
         match (slabInner) {
             case Some(si) => return si.ReadSlab(slab)
             case None =>
-                let tmp = Array<Byte>(slab.size, repeat: 0)
-                let (n, err) = conn.Read(tmp, 0, slab.size)
+                // 非 SlabConn 底层复用 scratch（稳态 0 分配），消除每次 ReadSlab 大数组分配。
+                if (slabScratch.size < slab.size) {
+                    slabScratch = Array<Byte>(slab.size, repeat: 0)
+                }
+                let (n, err) = conn.Read(slabScratch, 0, slab.size)
                 if (n > 0) {
-                    CopyArrayToRaw(tmp, 0, slab.ptr, n)
+                    CopyArrayToRaw(slabScratch, 0, slab.ptr, n)
                 }
                 return (n, err)
         }
@@ -233,11 +237,13 @@ public class StreamConn <: net.Conn & net.SlabConn & net.WithUpstream {
             match (slabInner) {
                 case Some(si) => return si.WriteSlab(slab, length)
                 case None =>
-                    let tmp = Array<Byte>(length, repeat: 0)
-                    if (length > 0) {
-                        CopyRawToArray(slab.ptr, tmp, 0, length)
+                    if (slabScratch.size < length) {
+                        slabScratch = Array<Byte>(length, repeat: 0)
                     }
-                    return writeAllTrojan(conn, tmp)
+                    if (length > 0) {
+                        CopyRawToArray(slab.ptr, slabScratch, 0, length)
+                    }
+                    return writeAllTrojan(conn, slabScratch[0..length])
             }
         }
         headerMu.lock()
@@ -263,11 +269,13 @@ public class StreamConn <: net.Conn & net.SlabConn & net.WithUpstream {
         match (slabInner) {
             case Some(si) => return si.WriteSlab(slab, length)
             case None =>
-                let tmp = Array<Byte>(length, repeat: 0)
-                if (length > 0) {
-                    CopyRawToArray(slab.ptr, tmp, 0, length)
+                if (slabScratch.size < length) {
+                    slabScratch = Array<Byte>(length, repeat: 0)
                 }
-                return writeAllTrojan(conn, tmp)
+                if (length > 0) {
+                    CopyRawToArray(slab.ptr, slabScratch, 0, length)
+                }
+                return writeAllTrojan(conn, slabScratch[0..length])
         }
     }
 

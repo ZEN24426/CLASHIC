@@ -10,7 +10,7 @@ package mutsumi_base.common.net
 //   - TcpSocket/UdpSocket 读写超时 prop：readTimeout/receiveTimeout 等 Option<Duration>。
 //   - TcpSocket.bindToDevice（UdpSocket 无此成员）；SO_MARK 等经 setSocketOptionIntNative。
 
-import std.net.{TcpSocket, TcpServerSocket, SocketAddress, IPSocketAddress, IPAddress, SocketTimeoutException}
+import std.net.{TcpSocket, TcpServerSocket, SocketAddress, IPSocketAddress, IPAddress, OptionLevel, OptionName, SocketTimeoutException}
 import std.sync.Mutex
 import std.time.DateTime
 import mutsumi_base.common.netip
@@ -70,6 +70,12 @@ public class SysTCPConn <: Conn {
 
     public init(sock: TcpSocket) {
         this.sock = sock
+        try {
+            this.sock.setSocketOptionBool(OptionLevel.TCP, OptionName.TCP_NODELAY, true)
+        } catch (_: Exception) {}
+        try {
+            this.sock.setSocketOptionBool(OptionLevel.SOCKET, OptionName.SO_KEEPALIVE, true)
+        } catch (_: Exception) {}
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -78,15 +84,11 @@ public class SysTCPConn <: Conn {
         }
         try {
             var n: Int64 = 0
-            // std.net read 无 offset/length；快路径直读，慢路径精确分配
+            // 拷贝变化：切片视图直读调用方缓冲，2 次拷贝（tmp+逐字节回拷）降为 0 次中转拷贝、0 次分配
             if (offset == 0 && length == buffer.size) {
                 n = sock.read(buffer)
             } else {
-                let tmp = Array<Byte>(length, repeat: 0)
-                n = sock.read(tmp)
-                for (i in 0..n) {
-                    buffer[offset + i] = tmp[i]
-                }
+                n = sock.read(buffer[offset..offset + length])
             }
             if (n == 0) {
                 // 对端关闭（netprobe 实测：std.net read EOF 返回 0 不抛）

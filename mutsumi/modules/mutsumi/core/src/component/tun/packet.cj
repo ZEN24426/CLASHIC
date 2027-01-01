@@ -88,22 +88,32 @@ func getBe32(b: Array<Byte>, off: Int64): Int64 {
         (Int64(UInt32(b[off + 2])) << 8) | Int64(UInt32(b[off + 3]))
 }
 
+// sliceOf 必须返回独立数组：route_proxy/udp_proxy 会把 Payload/SrcIP 跨包持有到引擎下一轮 Read 之后，
+// 若改成复用缓冲的切片视图会被下一包覆盖。此处仅把逐字节循环换成切片块拷贝。
 func sliceOf(b: Array<Byte>, start: Int64, end: Int64): Array<Byte> {
     let n = end - start
     let out = Array<Byte>(n, repeat: 0)
-    for (i in 0..n) {
-        out[i] = b[start + i]
+    if (n > 0) {
+        out[0..n] = b[start..end]
     }
     return out
 }
 
 
-// sum16：按大端 16 位累加 data[start..end)。
+// sum16：按大端 16 位累加 data[start..end)（返回未回卷和）。
+// 4×16 位字展开累加（每轮 8 字节），把循环/边界判断开销摊薄 4 倍，数学上与逐字累加严格等价。
 func sum16(data: Array<Byte>, start: Int64, end: Int64): Int64 {
     var sum: Int64 = 0
     var i = start
+    while (i + 8 <= end) {
+        sum += ((Int64(UInt32(data[i])) << 8) | Int64(UInt32(data[i + 1]))) +
+            ((Int64(UInt32(data[i + 2])) << 8) | Int64(UInt32(data[i + 3]))) +
+            ((Int64(UInt32(data[i + 4])) << 8) | Int64(UInt32(data[i + 5]))) +
+            ((Int64(UInt32(data[i + 6])) << 8) | Int64(UInt32(data[i + 7])))
+        i += 8
+    }
     while (i + 1 < end) {
-        sum += be16(data, i)
+        sum += (Int64(UInt32(data[i])) << 8) | Int64(UInt32(data[i + 1]))
         i += 2
     }
     if (i < end) {
@@ -220,8 +230,8 @@ public func BuildIPv4Udp(srcIP: Array<Byte>, dstIP: Array<Byte>,
     putBe16(out, 22, dstPort)
     putBe16(out, 24, 8 + payload.size)
     putBe16(out, 26, 0)
-    for (i in 0..payload.size) {
-        out[28 + i] = payload[i]
+    if (payload.size > 0) {
+        out[28..total] = payload[0..payload.size]
     }
     var pseudo: Int64 = 0
     pseudo += sum16(srcIP, 0, 4)
@@ -252,8 +262,8 @@ public func BuildIPv6Udp(srcIP: Array<Byte>, dstIP: Array<Byte>,
     putBe16(out, 42, dstPort)
     putBe16(out, 44, 8 + payload.size)
     putBe16(out, 46, 0)
-    for (i in 0..payload.size) {
-        out[48 + i] = payload[i]
+    if (payload.size > 0) {
+        out[48..total] = payload[0..payload.size]
     }
     var pseudo: Int64 = 0
     pseudo += sum16(srcIP, 0, 16)
@@ -308,8 +318,8 @@ public func BuildIPv4Tcp(srcIP: Array<Byte>, dstIP: Array<Byte>,
     putBe16(out, 34, window)
     putBe16(out, 36, 0)
     putBe16(out, 38, 0)
-    for (i in 0..payload.size) {
-        out[40 + i] = payload[i]
+    if (payload.size > 0) {
+        out[40..total] = payload[0..payload.size]
     }
     var pseudo: Int64 = 0
     pseudo += sum16(srcIP, 0, 4)
@@ -346,8 +356,8 @@ public func BuildIPv6Tcp(srcIP: Array<Byte>, dstIP: Array<Byte>,
     putBe16(out, 54, window)
     putBe16(out, 56, 0)
     putBe16(out, 58, 0)
-    for (i in 0..payload.size) {
-        out[60 + i] = payload[i]
+    if (payload.size > 0) {
+        out[60..total] = payload[0..payload.size]
     }
     var pseudo: Int64 = 0
     pseudo += sum16(srcIP, 0, 16)

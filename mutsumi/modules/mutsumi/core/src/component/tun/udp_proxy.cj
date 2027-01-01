@@ -124,10 +124,8 @@ class UdpFlow {
             let (n, _, re) = c.ReadFrom(buf, 0, buf.size)
             if (n > 0) {
                 this.lastMs = nowMs()
-                let payload = Array<Byte>(n, repeat: 0)
-                for (i in 0..n) {
-                    payload[i] = buf[i]
-                }
+                // 切片视图直传 BuildIPv*Udp（内部一次性块拷贝进新包），省 1 次临时分配+拷贝。
+                let payload = buf[0..n]
                 let pkt = if (this.version == 4) {
                     BuildIPv4Udp(this.dstIP, this.srcIP, this.dstPort, this.srcPort, payload)
                 } else {

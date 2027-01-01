@@ -102,10 +102,9 @@ public class TunEngine {
             if (n <= 0) {
                 return
             }
-            let pkt = Array<Byte>(n, repeat: 0)
-            for (i in 0..n) {
-                pkt[i] = buf[i]
-            }
+            // 零拷贝视图直传：ParseIPPacket 的地址/载荷字段均由 sliceOf 深拷贝为独立数组，
+            // TryIcmp* 亦只读 pkt 生成新回复数组，无任何切片逃逸到下一轮 Read（每包省 1 次分配+1 次整包拷贝）。
+            let pkt = buf[0..n]
             let (parsedOpt, perr) = ParseIPPacket(pkt)
             if (perr.isSome() || parsedOpt.isNone()) {
                 this.otherCount.fetchAdd(1)
@@ -173,29 +172,13 @@ public func TryIcmpEcho(pkt: Array<Byte>): Option<Array<Byte>> {
         return None
     }
     let out = Array<Byte>(pkt.size, repeat: 0)
-    for (i in 0..pkt.size) { out[i] = pkt[i] }
-    for (i in 0..4) {
-        out[12 + i] = pkt[16 + i]
-        out[16 + i] = pkt[12 + i]
-    }
+    out[0..out.size] = pkt[0..pkt.size]
+    out[12..16] = pkt[16..20]
+    out[16..20] = pkt[12..16]
     out[ic] = 0
     out[ic + 2] = 0
     out[ic + 3] = 0
-    var sum: Int64 = 0
-    var i: Int64 = ic
-    while (i + 1 < out.size) {
-        sum += Int64(out[i]) * 256 + Int64(out[i + 1])
-        i += 2
-    }
-    if (i < out.size) {
-        sum += Int64(out[i]) * 256
-    }
-    while ((sum >> 16) != 0) {
-        sum = (sum & 0xffff) + (sum >> 16)
-    }
-    let csum = Int64((sum ^ 0xffff) & 0xffff)
-    out[ic + 2] = UInt8((csum >> 8) & 0xff)
-    out[ic + 3] = UInt8(csum & 0xff)
+    putBe16(out, ic + 2, checksum16(out, ic, out.size))
     return Some(out)
 }
 
@@ -215,38 +198,19 @@ public func TryIcmpv6Echo(pkt: Array<Byte>): Option<Array<Byte>> {
         return None
     }
     let out = Array<Byte>(pkt.size, repeat: 0)
-    for (i in 0..pkt.size) { out[i] = pkt[i] }
-    for (i in 0..16) {
-        out[8 + i] = pkt[24 + i]
-        out[24 + i] = pkt[8 + i]
-    }
+    out[0..out.size] = pkt[0..pkt.size]
+    out[8..24] = pkt[24..40]
+    out[24..40] = pkt[8..24]
     out[l4] = 129
     out[l4 + 2] = 0
     out[l4 + 3] = 0
-    var sum: Int64 = 0
-    // 伪头：src(16) + dst(16) + upperLen(4) + zeros(3) + next header(58)
-    var i: Int64 = 8
-    while (i < 40) {
-        sum += Int64(out[i]) * 256 + Int64(out[i + 1])
-        i += 2
-    }
+    // 伪头：src(16) + dst(16) 即 out[8..40]，再加 upperLen(4B 高低各 1 个 16 位字) + zeros(3B) + next header(58)
+    var pseudo: Int64 = sum16(out, 8, 40)
     let upperLen = Int64(out.size) - l4
-    sum += (upperLen >> 16) & 0xffff
-    sum += upperLen & 0xffff
-    sum += 58
-    i = l4
-    while (i + 1 < out.size) {
-        sum += Int64(out[i]) * 256 + Int64(out[i + 1])
-        i += 2
-    }
-    if (i < out.size) {
-        sum += Int64(out[i]) * 256
-    }
-    while ((sum >> 16) != 0) {
-        sum = (sum & 0xffff) + (sum >> 16)
-    }
-    let csum = Int64((sum ^ 0xffff) & 0xffff)
-    out[l4 + 2] = UInt8((csum >> 8) & 0xff)
-    out[l4 + 3] = UInt8(csum & 0xff)
+    pseudo += (upperLen >> 16) & 0xffff
+    pseudo += upperLen & 0xffff
+    pseudo += 58
+    let csum = (foldChecksum(pseudo + sum16(out, l4, out.size)) ^ 0xffff) & 0xffff
+    putBe16(out, l4 + 2, csum)
     return Some(out)
 }

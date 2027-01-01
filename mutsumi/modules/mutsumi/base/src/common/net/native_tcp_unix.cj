@@ -358,6 +358,15 @@ func ntcSetIntRaw(fd: Int32, level: Int32, opt: Int32, value: Int32): Int32 {
 }
 
 @When[os != "Windows"]
+public func ntcApplyTcpOptsBestEffort(fd: Int32): Unit {
+    let _ = ntcSetIntRaw(fd, ntcSolSocket, ntcSoKeepalive, 1)
+    let _ = ntcSetIntRaw(fd, ntcIpprotoTcp, ntcTcpKeepidle, 15)
+    let _ = ntcSetIntRaw(fd, ntcIpprotoTcp, ntcTcpKeepintvl, 15)
+    let _ = ntcSetIntRaw(fd, ntcIpprotoTcp, ntcTcpKeepcnt, 9)
+    let _ = ntcSetIntRaw(fd, ntcIpprotoTcp, ntcTcpNodelay, 1)
+}
+
+@When[os != "Windows"]
 public func NtcSetInt(fd: Int32, level: Int32, opt: Int32, value: Int32): Option<Exception> {
     let rc = ntcSetIntRaw(fd, level, opt, value)
     if (rc != 0) {
@@ -597,6 +606,40 @@ public class NativeTcpConn <: Conn & WriteCloser & SlabConn {
         let v = fd
         stateMu.unlock()
         return v
+    }
+
+    // 非阻塞 MSG_PEEK 探活：返回 1 空闲健康、0 对端关闭/连接失效、-1 有未读字节（均不消费数据）。
+    public func PeekIdleNonBlocking(): Int64 {
+        stateMu.lock()
+        if (closed || fd < 0) {
+            stateMu.unlock()
+            return 0
+        }
+        let f = fd
+        stateMu.unlock()
+        let slab = DefaultRawSlabPool.Borrow()
+        try {
+            while (true) {
+                let rc = unsafe { recv(f, slab.ptr, UIntNative(1), Int32(2 | 0x40)) }
+                if (rc == 0) {
+                    return 0
+                }
+                if (rc > 0) {
+                    return -1
+                }
+                let eno = ntcErrno()
+                if (eno == ntcEINTR) {
+                    continue
+                }
+                if (eno == ntcEAGAIN) {
+                    return 1
+                }
+                return 0
+            }
+            return 0
+        } finally {
+            DefaultRawSlabPool.Release(slab)
+        }
     }
 
     private func readAt(ptr: CPointer<UInt8>, want: Int64): (Int64, Option<Exception>) {
@@ -1071,7 +1114,7 @@ public class NativeTcpListener <: Listener {
                             throw rerr.getOrThrow()
                         }
                         let nslot = nslotOpt.getOrThrow()
-                        let _ = ntcSetIntRaw(newFd, ntcIpprotoTcp, ntcTcpNodelay, 1)
+                        ntcApplyTcpOptsBestEffort(newFd)
                         return NativeTcpConn(newFd, nslot)
                     }
                     if (eno == ntcEINTR) {

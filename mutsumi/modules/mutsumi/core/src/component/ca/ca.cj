@@ -20,6 +20,16 @@ private let MAX_MOBILE_CA_BYTES: Int64 = 4 * 1024 * 1024
 private let poolMutex = Mutex()
 private var poolPem: String = ""
 private var poolBytes: Int64 = 0
+private var poolGeneration: Int64 = 0
+
+public func CaPoolGeneration(): Int64 {
+    poolMutex.lock()
+    try {
+        return poolGeneration
+    } finally {
+        poolMutex.unlock()
+    }
+}
 
 func normalizePemEnding(pem: String): String {
     if (pem.endsWith("\n")) {
@@ -34,6 +44,7 @@ public func ResetCertificate(): Unit {
     try {
         poolPem = ""
         poolBytes = 0
+        poolGeneration += 1
     } finally {
         poolMutex.unlock()
     }
@@ -60,6 +71,7 @@ public func AddCertificatePem(pem: String): Option<Exception> {
         }
         poolPem += normalized
         poolBytes += addLen
+        poolGeneration += 1
     } finally {
         poolMutex.unlock()
     }

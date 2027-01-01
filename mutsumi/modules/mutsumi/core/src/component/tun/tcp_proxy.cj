@@ -162,10 +162,6 @@ class TcpFlow {
         while (true) {
             let (n, re) = c.Read(buf, 0, buf.size)
             if (n > 0) {
-                let chunk = Array<Byte>(n, repeat: 0)
-                for (i in 0..n) {
-                    chunk[i] = buf[i]
-                }
                 this.mux.lock()
                 if (this.closed) {
                     this.mux.unlock()
@@ -174,7 +170,8 @@ class TcpFlow {
                 let seq = this.serverNext
                 this.serverNext += n
                 let ack = this.clientNext
-                this.send(seq, ack, TcpFlagPSH | TcpFlagACK, chunk, true)
+                // 切片视图直传 send：send 内部组包已把载荷拷入独立 pkt（重传队列只持 pkt），不再中转 chunk。
+                this.send(seq, ack, TcpFlagPSH | TcpFlagACK, buf[0..n], true)
                 this.mux.unlock()
             }
             if (re.isSome()) {

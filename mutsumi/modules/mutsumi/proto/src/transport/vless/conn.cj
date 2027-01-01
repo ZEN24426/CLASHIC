@@ -10,15 +10,18 @@ package mutsumi_proto.transport.vless
 
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool.{RawSlab, CopyArrayToRaw, CopyRawToArray}
 
 // VlessConn wrapper a net.Conn with vless protocol
-public class VlessConn <: net.Conn {
+public class VlessConn <: net.Conn & net.SlabConn & net.WithUpstream {
     private let conn: net.Conn
     private let dst: DstAddr
     private let id: Array<Byte> // 16 bytes of uuid
     private let addons: Option<Addons>
     private var received: Bool
     private var sent: Bool
+    private let slabInner: Option<net.SlabConn>
+    private var slabScratch: Array<Byte> = Array<Byte>(0, repeat: 0)
 
     init(conn: net.Conn, id: Array<Byte>, addons: Option<Addons>, dst: DstAddr) {
         this.conn = conn
@@ -27,6 +30,77 @@ public class VlessConn <: net.Conn {
         this.dst = dst
         this.received = false
         this.sent = false
+        this.slabInner = net.SlabChain(conn)
+    }
+
+    // VlessConn 不在内部缓存数据（recvResponse 按精确长度读），打通 SlabChain 后稳态零拷贝直透内层 SlabConn。
+    public func ReadSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        if (!received) {
+            let err = recvResponse()
+            if (err.isSome()) {
+                return (0, err)
+            }
+            received = true
+        }
+        match (slabInner) {
+            case Some(si) => return si.ReadSlab(slab)
+            case None =>
+                if (slabScratch.size < slab.size) {
+                    slabScratch = Array<Byte>(slab.size, repeat: 0)
+                }
+                let (n, rerr) = conn.Read(slabScratch, 0, slab.size)
+                if (n > 0) {
+                    CopyArrayToRaw(slabScratch, 0, slab.ptr, n)
+                }
+                return (n, rerr)
+        }
+    }
+
+    public func WriteSlab(slab: RawSlab, length: Int64): Option<Exception> {
+        if (length < 0 || length > slab.size) {
+            return Some(IllegalArgumentException("vless: invalid slab write length ${length}"))
+        }
+        if (!sent) {
+            if (slabScratch.size < length) {
+                slabScratch = Array<Byte>(length, repeat: 0)
+            }
+            if (length > 0) {
+                CopyRawToArray(slab.ptr, slabScratch, 0, length)
+            }
+            let (_, werr) = Write(slabScratch, 0, length)
+            return werr
+        }
+        match (slabInner) {
+            case Some(si) => return si.WriteSlab(slab, length)
+            case None =>
+                if (slabScratch.size < length) {
+                    slabScratch = Array<Byte>(length, repeat: 0)
+                }
+                if (length > 0) {
+                    CopyRawToArray(slab.ptr, slabScratch, 0, length)
+                }
+                return writeAll(conn, slabScratch[0..length])
+        }
+    }
+
+    public func PendingSlab(slab: RawSlab): (Int64, Option<Exception>) {
+        let _ = slab
+        return (0, None)
+    }
+
+    public func OnSpliced(n: Int64, asRead: Bool): Unit {
+        let _ = n
+        let _ = asRead
+    }
+
+    public func NativePeer(): Option<net.NativeTcpConn> {
+        // 返回 None：禁止 CopySlab 走裸 socket splice 绕过首包请求头/响应头处理；
+        // SlabChain 仍命中本类，CopySlab 走 ReadSlab/WriteSlab 快路径。
+        return None
+    }
+
+    public func Upstream(): Any {
+        return conn
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
@@ -155,14 +229,11 @@ public func buildRequestFrame(id: Array<Byte>, addonsBytes: Array<Byte>, dst: Ds
         i += 2
         out[i] = dst.AddrType
         i += 1
-        for (b in dst.Addr) {
-            out[i] = b
-            i += 1
-        }
+        out[i..(i + dst.Addr.size)] = dst.Addr[0..dst.Addr.size]
+        i += dst.Addr.size
     }
-    for (j in 0..length) {
-        out[i] = payload[offset + j]
-        i += 1
+    if (length > 0) {
+        out[i..(i + length)] = payload[offset..(offset + length)]
     }
     return out
 }

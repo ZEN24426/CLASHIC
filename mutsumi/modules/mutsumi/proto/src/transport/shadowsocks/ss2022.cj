@@ -391,9 +391,8 @@ public class ClientConn2022 <: net.Conn {
     }
 
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        let chunk = Array<Byte>(length, repeat: 0)
-        chunk[0..length] = b[offset..(offset + length)]
-        return writer.Write(chunk)
+        // 切片视图直传（Writer2022 只读切片且内部 Seal 产出新缓冲）：省 1 次分配 + 1 次拷贝。
+        return writer.Write(b[offset..(offset + length)])
     }
 
     public func Close(): Unit {
@@ -566,9 +565,8 @@ class ServerConn2022 <: net.Conn {
             return (0, None)
         }
         if (let Some(w) <- writer) {
-            let chunk = Array<Byte>(length, repeat: 0)
-            chunk[0..length] = b[offset..(offset + length)]
-            return w.Write(chunk)
+            // 切片视图直传，省 1 次分配 + 1 次拷贝。
+            return w.Write(b[offset..(offset + length)])
         }
         let keyLen = method.KeySaltLength
         let sSalt = cryptoRand(keyLen)
@@ -584,8 +582,8 @@ class ServerConn2022 <: net.Conn {
         let plB = beU16Bytes(length)
         fixed[(9 + keyLen)] = plB[0]
         fixed[(10 + keyLen)] = plB[1]
-        let payload = Array<Byte>(length, repeat: 0)
-        payload[0..length] = b[offset..(offset + length)]
+        // Seal 只读 plain 产出新密文，切片视图直传省 1 次分配 + 1 次拷贝。
+        let payload = b[offset..(offset + length)]
         let sealedFixed = aead.Seal(nonce, fixed, Array<Byte>(0, repeat: 0))
         incNonce2022(nonce)
         let sealedPay = aead.Seal(nonce, payload, Array<Byte>(0, repeat: 0))

@@ -43,6 +43,7 @@ public class Vless <: Base {
     private let gunClient: Option<gun.GunClient>
     // 批150-D：reality-opts 解析结果（None = 未配 REALITY，走 OpenSSL/vmess 常规 TLS）
     private let realityConfig: Option<tls.RealityConfig>
+    private let warmPool: WarmConnPool = WarmConnPool()
 
     init(baseOpt: BaseOption, option: VlessOption, dOpts: Array<dialer.DialOption>,
         client: vless.Client, gunClient!: Option<gun.GunClient> = None,
@@ -65,6 +66,7 @@ public class Vless <: Base {
     }
 
     public func Close(): Unit {
+        warmPool.closePool()
         match (this.gunClient) {
             case Some(g) =>
                 g.Close()
@@ -148,6 +150,11 @@ public class Vless <: Base {
         if (terr.isSome()) {
             return (c, terr)
         }
+        return transportAfterTls(tconn)
+    }
+
+    private func transportAfterTls(tconn: net.Conn): (net.Conn, Option<Exception>) {
+        let c = tconn
         if (option.Network == "xhttp") {
             if (let Some(tc) <- (tconn as tls.TlsConn)) {
                 let neg = tc.NegotiatedProtocol()
@@ -269,6 +276,61 @@ public class Vless <: Base {
         return client.StreamConn(c, parseVlessAddr(metadata, false))
     }
 
+    // ResetSession 清空当前空闲预热连接，池本身保留。
+    public func ResetSession(): Unit {
+        warmPool.clear()
+    }
+
+    public func WarmPoolIdleSize(): Int64 {
+        return warmPool.size()
+    }
+
+    private func warmEligible(metadata: constant.Metadata): Bool {
+        return option.TLS && metadata.NetWork == constant.NetWork.TCP &&
+            (option.Network == "" || option.Network == "tcp")
+    }
+
+    private func buildWarmTls(): (Option<net.Conn>, Option<Exception>) {
+        var raw: net.Conn = try {
+            dialerV.DialContext(context.Background(), "tcp", addrV)
+        } catch (e: Exception) {
+            return (None, Some(e))
+        }
+        let (tconn, terr) = tlsWrap(raw)
+        if (terr.isSome()) {
+            raw.Close()
+            return (None, terr)
+        }
+        return (tconn, None)
+    }
+
+    // Prewarm 同步预热 1 条干净 TLS 连接入池。
+    public func Prewarm(): Unit {
+        if (!option.TLS || (option.Network != "" && option.Network != "tcp") || warmPool.isClosed() || warmPool.size() >= 2) {
+            return
+        }
+        let (wopt, _) = buildWarmTls()
+        match (wopt) {
+            case Some(t) => warmPool.put(t)
+            case None => ()
+        }
+    }
+
+    private func dialFreshStream(ctx: context.Context,
+        metadata: constant.Metadata): (Option<net.Conn>, Option<Exception>) {
+        let raw = try {
+            dialerV.DialContext(ctx, "tcp", addrV)
+        } catch (e: Exception) {
+            return (None, Some(e))
+        }
+        let (sc, err) = StreamConnContext(ctx, raw, metadata)
+        if (err.isSome()) {
+            raw.Close()
+            return (None, err)
+        }
+        return (Some(sc), None)
+    }
+
     // DialContext implements C.ProxyAdapter
     public func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
         if (option.Network == "grpc") {
@@ -284,17 +346,34 @@ public class Vless <: Base {
             }
             return NewConn(sc, this)
         }
-        let c: net.Conn = try {
-            dialerV.DialContext(ctx, "tcp", addrV)
-        } catch (e: Exception) {
-            throw Exception("${addrV} connect error: ${e.message}")
+        if (warmEligible(metadata)) {
+            match (warmPool.take()) {
+                case Some(tc) =>
+                    let (sc, werr) = transportAfterTls(tc)
+                    if (werr.isSome()) {
+                        tc.Close()
+                    } else {
+                        let (vsc, verr) = streamConnContext(ctx, sc, metadata)
+                        if (verr.isSome()) {
+                            tc.Close()
+                        } else {
+                            let wrapped = WarmFirstWriteRetryConn(vsc, {
+                                => dialFreshStream(context.Background(), metadata)
+                            })
+                            return NewConn(wrapped, this)
+                        }
+                    }
+                case None => ()
+            }
         }
-        let (sc, err) = StreamConnContext(ctx, c, metadata)
+        let (scOpt, err) = dialFreshStream(ctx, metadata)
         if (err.isSome()) {
-            safeConnClose(c, err)
             throw Exception("${addrV} connect error: ${err.getOrThrow().message}")
         }
-        return NewConn(sc, this)
+        if (warmEligible(metadata) && !warmPool.isClosed() && warmPool.size() == 0) {
+            spawn { this.Prewarm() }
+        }
+        return NewConn(scOpt.getOrThrow(), this)
     }
 
     // ListenPacketContext implements C.ProxyAdapter

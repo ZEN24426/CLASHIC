@@ -129,7 +129,7 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
     private let sessionKey: String
     private var sessionReused: Bool = false
     private var ticketCaptureTries: Int64 = 0
-    private var lastCapturedSessPtr: UIntNative = 0
+    private var lastSessionRef: CPointer<Unit> = CPointer<Unit>()
     private let readMu: Mutex = Mutex()
     private let writeMu: Mutex = Mutex()
     // OpenSSL 同一 SSL* 不支持 SSL_read/SSL_write 并发（会偶发 bad record）；
@@ -170,38 +170,43 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
         if (sessionKey == "") {
             return false
         }
+        var oldRef = CPointer<Unit>()
         sslMu.lock()
-        let sess = try {
-            if (closed) {
-                CPointer<Unit>()
-            } else {
-                unsafe { SSL_get1_session(ssl) }
-            }
-        } finally {
+        if (closed) {
             sslMu.unlock()
+            return false
         }
+        let sess = unsafe { SSL_get1_session(ssl) }
         if (sess.isNull()) {
+            sslMu.unlock()
             return false
         }
-        let resumable = unsafe { SSL_SESSION_is_resumable(sess) }
-        let ptrAddr = sess.toUIntNative()
-        if (resumable != 1 || ptrAddr == lastCapturedSessPtr) {
+        if (!lastSessionRef.isNull() && lastSessionRef.toUIntNative() == sess.toUIntNative()) {
             unsafe { SSL_SESSION_free(sess) }
+            sslMu.unlock()
             return false
         }
-        lastCapturedSessPtr = ptrAddr
+        if (unsafe { SSL_SESSION_is_resumable(sess) } != 1 || unsafe { SSL_SESSION_up_ref(sess) } != 1) {
+            unsafe { SSL_SESSION_free(sess) }
+            sslMu.unlock()
+            return false
+        }
+        oldRef = lastSessionRef
+        lastSessionRef = sess
+        sslMu.unlock()
+        if (!oldRef.isNull()) {
+            unsafe { SSL_SESSION_free(oldRef) }
+        }
         storeClientSession(sessionKey, sess)
         return true
     }
 
     func maybeCapturePostReadTicket(): Unit {
-        if (sessionKey == "" || ticketCaptureTries >= 2) {
+        if (sessionKey == "" || ticketCaptureTries >= 32) {
             return
         }
         ticketCaptureTries += 1
-        if (captureSession()) {
-            ticketCaptureTries = 2
-        }
+        let _ = captureSession()
     }
 
     func onHandshakeVerified(): Unit {
@@ -570,6 +575,10 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
         writeMu.unlock()
         readMu.lock()
         sslMu.lock()
+        if (!lastSessionRef.isNull()) {
+            unsafe { SSL_SESSION_free(lastSessionRef) }
+            lastSessionRef = CPointer<Unit>()
+        }
         unsafe {
             SSL_free(ssl) // SSL_set_bio 后 SSL 拥有并释放两个 BIO；SSL 持有的 ctx 引用同步递减
             if (ownsCtx) {
@@ -590,6 +599,10 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
             return
         }
         sslMu.lock()
+        if (!lastSessionRef.isNull()) {
+            unsafe { SSL_SESSION_free(lastSessionRef) }
+            lastSessionRef = CPointer<Unit>()
+        }
         unsafe {
             SSL_free(ssl)
             if (ownsCtx) {
@@ -789,11 +802,12 @@ public func HandoffPlainClient(conn: net.Conn): Unit {
 // ===== 共享 SSL_CTX 池与 SSL_SESSION 复用缓存 =====
 
 let defaultCtxPoolMaxSize: Int64 = 64
-let defaultSessionPoolMaxSize: Int64 = 512
+let defaultSessionPoolMaxSize: Int64 = 256
 
 class PtrLruNode {
     let key: String
     var ptr: CPointer<Unit>
+    var expiresAtMs: Int64 = 0
     var prev: Option<PtrLruNode> = None
     var next: Option<PtrLruNode> = None
 
@@ -965,6 +979,7 @@ class SslSessionPool {
     private var map: HashMap<String, PtrLruNode> = HashMap<String, PtrLruNode>()
     private var head: Option<PtrLruNode> = None
     private var tail: Option<PtrLruNode> = None
+    private var lastCaGen: Int64 = -1
 
     init(maxSize: Int64) {
         this.maxSize = maxSize
@@ -1008,25 +1023,71 @@ class SslSessionPool {
         }
     }
 
-    func getUpRef(key: String): CPointer<Unit> {
+    func checkCaGeneration(gen: Int64): Unit {
+        let toFree = ArrayList<CPointer<Unit>>()
         mu.lock()
+        let changed = (lastCaGen >= 0 && lastCaGen != gen)
+        lastCaGen = gen
+        if (changed) {
+            var cur = head
+            while (true) {
+                match (cur) {
+                    case None => break
+                    case Some(node) =>
+                        toFree.add(node.ptr)
+                        cur = node.next
+                }
+            }
+            map = HashMap<String, PtrLruNode>()
+            head = None
+            tail = None
+        }
+        mu.unlock()
+        for (p in toFree) {
+            if (!p.isNull()) {
+                unsafe { SSL_SESSION_free(p) }
+            }
+        }
+    }
+
+    func getUpRef(key: String): CPointer<Unit> {
+        var stale = CPointer<Unit>()
         var out = CPointer<Unit>()
+        mu.lock()
         match (map.get(key)) {
             case Some(node) =>
-                moveToBack(node)
-                if (unsafe { SSL_SESSION_up_ref(node.ptr) } == 1) {
-                    out = node.ptr
+                if (node.expiresAtMs <= nowMs() || unsafe { SSL_SESSION_is_resumable(node.ptr) } != 1) {
+                    unlink(node)
+                    let _ = map.remove(key)
+                    stale = node.ptr
+                } else {
+                    moveToBack(node)
+                    if (unsafe { SSL_SESSION_up_ref(node.ptr) } == 1) {
+                        out = node.ptr
+                    }
                 }
             case None => ()
         }
         mu.unlock()
+        if (!stale.isNull()) {
+            unsafe { SSL_SESSION_free(stale) }
+        }
         return out
     }
 
-    func putOwned(key: String, sess: CPointer<Unit>): Unit {
+    func putOwned(key: String, sess: CPointer<Unit>, ttlMs: Int64): Unit {
         if (sess.isNull()) {
             return
         }
+        let timeoutSec = Int64(unsafe { SSL_SESSION_get_timeout(sess) })
+        let lifeMs = if (ttlMs > 0) {
+            ttlMs
+        } else if (timeoutSec > 0) {
+            timeoutSec * 1000
+        } else {
+            300000
+        }
+        let expiry = nowMs() + lifeMs
         var old = CPointer<Unit>()
         var evicted = CPointer<Unit>()
         mu.lock()
@@ -1034,9 +1095,11 @@ class SslSessionPool {
             case Some(node) =>
                 old = node.ptr
                 node.ptr = sess
+                node.expiresAtMs = expiry
                 moveToBack(node)
             case None =>
                 let node = PtrLruNode(key, sess)
+                node.expiresAtMs = expiry
                 map.add(key, node)
                 pushBack(node)
                 if (Int64(map.size) > maxSize) {
@@ -1076,6 +1139,7 @@ class SslSessionPool {
         map = HashMap<String, PtrLruNode>()
         head = None
         tail = None
+        lastCaGen = -1
         mu.unlock()
         for (p in toFree) {
             if (!p.isNull()) {
@@ -1090,7 +1154,8 @@ let serverCtxPool: SslCtxPool = SslCtxPool(defaultCtxPoolMaxSize)
 let clientSessionPool: SslSessionPool = SslSessionPool(defaultSessionPoolMaxSize)
 
 func storeClientSession(key: String, sess: CPointer<Unit>): Unit {
-    clientSessionPool.putOwned(key, sess)
+    clientSessionPool.checkCaGeneration(ca.CaPoolGeneration())
+    clientSessionPool.putOwned(key, sess, -1)
 }
 
 // 池状态清理与规模观测（配置热重载 / 测试核验用）。
@@ -1098,6 +1163,12 @@ public func ResetTlsPools(): Unit {
     clientSessionPool.clear()
     clientCtxPool.clear()
     serverCtxPool.clear()
+}
+
+// ClearTlsSessionCache：仅清空客户端会话票证缓存（CA 池变更 / 热重载时显式作废会话，
+// 不影响共享 SSL_CTX 池）。
+public func ClearTlsSessionCache(): Unit {
+    clientSessionPool.clear()
 }
 
 public func ClientCtxPoolSize(): Int64 {
@@ -1185,9 +1256,23 @@ func buildServerCtxKey(config: TLSConfig): String {
     return "s|${config.MaxVersion}|${hasAlpn}|${noTick}|${certHash}|${keyHash}|${clientCaHash}"
 }
 
+// 严格隔离键：(host, port, serverName, alpnList, skipVerify, caGeneration) + 证书策略/MaxVersion。
+// 同一缓存池跨代际显式清空由 SslSessionPool.checkCaGeneration 兜底双保险。
 func buildClientSessionKey(config: TLSConfig, conn: net.Conn, ctxKey: String): String {
     let remote = conn.RemoteAddr().toString()
-    return "${config.ServerName}\n${remote}\n${config.NameCertVerify}\n${ctxKey}"
+    var host = remote
+    var port = "0"
+    try {
+        let hp = net.SplitHostPort(remote)
+        host = hp.Host
+        port = hp.Port
+    } catch (_: Exception) {
+        host = remote
+        port = "0"
+    }
+    let alpnKey = buildAlpnKey(config.NextProtos)
+    return "v2|${host}|${port}|${config.ServerName}|${alpnKey}|${config.InsecureSkipVerify}|" +
+        "${ca.CaPoolGeneration()}|${config.NameCertVerify}|${ctxKey}"
 }
 
 func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<Exception>) {
@@ -1406,10 +1491,13 @@ public func Client(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
         buildClientSessionKey(config, conn, ctxKey)
     }
     if (sessionKey != "") {
+        clientSessionPool.checkCaGeneration(ca.CaPoolGeneration())
         let cachedSess = clientSessionPool.getUpRef(sessionKey)
         if (!cachedSess.isNull()) {
             try {
-                let _ = unsafe { SSL_set_session(ssl, cachedSess) }
+                if (unsafe { SSL_set_session(ssl, cachedSess) } != 1) {
+                    unsafe { ERR_clear_error() }
+                }
             } finally {
                 unsafe { SSL_SESSION_free(cachedSess) }
             }
