@@ -48,6 +48,11 @@ var tlsListener: Option<net.Listener> = None
 var unixServer: Option<Server> = None
 var unixListener: Option<net.Listener> = None
 
+// serverMux/serverGen 保护控制器监听器生命周期：CloseServers 递增代号使已排队但
+// 尚未执行的异步 ReCreateServer 任务失效，并串行化绑定与关闭，杜绝关闭后再拉起监听。
+let serverMux: Mutex = Mutex()
+var serverGen: Int64 = 0
+
 public func SetEmbedMode(embed: Bool): Unit {
     embedMode = embed
 }
@@ -566,12 +571,29 @@ func closeOptionListener(l: Option<net.Listener>): Unit {
 
 // ReCreateServer 重建全部 route 服务器（TCP/TLS/Unix）。
 public func ReCreateServer(cfg: Config): Unit {
+    serverMux.lock()
+    serverGen += 1
+    let gen = serverGen
+    serverMux.unlock()
     spawn {
         executor.TraceNativeStage("ctrl_spawn_enter")
-        startAll(cfg)
+        startAllForGen(cfg, gen)
     }
 }
 
+func startAllForGen(cfg: Config, gen: Int64): Unit {
+    serverMux.lock()
+    try {
+        if (gen != serverGen) {
+            return
+        }
+        startAll(cfg)
+    } finally {
+        serverMux.unlock()
+    }
+}
+
+// 调用方必须持有 serverMux（仅由 startAllForGen 调用）。
 func startAll(cfg: Config): Unit {
     closeOptionListener(httpListener)
     closeOptionListener(tlsListener)
@@ -605,15 +627,21 @@ func startAll(cfg: Config): Unit {
 // 存在理由（gaps B-6）：executor.Shutdown 不覆盖控制器面，嵌入式宿主需要一个
 // 显式、幂等的停止口子来证明"控制器已下线"。二次调用无副作用。
 public func CloseServers(): Unit {
-    closeOptionListener(httpListener)
-    closeOptionListener(tlsListener)
-    closeOptionListener(unixListener)
-    httpServer = None
-    httpListener = None
-    tlsServer = None
-    tlsListener = None
-    unixServer = None
-    unixListener = None
+    serverMux.lock()
+    try {
+        serverGen += 1
+        closeOptionListener(httpListener)
+        closeOptionListener(tlsListener)
+        closeOptionListener(unixListener)
+        httpServer = None
+        httpListener = None
+        tlsServer = None
+        tlsListener = None
+        unixServer = None
+        unixListener = None
+    } finally {
+        serverMux.unlock()
+    }
 }
 
 // 路由表缓存：上游在 newServer() 里一次性装配 chi 路由并交给 http.Server，

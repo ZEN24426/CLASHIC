@@ -298,6 +298,12 @@ public func GeoIpEnable(): Bool {
     return geoIpEnable.load()
 }
 
+// SetGeoEnableFlags 原子设置本次解析的 GEOIP/GEOSITE 启用标记（配合同步保存/恢复外层值）。
+public func SetGeoEnableFlags(geoIp: Bool, geoSite: Bool): Unit {
+    geoIpEnable.store(geoIp)
+    geoSiteEnable.store(geoSite)
+}
+
 public func GeoSiteEnable(): Bool {
     return geoSiteEnable.load()
 }

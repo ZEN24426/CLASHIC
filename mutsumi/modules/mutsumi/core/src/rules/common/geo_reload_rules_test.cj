@@ -32,7 +32,7 @@ private class ReloadMockImpl <: geodata.LoaderImplementation {
         }
     }
 
-    public func LoadSiteByPath(filename: String, list: String): (Array<router.Domain>, Option<Exception>) {
+    public func LoadSiteByPath(_: String, _: String): (Array<router.Domain>, Option<Exception>) {
         let (d, _) = snap()
         let item = router.Domain()
         item.Type = router.Domain_Full
@@ -40,11 +40,11 @@ private class ReloadMockImpl <: geodata.LoaderImplementation {
         return ([item], None)
     }
 
-    public func LoadSiteByBytes(b: Array<UInt8>, list: String): (Array<router.Domain>, Option<Exception>) {
+    public func LoadSiteByBytes(_: Array<UInt8>, list: String): (Array<router.Domain>, Option<Exception>) {
         return LoadSiteByPath("", list)
     }
 
-    public func LoadIPByPath(filename: String, country: String): (Array<router.CIDR>, Option<Exception>) {
+    public func LoadIPByPath(_: String, _: String): (Array<router.CIDR>, Option<Exception>) {
         let (_, oct) = snap()
         let c = router.CIDR()
         c.Ip = [10, oct, 0, 0]
@@ -52,7 +52,7 @@ private class ReloadMockImpl <: geodata.LoaderImplementation {
         return ([c], None)
     }
 
-    public func LoadIPByBytes(b: Array<UInt8>, country: String): (Array<router.CIDR>, Option<Exception>) {
+    public func LoadIPByBytes(_: Array<UInt8>, country: String): (Array<router.CIDR>, Option<Exception>) {
         return LoadIPByPath("", country)
     }
 }

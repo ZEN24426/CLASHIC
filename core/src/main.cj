@@ -45,6 +45,8 @@ var logSub: Option<observable.Subscription<log.Event>> = None
 class KernelBox {
     let mux = Mutex()
     var k: Option<KernelInstance> = None
+    var stopRequested: Bool = false
+    var startupDone: Bool = false
 }
 
 enum CliAction {
@@ -141,7 +143,6 @@ main(args: Array<String>): Unit {
             applyBuildInfoFromEnv()
             runMcp(args)
         case RunStandalone(configPath) =>
-            applyBuildInfoFromEnv()
             runStandalone(configPath)
         case ConnectIpc(target) =>
             applyBuildInfoFromEnv()
@@ -152,110 +153,302 @@ main(args: Array<String>): Unit {
     }
 }
 
-func runStandalone(configPath: String): Unit {
-    // The mutsumi signal module only receives a process-directed SIGINT/SIGTERM when a task is
-    // parked in sigtimedwait ON THE THREAD-GROUP LEADER. signal_unix.cj's header (and the probes
-    // it cites) shows that once the Cangjie main task hits ANY yield point (file IO, kernel start,
-    // sleep) it migrates off the leader and cannot deterministically get back, so a wait loop that
-    // runs after the heavy startup would park on a non-leader thread and miss every signal (measured:
-    // SIGTERM/SIGINT discarded, process hangs). Fix: arm the mask as the very first action (main task
-    // still on the leader), run ALL blocking startup work in a spawned task that publishes its result
-    // through these shared cells, and keep the main task from yielding until it parks in the wait loop.
-    // Ignore() adds the process-wide SIG_IGN guard so a stray delivery to a non-leader thread is
-    // dropped instead of SIG_DFL-killing the core.
-    let sigSet = signal.SignalSet([signal.SIGINT, signal.SIGTERM])
-    let armed = sigSet.valid && sigSet.Block()
-    if (armed) {
-        sigSet.Ignore()
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func mmap(addr: CPointer<UInt8>, len: UIntNative, prot: Int32, flags: Int32, fd: Int32, off: Int64): CPointer<UInt8>
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func munmap(addr: CPointer<UInt8>, len: UIntNative): Int32
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func mprotect(addr: CPointer<UInt8>, len: UIntNative, prot: Int32): Int32
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func malloc(size: UIntNative): CPointer<UInt8>
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func free(p: CPointer<UInt8>): Unit
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func sigaction(sig: Int32, act: CPointer<UInt8>, oldAct: CPointer<UInt8>): Int32
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func syscall(num: Int64, a1: Int64): Int64
+
+// Linux x86_64 signal handlers are two tiny machine-code stubs (SIGINT at +0, SIGTERM at +64) doing
+// "movabs rax, flagAddr; mov [rax], edi; ret". Code lives in an RX-only page (written RW, then
+// mprotect PROT_READ|PROT_EXEC); Int32 flags live in a separate RW non-executable mapping (strict W^X).
+// The stubs touch no Cangjie frame or runtime lock, so the kernel can invoke them on any thread even
+// at 0ms after startup; unlike SignalSet's Ignore()+sigtimedwait, a real handler never drops the signal.
+class StopSignalSource {
+    var page: CPointer<UInt8> = CPointer<UInt8>()
+    var flagPage: CPointer<UInt8> = CPointer<UInt8>()
+    var sigSet: Option<signal.SignalSet> = None
+}
+
+@When[os == "Linux" && arch == "x86_64"]
+func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagAddr: UInt64): Bool {
+    unsafe {
+        (page + stubOffset).write(UInt8(0x48))
+        (page + stubOffset + 1).write(UInt8(0xB8))
+        var v = flagAddr
+        for (i in 0..8) {
+            (page + stubOffset + 2 + i).write(UInt8(v & UInt64(0xff)))
+            v = v >> 8
+        }
+        (page + stubOffset + 10).write(UInt8(0x89))
+        (page + stubOffset + 11).write(UInt8(0x38))
+        (page + stubOffset + 12).write(UInt8(0xC3))
     }
+    true
+}
+
+@When[os == "Linux" && arch == "x86_64"]
+func registerRawStopHandler(sig: Int32, handlerAddr: UInt64): Bool {
+    let words = unsafe { malloc(UIntNative(192)) }
+    if (unsafe { words.isNull() }) {
+        return false
+    }
+    unsafe {
+        for (i in 0..192) {
+            (words + i).write(UInt8(0))
+        }
+        var v = handlerAddr
+        for (i in 0..8) {
+            (words + i).write(UInt8(v & UInt64(0xff)))
+            v = v >> 8
+        }
+        // SA_RESTART (0x10000000) little-endian at byte offset 139 of struct sigaction.
+        (words + 139).write(UInt8(0x10))
+        let r = sigaction(sig, words, CPointer<UInt8>())
+        free(words)
+        r == 0
+    }
+}
+
+func armSignalSetStopSource(s: StopSignalSource): StopSignalSource {
+    let sigSet = signal.SignalSet([signal.SIGINT, signal.SIGTERM])
+    if (sigSet.valid && sigSet.Block()) {
+        sigSet.Ignore()
+        s.sigSet = Some(sigSet)
+    }
+    s
+}
+
+@When[os == "Linux" && arch == "x86_64"]
+func createStopSignalSource(): StopSignalSource {
+    let s = StopSignalSource()
+    let flagPage = unsafe { mmap(CPointer<UInt8>(), UIntNative(4096), 3, 0x22, -1, 0) }
+    if (flagPage.isNull() || flagPage.toUIntNative() == UIntNative.Max) {
+        return armSignalSetStopSource(s)
+    }
+    let codePage = unsafe { mmap(CPointer<UInt8>(), UIntNative(4096), 3, 0x22, -1, 0) }
+    if (codePage.isNull() || codePage.toUIntNative() == UIntNative.Max) {
+        unsafe { munmap(flagPage, UIntNative(4096)) }
+        return armSignalSetStopSource(s)
+    }
+    let flagBase = UInt64(flagPage.toUIntNative())
+    let base = UInt64(codePage.toUIntNative())
+    let written = writeRawStopStub(codePage, 0, flagBase) && writeRawStopStub(codePage, 64, flagBase + 4)
+    let executable = written && unsafe { mprotect(codePage, UIntNative(4096), 5) } == 0
+    if (executable && registerRawStopHandler(2, base) && registerRawStopHandler(15, base + 64)) {
+        s.page = codePage
+        s.flagPage = flagPage
+        return s
+    }
+    registerRawStopHandler(2, 0)
+    registerRawStopHandler(15, 0)
+    unsafe {
+        munmap(codePage, UIntNative(4096))
+        munmap(flagPage, UIntNative(4096))
+    }
+    armSignalSetStopSource(s)
+}
+
+@When[os != "Linux"]
+func createStopSignalSource(): StopSignalSource {
+    armSignalSetStopSource(StopSignalSource())
+}
+
+@When[os == "Linux" && arch != "x86_64"]
+func createStopSignalSource(): StopSignalSource {
+    armSignalSetStopSource(StopSignalSource())
+}
+
+func pollSignalSetStopSource(s: StopSignalSource): Int64 {
+    if (let Some(sigSet) <- s.sigSet) {
+        if (let Some(sig) <- sigSet.Wait(timeoutNs: 200000000)) {
+            if (sig == signal.SIGINT || sig == signal.SIGTERM) {
+                return Int64(sig)
+            }
+        }
+        return 0
+    }
+    sleep(Duration.millisecond * 50)
+    0
+}
+
+@When[os == "Linux" && arch == "x86_64"]
+func pollStopSignal(s: StopSignalSource): Int64 {
+    if (!s.flagPage.isNull()) {
+        let flags = CPointer<Int32>(s.flagPage)
+        let sigTermHit = unsafe { (flags + 1).read() } != 0
+        let sigIntHit = unsafe { flags.read() } != 0
+        // Opaque external libc syscall prevents LTO from hoisting the flag loads out of the poll loop.
+        let _ = unsafe { syscall(39, 0) }
+        if (sigTermHit) {
+            return 15
+        }
+        if (sigIntHit) {
+            return 2
+        }
+        sleep(Duration.millisecond * 5)
+        return 0
+    }
+    pollSignalSetStopSource(s)
+}
+
+@When[os != "Linux"]
+func pollStopSignal(s: StopSignalSource): Int64 {
+    pollSignalSetStopSource(s)
+}
+
+@When[os == "Linux" && arch != "x86_64"]
+func pollStopSignal(s: StopSignalSource): Int64 {
+    pollSignalSetStopSource(s)
+}
+
+func runStandalone(configPath: String): Unit {
+    // Arm signal observation BEFORE spawning startup work. Linux x86_64 uses raw machine-code
+    // handler stubs (never drops SIGINT/SIGTERM regardless of which thread or instruction window
+    // receives them); other platforms and fallback paths keep SignalSet.
+    let stopSrc = createStopSignalSource()
     let stBox = KernelBox()
     let stFailed = AtomicBool(false)
     spawn {
-        var readOk = false
-        var raw = Array<Byte>(0, repeat: 0)
         try {
-            raw = fs.File.readFrom(configPath)
-            readOk = true
-        } catch (e: Exception) {
-            println("clashic-core: read config ${configPath} failed: ${e.message}")
-        }
-        if (readOk) {
-            let cleanRaw = if (raw.size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
-                raw[3..raw.size]
-            } else {
-                raw
+            applyBuildInfoFromEnv()
+            var readOk = false
+            var raw = Array<Byte>(0, repeat: 0)
+            try {
+                raw = fs.File.readFrom(configPath)
+                readOk = true
+            } catch (e: Exception) {
+                println("clashic-core: read config ${configPath} failed: ${e.message}")
             }
-            let text = String.fromUtf8(cleanRaw)
-            let dir = fs.Path(configPath).parent.toString()
-            let home = if (dir.size > 0) { dir } else { "." }
-            let k = KernelInstance(home, hardenSandbox: true)
-            let policy = GatePolicy(onDevice: false, forceTunDisable: true)
-            let opts = StartOptions(forceTunDisable: true)
-            let receipt = k.start(text, policy, options: opts)
-            if (!receipt.Ok) {
-                println("clashic-core: start failed: ${receipt.Error}")
-                stFailed.store(true)
-            } else {
-                // Standalone desktop mode uses local external-controller as its control plane.
-                // EmbedController forces route.SetEmbedMode(true) (which returns 405 on
-                // PATCH/PUT /configs), so reopen the controller router with embedMode=false.
-                try {
-                    let (parsedCfg, perr) = config.Parse(cleanRaw)
-                    if (perr.isNone()) {
-                        if (let Some(cfg) <- parsedCfg) {
-                            let rc = route.Config()
-                            rc.Addr = cfg.Controller.ExternalController
-                            rc.TLSAddr = cfg.Controller.ExternalControllerTLS
-                            rc.UnixAddr = cfg.Controller.ExternalControllerUnix
-                            rc.PipeAddr = cfg.Controller.ExternalControllerPipe
-                            rc.RoutingMark = cfg.Controller.ExternalControllerRoutingMark
-                            rc.Secret = cfg.Controller.Secret
-                            rc.Certificate = cfg.TLS.Certificate
-                            rc.PrivateKey = cfg.TLS.PrivateKey
-                            rc.ClientAuthType = cfg.TLS.ClientAuthType
-                            rc.ClientAuthCert = cfg.TLS.ClientAuthCert
-                            rc.EchKey = cfg.TLS.EchKey
-                            rc.DohServer = cfg.Controller.ExternalDohServer
-                            rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
-                            rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
-                            rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
-                            route.SetEmbedMode(false)
-                            route.ReCreateServer(rc)
+            if (readOk) {
+                let cleanRaw = if (raw.size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+                    raw[3..raw.size]
+                } else {
+                    raw
+                }
+                let text = String.fromUtf8(cleanRaw)
+                let dir = fs.Path(configPath).parent.toString()
+                let home = if (dir.size > 0) { dir } else { "." }
+                let k = KernelInstance(home, hardenSandbox: true)
+                let policy = GatePolicy(onDevice: false, forceTunDisable: true)
+                let opts = StartOptions(forceTunDisable: true)
+                let receipt = k.start(text, policy, options: opts)
+                var rcOpt: Option<route.Config> = None
+                if (!receipt.Ok) {
+                    println("clashic-core: start failed: ${receipt.Error}")
+                    stFailed.store(true)
+                } else {
+                    // Standalone desktop mode uses local external-controller as its control plane.
+                    // EmbedController forces route.SetEmbedMode(true) (which returns 405 on
+                    // PATCH/PUT /configs), so reopen the controller router with embedMode=false.
+                    // rc 的构造与停止门互斥段分离，缩短持锁时间。
+                    try {
+                        let (parsedCfg, perr) = config.Parse(cleanRaw)
+                        if (perr.isNone()) {
+                            if (let Some(cfg) <- parsedCfg) {
+                                let rc = route.Config()
+                                rc.Addr = cfg.Controller.ExternalController
+                                rc.TLSAddr = cfg.Controller.ExternalControllerTLS
+                                rc.UnixAddr = cfg.Controller.ExternalControllerUnix
+                                rc.PipeAddr = cfg.Controller.ExternalControllerPipe
+                                rc.RoutingMark = cfg.Controller.ExternalControllerRoutingMark
+                                rc.Secret = cfg.Controller.Secret
+                                rc.Certificate = cfg.TLS.Certificate
+                                rc.PrivateKey = cfg.TLS.PrivateKey
+                                rc.ClientAuthType = cfg.TLS.ClientAuthType
+                                rc.ClientAuthCert = cfg.TLS.ClientAuthCert
+                                rc.EchKey = cfg.TLS.EchKey
+                                rc.DohServer = cfg.Controller.ExternalDohServer
+                                rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
+                                rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
+                                rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
+                                rcOpt = Some(rc)
+                            }
                         }
-                    }
-                } catch (_: Exception) {}
+                    } catch (_: Exception) {}
+                }
+                // 与主信号循环共用同一把锁做停止判定：SIGTERM 一旦先置 stopRequested，
+                // 这里绝不再调 ReCreateServer；若本段先拿到锁，ReCreateServer 已入队，
+                // 主循环随后的 CloseServers 会递增 serverGen 并关闭监听。
+                var launched = false
                 stBox.mux.lock()
                 stBox.k = Some(k)
+                if (!stBox.stopRequested && receipt.Ok) {
+                    if (let Some(rc) <- rcOpt) {
+                        route.SetEmbedMode(false)
+                        route.ReCreateServer(rc)
+                        launched = true
+                    }
+                }
                 stBox.mux.unlock()
-                println("clashic-core: standalone started config=${configPath}")
+                if (launched) {
+                    println("clashic-core: standalone started config=${configPath}")
+                }
+            } else {
+                stFailed.store(true)
             }
-        } else {
+        } catch (e: Exception) {
+            println("clashic-core: startup task exception: ${e.message}")
             stFailed.store(true)
+        } finally {
+            stBox.mux.lock()
+            stBox.startupDone = true
+            stBox.mux.unlock()
         }
     }
-    // Main task: park on the leader in ~1s slices; nothing here yields between slices so the
-    // wait position stays on the thread-group leader.
     var shutdown = false
+    var gotSig: Int64 = 0
     while (!shutdown) {
-        if (armed) {
-            match (sigSet.Wait(timeoutNs: 1000000000)) {
-                case Some(sig) =>
-                    if (sig == signal.SIGINT || sig == signal.SIGTERM) {
-                        println("clashic-core: signal=${sig} received, shutting down...")
-                        shutdown = true
-                    }
-                case None =>
-                    if (stFailed.load()) {
-                        shutdown = true
-                    }
-            }
-        } else {
-            sleep(Duration.second)
-            if (stFailed.load()) {
-                shutdown = true
-            }
+        let sig = pollStopSignal(stopSrc)
+        if (sig != 0) {
+            gotSig = sig
+            shutdown = true
+        } else if (stFailed.load()) {
+            shutdown = true
         }
     }
+    if (gotSig != 0) {
+        println("clashic-core: signal=${gotSig} received, shutting down...")
+    }
+    stBox.mux.lock()
+    stBox.stopRequested = true
+    var startupDone = stBox.startupDone
+    stBox.mux.unlock()
+    // 等启动任务越过停止门（有界等待，避免异常卡死时进程不退）。
+    var waitMs: Int64 = 0
+    while (!startupDone && waitMs < 15000) {
+        sleep(Duration.millisecond * 5)
+        waitMs += 5
+        stBox.mux.lock()
+        startupDone = stBox.startupDone
+        stBox.mux.unlock()
+    }
+    // executor.Shutdown 不覆盖 route 控制器面，必须显式 CloseServers 清掉外部控制器监听。
+    try {
+        route.CloseServers()
+    } catch (_: Exception) {}
     stBox.mux.lock()
     let kOpt = stBox.k
     stBox.mux.unlock()
@@ -265,6 +458,9 @@ func runStandalone(configPath: String): Unit {
             println("clashic-core: standalone stop unverified: ${sr.Error}")
         }
     }
+    try {
+        route.CloseServers()
+    } catch (_: Exception) {}
     println("clashic-core: standalone stopped gracefully")
 }
 

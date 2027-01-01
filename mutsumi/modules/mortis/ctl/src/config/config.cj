@@ -340,6 +340,8 @@ func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
     let oldGeoSiteUrl = geodata.GeoSiteUrl()
     let oldMmdbUrl = geodata.MmdbUrl()
     let oldAsnUrl = geodata.ASNUrl()
+    let oldGeoIpEnable = geodata.GeoIpEnable()
+    let oldGeoSiteEnable = geodata.GeoSiteEnable()
     geodata.SetGeodataMode(general.GeodataMode)
     geodata.SetLoader(general.GeodataLoader)
     geodata.SetSiteMatcher(general.GeositeMatcher)
@@ -348,6 +350,9 @@ func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
     geodata.SetMmdbUrl(general.GeoXUrl.Mmdb)
     geodata.SetASNUrl(general.GeoXUrl.ASN)
     try {
+        // GeoIpEnable/GeoSiteEnable 是只增不减的进程级标记；每次 Parse 先清零，
+        // 结束时恢复外层值，确保加载器日志只反映当前这份配置是否声明了 Geo 规则。
+        geodata.SetGeoEnableFlags(false, false)
         config.Controller = parseController(rawCfg)
         config.Experimental = parseExperimental(rawCfg)
         config.IPTables = parseIPTables(rawCfg)
@@ -405,6 +410,7 @@ func parseConfigFromIRInternal(rawCfg: raana_clash.ClashConfigIR): Config {
             log.Infoln("Geosite Matcher implementation: ${geodata.SiteMatcherName()}")
         }
     } finally {
+        geodata.SetGeoEnableFlags(oldGeoIpEnable, oldGeoSiteEnable)
         geodata.SetGeodataMode(oldGeodataMode)
         geodata.SetLoader(oldLoader)
         geodata.SetSiteMatcher(oldMatcher)

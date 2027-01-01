@@ -222,6 +222,36 @@ public class Tuic <: Base {
         }
         super.Close()
     }
+
+    // ResetSession 切网时非销毁式重置底层 QUIC 会话（同 Hysteria2.ResetSession）。
+    public func ResetSession(): Unit {
+        var c: Option<tuic.TuicClient> = None
+        mu.lock()
+        try {
+            if (!closed) {
+                c = client
+                client = None
+            }
+        } finally {
+            mu.unlock()
+        }
+        if (let Some(h) <- c) {
+            try {
+                h.Close()
+            } catch (_: Exception) {
+                ()
+            }
+        }
+    }
+
+    public func IsClosed(): Bool {
+        mu.lock()
+        try {
+            return closed
+        } finally {
+            mu.unlock()
+        }
+    }
 }
 
 public func NewTuic(option: TuicOption): (Tuic, Option<Exception>) {

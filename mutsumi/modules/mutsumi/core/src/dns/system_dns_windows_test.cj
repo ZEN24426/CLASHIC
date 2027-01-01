@@ -1,8 +1,12 @@
 package mutsumi_core.dns
 
+@When[os == "Windows"]
 import mutsumi_base.common.netip
+@When[os == "Windows"]
 import std.collection.HashSet
+@When[os == "Windows"]
 import std.unittest.*
+@When[os == "Windows"]
 import std.unittest.testmacro.*
 
 @When[os == "Windows"]

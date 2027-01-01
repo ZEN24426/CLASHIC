@@ -490,4 +490,16 @@ public class QuicTlsServer <: QuicTlsSession {
         }
         this.handle = h
     }
+
+    // RequireValid 校验服务端 TLS 句柄可用；桥桩返回 NULL 时立即抛明确错误而非进入半残监听。
+    public func RequireValid(): Unit {
+        if (!Valid()) {
+            let errText = LastError()
+            if (errText.size > 0) {
+                throw IllegalStateException("quic tls server unavailable: ${errText}")
+            }
+            throw IllegalStateException(
+                "quic tls server unavailable: null server TLS handle (server TLS unsupported or invalid cert/key)")
+        }
+    }
 }
