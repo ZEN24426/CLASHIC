@@ -343,11 +343,16 @@ public open class QuicTlsSession {
     }
 
     public func LastError(): String {
-        let p = unsafe { qh_tls_last_error() }
-        if (p.isNull()) {
-            return ""
+        mu.lock()
+        try {
+            let p = unsafe { qh_tls_last_error() }
+            if (p.isNull()) {
+                return ""
+            }
+            return p.toString()
+        } finally {
+            mu.unlock()
         }
-        return p.toString()
     }
 
     public func Close(): Unit {

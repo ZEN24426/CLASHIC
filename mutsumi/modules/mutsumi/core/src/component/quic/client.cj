@@ -29,7 +29,10 @@ let QuicMaxFrameBytes: Int64 = 1024
 let MaxPtoProbes: Int64 = 2
 let MaxPtoBackoff: Int64 = 8
 // 客户端上行待发帧内存上限：超限让 WriteStream 让出锁等 ACK 释放，避免整份上传堆进队列。
-let MaxClientQueuedBytes: Int64 = 8 * 1024 * 1024
+let MaxClientQueuedBytes: Int64 = 2 * 1024 * 1024
+// 待发帧条数硬上限与单轮发包数上限：防止一次写入把上万帧塞进队列并在 loopback 打出瞬时洪峰。
+let MaxClientQueuedFrames: Int64 = 4096
+let MaxSendPacketsPerCall: Int64 = 128
 
 public class QuicClientOptions {
     public var serverName: String = ""
@@ -340,6 +343,10 @@ public class QuicClient {
     // 调用方须持有 lock。
     private func closeLocked(): Unit {
         closed = true
+        for (q in pendingFrames) {
+            q.clear()
+        }
+        pendingFrameBytes = 0
         if (let Some(s) <- sock) {
             s.Close()
             sock = None
@@ -1048,7 +1055,8 @@ public class QuicClient {
         // 8MB 上传按 1024B 切帧 ≈ 8192 帧 × 逐包重建 ⇒ O(n²)，实测上行塌到 0.8 MB/s。
         var head: Int64 = 0
         var probesLeft = probeBudget
-        while (true) {
+        var sentCount: Int64 = 0
+        while (sentCount < MaxSendPacketsPerCall) {
             // 常见路径：1-RTT 单帧、无需捎带 ACK。直接拿队列里的帧去封包，
             // 省掉 PacketBuf(1200) 的分配与一次整帧复制，也让 SentPacket 只引用原帧数组。
             if (level == 2 && first && ackBytes.size == 0 && head < Int64(queue.size)) {
@@ -1077,6 +1085,7 @@ public class QuicClient {
                     space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, single))
                     inflight += plen
                     sendUdpRange(sendBuf, plen)
+                    sentCount += 1
                     first = false
                     if (head >= Int64(queue.size)) { break }
                     continue
@@ -1167,6 +1176,7 @@ public class QuicClient {
                 lastAckSentMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
                 ackPending2 = false
             }
+            sentCount += 1
             first = false
             if (head >= Int64(queue.size)) {
                 break
@@ -1183,7 +1193,18 @@ public class QuicClient {
             if (pendingFrameBytes < 0) { pendingFrameBytes = 0 }
             if (freed > 0) { sendWake.signal() }
         }
-        dropQueued(queue, head)
+        if (head >= Int64(queue.size)) {
+            if (head > 0) {
+                pendingFrames[level] = ArrayList<Array<Byte>>()
+            }
+        } else {
+            // 整体换入干净的新列表，绝不在原 backing 上 clear 后重 add 留下大容量与脏引用槽。
+            let nextQueue = ArrayList<Array<Byte>>()
+            for (j in head..Int64(queue.size)) {
+                nextQueue.add(queue[j])
+            }
+            pendingFrames[level] = nextQueue
+        }
     }
 
 
@@ -1262,25 +1283,35 @@ public class QuicClient {
             if (closed || appWrite.isNone()) {
                 return false
             }
-            var waitRounds: Int64 = 0
-            while (!closed && appWrite.isSome() && pendingFrameBytes >= MaxClientQueuedBytes) {
-                lock.unlock()
-                sendWake.wait(Duration.millisecond * 2)
-                lock.lock()
-                waitRounds += 1
-                if (waitRounds > 15000) {
-                    return false
-                }
-            }
-            if (closed || appWrite.isNone()) {
-                return false
-            }
             let st = streamState(id)
             // 单帧只能装进一个包，整块编码出的帧一旦大于 cwnd 就永久发不出去（见 sendPending）。
             // 按 QuicMaxFrameBytes 切分，接收侧按 offset 重组，协议上等价。
             var off: Int64 = 0
             let total = Int64(data.size)
-            while (off < total) {
+            var waitRounds: Int64 = 0
+            while (true) {
+                // 每次入队前确保字节与帧数都在预算内；队列积压时先主动发包腾空，再等 ACK/窗口。
+                while (!closed && appWrite.isSome() &&
+                    (pendingFrameBytes >= MaxClientQueuedBytes || Int64(pendingFrames[2].size) >= MaxClientQueuedFrames)) {
+                    sendPending(2, false)
+                    if (pendingFrameBytes < MaxClientQueuedBytes &&
+                        Int64(pendingFrames[2].size) < MaxClientQueuedFrames) {
+                        break
+                    }
+                    lock.unlock()
+                    sendWake.wait(Duration.millisecond * 2)
+                    lock.lock()
+                    waitRounds += 1
+                    if (waitRounds > 15000) {
+                        return false
+                    }
+                }
+                if (closed || appWrite.isNone()) {
+                    return false
+                }
+                if (off >= total) {
+                    break
+                }
                 let take = if (total - off < QuicMaxFrameBytes) { total - off } else { QuicMaxFrameBytes }
                 let last = off + take >= total
                 // data[a..b] 是别名视图，EncodeStreamFrame 逐字节复制进新数组，安全
@@ -1289,6 +1320,12 @@ public class QuicClient {
                 off += take
             }
             if (total == 0) {
+                if (Int64(pendingFrames[2].size) >= MaxClientQueuedFrames) {
+                    sendPending(2, false)
+                }
+                if (Int64(pendingFrames[2].size) >= MaxClientQueuedFrames) {
+                    return false
+                }
                 enqueueFrame(2, EncodeStreamFrame(id, st.sendOffset, data, fin, true))
             }
             sendPending(2, false)
@@ -1428,6 +1465,10 @@ public class QuicClient {
             }
             // 令牌桶补充后从被限速挡住的位置继续发送；无速率限速时该分支恒不触发。
             if (rateBlocked && !closed && appWrite.isSome()) {
+                sendPending(2, false)
+            }
+            // 单轮发包数被 MaxSendPacketsPerCall 截断后，由下一轮驱动继续排空剩余队列。
+            if (!closed && appWrite.isSome() && pendingFrames[2].size > 0) {
                 sendPending(2, false)
             }
         } finally {
@@ -1577,7 +1618,9 @@ public class QuicClient {
         }
         for (pn in oldest) {
             if (let Some(sp) <- spaces[2].sent.remove(pn)) {
-                enqueueFrame(2, sp.payload)
+                if (Int64(pendingFrames[2].size) < MaxClientQueuedFrames) {
+                    enqueueFrame(2, sp.payload)
+                }
             }
         }
         ptoCount += 1
