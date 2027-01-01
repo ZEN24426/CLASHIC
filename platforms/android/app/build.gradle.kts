@@ -74,7 +74,6 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
-            keepDebugSymbols += listOf("**/libmutsumi.so", "**/libquictlsbridge.so")
         }
     }
 }

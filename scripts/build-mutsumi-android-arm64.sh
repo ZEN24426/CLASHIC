@@ -5,23 +5,27 @@
 # Environment overrides:
 #   CLASHIC_ROOT          default: parent directory of scripts/
 #   MUTSUMI_SRC           default: $CLASHIC_ROOT/mutsumi
-#   CANGJIE_ANDROID_ROOT  default: /home/antigravity/toolchain/android-arm64/cangjie-android/cangjie
-#   ANDROID_NDK_ROOT      default: /opt/android-sdk/ndk/27.3.13750724
+#   CANGJIE_ANDROID_ROOT  default: $TOOLCHAIN_ROOT/cangjie-android-1.2.1/cangjie (TOOLCHAIN_ROOT must be set)
+#   ANDROID_NDK_ROOT      default: $ANDROID_HOME/ndk/27.3.13750724
 #   ANDROID_API           default: 31
-#   DEPS_LIB_DIR          default: /home/antigravity/toolchain/android-arm64/deps/lib
+#   DEPS_LIB_DIR          required: dir with libquictlsbridge.so, libssl.so, libcrypto.so
 #   OUT_SO                default: $DEPS_LIB_DIR/libmutsumi.so
-#   BUILD_ROOT            default: /tmp/mutsumi-android-rebuild
+#   BUILD_ROOT            default: mktemp dir (removed on exit)
+#   MUTSUMI_STD_MODE      default: dy-std (or static-std)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLASHIC_ROOT="${CLASHIC_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 MUTSUMI_SRC="${MUTSUMI_SRC:-$CLASHIC_ROOT/mutsumi}"
-CANGJIE_ANDROID_ROOT="${CANGJIE_ANDROID_ROOT:-/home/antigravity/toolchain/android-arm64/cangjie-android/cangjie}"
-ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-/opt/android-sdk/ndk/27.3.13750724}"
+TOOLCHAIN_ROOT="${TOOLCHAIN_ROOT:-}"
+CANGJIE_ANDROID_ROOT="${CANGJIE_ANDROID_ROOT:-${TOOLCHAIN_ROOT:+$TOOLCHAIN_ROOT/cangjie-android-1.2.1/cangjie}}"
+ANDROID_HOME="${ANDROID_HOME:-}"
+ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_HOME:+$ANDROID_HOME/ndk/27.3.13750724}}"
 ANDROID_API="${ANDROID_API:-31}"
-DEPS_LIB_DIR="${DEPS_LIB_DIR:-/home/antigravity/toolchain/android-arm64/deps/lib}"
+DEPS_LIB_DIR="${DEPS_LIB_DIR:?Set DEPS_LIB_DIR to the dir containing slim libssl.so/libcrypto.so and libquictlsbridge.so}"
 OUT_SO="${OUT_SO:-$DEPS_LIB_DIR/libmutsumi.so}"
-BUILD_ROOT="${BUILD_ROOT:-/tmp/mutsumi-android-rebuild}"
+BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-android-build.XXXXXX")}"
+MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
 
 TARGET_TRIPLE="aarch64-linux-android${ANDROID_API}"
 NDK_LLVM="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
@@ -43,8 +47,8 @@ for req in \
     "$READELF" \
     "$NM" \
     "$DEPS_LIB_DIR/libquictlsbridge.so" \
-    "$DEPS_LIB_DIR/libssl.a" \
-    "$DEPS_LIB_DIR/libcrypto.a"; do
+    "$DEPS_LIB_DIR/libssl.so" \
+    "$DEPS_LIB_DIR/libcrypto.so"; do
     if [ ! -e "$req" ]; then
         echo "ERROR: missing required path: $req" >&2
         exit 1
@@ -82,8 +86,8 @@ mutsumi_contract = { path = "../modules/mutsumi/contract" }
 mutsumi_log = { path = "../modules/mutsumi/log" }
 
 [target.${TARGET_TRIPLE}]
-compile-option = "-O2 --sysroot=${NDK_SYSROOT} -B ${NDK_BIN}"
-link-option = "-L${DEPS_LIB_DIR} -lquictlsbridge -lssl -lcrypto -ldl -lm -z max-page-size=16384 -Bsymbolic --exclude-libs=libssl.a,libcrypto.a"
+compile-option = "-O2 --${MUTSUMI_STD_MODE} --lto=thin -s --sysroot=${NDK_SYSROOT} -B ${NDK_BIN}"
+link-option = "-L${DEPS_LIB_DIR} -lquictlsbridge -lssl -lcrypto -ldl -lm -z max-page-size=16384 -Bsymbolic --gc-sections"
 EOF
 
 cat > "$BUILD_ROOT/src/mutsumi_so/src/mutsumi_so.cj" << 'EOF'
@@ -128,14 +132,20 @@ NON_16K_LOAD="$("$READELF" -l "$SO_PATH" | awk '/LOAD/{if ($NF != "0x4000") prin
 MUTSUMI_CJ_COUNT="$("$NM" -D --defined-only "$SO_PATH" | grep -c " T mutsumi_cj_" || true)"
 OPENSSL_SYM_RE=" (T|D|B|R|W) (SSL_|TLS_|EVP_|CRYPTO_|BIO_|X509_|PEM_|OPENSSL_|ERR_|BN_|EC_|RSA_|AES_|SHA)"
 OPENSSL_LEAK_COUNT="$("$NM" -D --defined-only "$SO_PATH" | grep -Ec "$OPENSSL_SYM_RE" || true)"
-UNDEF_OPENSSL_COUNT="$("$NM" -D -u "$SO_PATH" | grep -Ec " (SSL_|TLS_|EVP_|CRYPTO_|BIO_|X509_|PEM_|OPENSSL_|ERR_|BN_|EC_|RSA_|AES_|SHA)" || true)"
+DT_NEEDED="$("$READELF" -dW "$SO_PATH" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')"
+OPENSSL_NEEDED_SSL="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libssl\.so$' || true)"
+OPENSSL_NEEDED_CRYPTO="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcrypto\.so$' || true)"
+OPENSSL_OTHER_NEEDED="$(printf '%s\n' "$DT_NEEDED" | awk '/^lib(ssl|crypto)/ && !/^lib(ssl|crypto)\.so$/ {n++} END {print n+0}')"
 
 echo "NON_16K_LOAD=$NON_16K_LOAD"
 echo "MUTSUMI_CJ_COUNT=$MUTSUMI_CJ_COUNT"
 echo "OPENSSL_LEAK_COUNT=$OPENSSL_LEAK_COUNT"
-echo "UNDEF_OPENSSL_COUNT=$UNDEF_OPENSSL_COUNT"
+echo "OPENSSL_NEEDED_SSL=$OPENSSL_NEEDED_SSL"
+echo "OPENSSL_NEEDED_CRYPTO=$OPENSSL_NEEDED_CRYPTO"
+echo "OPENSSL_OTHER_NEEDED=$OPENSSL_OTHER_NEEDED"
 
-if [ "$NON_16K_LOAD" -ne 0 ] || [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$OPENSSL_LEAK_COUNT" -ne 0 ] || [ "$UNDEF_OPENSSL_COUNT" -ne 0 ]; then
+if [ "$NON_16K_LOAD" -ne 0 ] || [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$OPENSSL_LEAK_COUNT" -ne 0 ] \
+    || [ "$OPENSSL_NEEDED_SSL" -ne 1 ] || [ "$OPENSSL_NEEDED_CRYPTO" -ne 1 ] || [ "$OPENSSL_OTHER_NEEDED" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2
     exit 1
 fi
