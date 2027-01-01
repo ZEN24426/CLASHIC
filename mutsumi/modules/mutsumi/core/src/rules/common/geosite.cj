@@ -10,9 +10,15 @@ import std.sync.AtomicOptionReference
 
 class CachedDomainMatcher {
     let matcher: router.DomainMatcher
+    let gen: Int64
 
     init(matcher: router.DomainMatcher) {
+        this(matcher, geodata.GeoSiteGeneration())
+    }
+
+    init(matcher: router.DomainMatcher, gen: Int64) {
         this.matcher = matcher
+        this.gen = gen
     }
 }
 
@@ -55,15 +61,27 @@ public class GEOSITE <: constant.Rule & constant.DomainMatcher {
     }
 
     public func GetDomainMatcher(): (Option<router.DomainMatcher>, Option<Exception>) {
-        if (let Some(holder) <- cachedMatcher.load()) {
-            return (Some(holder.matcher), None)
+        for (_ in 0..3) {
+            let gen0 = geodata.GeoSiteGeneration()
+            if (let Some(holder) <- cachedMatcher.load()) {
+                if (holder.gen == gen0) {
+                    return (Some(holder.matcher), None)
+                }
+            }
+            let (matcher, err) = geodata.LoadGeoSiteMatcher(country)
+            if (err.isSome()) {
+                return (None, Some(IllegalStateException("load GeoSite data error, ${err.getOrThrow().message}")))
+            }
+            if (geodata.GeoSiteGeneration() == gen0) {
+                if (let Some(m) <- matcher) {
+                    cachedMatcher.store(Some(CachedDomainMatcher(m, gen0)))
+                }
+                return (matcher, None)
+            }
         }
         let (matcher, err) = geodata.LoadGeoSiteMatcher(country)
         if (err.isSome()) {
             return (None, Some(IllegalStateException("load GeoSite data error, ${err.getOrThrow().message}")))
-        }
-        if (let Some(m) <- matcher) {
-            cachedMatcher.store(Some(CachedDomainMatcher(m)))
         }
         return (matcher, None)
     }

@@ -24,7 +24,7 @@ let PollQuicDrain: Int64 = 512
 // 以及 WriteStream 单帧的切分粒度。旧形态没有这两个上限：整块用户数据编码成一个帧、
 // 所有待发帧再拼成一个包，拼出来的"包"实测到 16KB~200KB。
 let QuicMaxPacketBytes: Int64 = 1200
-let QuicMaxFrameBytes: Int64 = 1024
+let QuicMaxFrameBytes: Int64 = 1150
 // PTO（RFC 9002 §6.2）：单次探测最多重发 2 个包，退避指数封顶 8（×256）。
 let MaxPtoProbes: Int64 = 2
 let MaxPtoBackoff: Int64 = 8
@@ -32,6 +32,9 @@ let MaxPtoBackoff: Int64 = 8
 let MaxClientQueuedBytes: Int64 = 2 * 1024 * 1024
 // 待发帧条数硬上限与单轮发包数上限：防止一次写入把上万帧塞进队列并在 loopback 打出瞬时洪峰。
 let MaxClientQueuedFrames: Int64 = 4096
+// 客户端 1-RTT 未确认在途字节上限：把反压从「仅看 pending 队列」扩展到「pending + 在途」，
+// 抑制 ACK 延迟/丢包时 space.sent 内的未确认帧数组持续堆积。
+let MaxClientInflightBytes: Int64 = 4 * 1024 * 1024
 let MaxSendPacketsPerCall: Int64 = 128
 
 public class QuicClientOptions {
@@ -835,6 +838,7 @@ public class QuicClient {
                     let (acked, rtt, _) = spaces[level].AckInFlight(f.ackRanges, now)
                     if (acked > 0) {
                         congestion.OnAck(acked, rtt)
+                        sendWake.signal()
                     }
                     // 收到任何 ACK 都说明对端还在：PTO 退避归零。
                     ptoCount = 0
@@ -1010,13 +1014,7 @@ public class QuicClient {
     ]
 
     private func inflightBytes(): Int64 {
-        var total: Int64 = 0
-        for (space in spaces) {
-            for ((_, sp) in space.sent) {
-                total += sp.size
-            }
-        }
-        return total
+        return spaces[0].sentBytes + spaces[1].sentBytes + spaces[2].sentBytes
     }
 
     private func sendPending(level: Int64, padInitial: Bool): Unit {
@@ -1059,7 +1057,7 @@ public class QuicClient {
         while (sentCount < MaxSendPacketsPerCall) {
             // 常见路径：1-RTT 单帧、无需捎带 ACK。直接拿队列里的帧去封包，
             // 省掉 PacketBuf(1200) 的分配与一次整帧复制，也让 SentPacket 只引用原帧数组。
-            if (level == 2 && first && ackBytes.size == 0 && head < Int64(queue.size)) {
+            if (level == 2 && (!first || ackBytes.size == 0) && head < Int64(queue.size)) {
                 let single = queue[head]
                 let nextFits = head + 1 < Int64(queue.size) &&
                     Int64(single.size) + Int64(queue[head + 1].size) <= QuicMaxPacketBytes
@@ -1082,7 +1080,7 @@ public class QuicClient {
                     }
                     if (plen <= 0) { break }
                     head += 1
-                    space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, single))
+                    space.TrackSent(pn, SentPacket(pn, NowUs(), true, plen, single))
                     inflight += plen
                     sendUdpRange(sendBuf, plen)
                     sentCount += 1
@@ -1169,7 +1167,7 @@ public class QuicClient {
             // ACK-only 包不是 ack-eliciting：不计入在途/拥塞窗口，也不等待其 ACK。
             let ackEliciting = hasData || (padInitial && level == 0)
             if (ackEliciting) {
-                space.sent.add(pn, SentPacket(pn, NowUs(), true, plen, frames))
+                space.TrackSent(pn, SentPacket(pn, NowUs(), true, plen, frames))
                 inflight += plen
             }
             if (level == 2 && hasAck && first) {
@@ -1197,13 +1195,17 @@ public class QuicClient {
             if (head > 0) {
                 pendingFrames[level] = ArrayList<Array<Byte>>()
             }
-        } else {
-            // 整体换入干净的新列表，绝不在原 backing 上 clear 后重 add 留下大容量与脏引用槽。
-            let nextQueue = ArrayList<Array<Byte>>()
-            for (j in head..Int64(queue.size)) {
-                nextQueue.add(queue[j])
+        } else if (head > 0) {
+            // 部分消费：原地前移剩余引用并裁掉尾部槽位，避免每次 sendPending 都新建一个 ArrayList。
+            let n = Int64(queue.size) - head
+            var i: Int64 = 0
+            while (i < n) {
+                queue[i] = queue[head + i]
+                i += 1
             }
-            pendingFrames[level] = nextQueue
+            while (Int64(queue.size) > n) {
+                queue.remove(at: queue.size - 1)
+            }
         }
     }
 
@@ -1292,10 +1294,9 @@ public class QuicClient {
             while (true) {
                 // 每次入队前确保字节与帧数都在预算内；队列积压时先主动发包腾空，再等 ACK/窗口。
                 while (!closed && appWrite.isSome() &&
-                    (pendingFrameBytes >= MaxClientQueuedBytes || Int64(pendingFrames[2].size) >= MaxClientQueuedFrames)) {
+                    clientWriteBackpressured(pendingFrameBytes, Int64(pendingFrames[2].size), spaces[2].sentBytes)) {
                     sendPending(2, false)
-                    if (pendingFrameBytes < MaxClientQueuedBytes &&
-                        Int64(pendingFrames[2].size) < MaxClientQueuedFrames) {
+                    if (!clientWriteBackpressured(pendingFrameBytes, Int64(pendingFrames[2].size), spaces[2].sentBytes)) {
                         break
                     }
                     lock.unlock()
@@ -1314,8 +1315,8 @@ public class QuicClient {
                 }
                 let take = if (total - off < QuicMaxFrameBytes) { total - off } else { QuicMaxFrameBytes }
                 let last = off + take >= total
-                // data[a..b] 是别名视图，EncodeStreamFrame 逐字节复制进新数组，安全
-                enqueueFrame(2, EncodeStreamFrame(id, st.sendOffset, data[off..off + take], fin && last, true))
+                // 按偏移直接编码并复制进新数组，不生成切片视图对象也不持有源缓冲别名。
+                enqueueFrame(2, EncodeStreamFramePart(id, st.sendOffset, data, off, take, fin && last, true))
                 st.sendOffset += take
                 off += take
             }
@@ -1338,6 +1339,13 @@ public class QuicClient {
     // 把当前连续可读数据拷进调用方缓冲：热路径读侧不再为每批数据分配新数组。
     // 返回 Some(0) 表示流结束，None 表示暂无数据。
     public func ReadStreamInto(id: Int64, dst: Array<Byte>): Option<Int64> {
+        return ReadStreamInto(id, dst, 0, Int64(dst.size))
+    }
+
+    public func ReadStreamInto(id: Int64, dst: Array<Byte>, dstOffset: Int64, length: Int64): Option<Int64> {
+        if (length <= 0 || dstOffset < 0 || dstOffset + length > Int64(dst.size)) {
+            return Some(0)
+        }
         lock.lock()
         try {
         if (let Some(st) <- streams.get(id)) {
@@ -1347,7 +1355,7 @@ public class QuicClient {
             if (st.data.Size() == 0 && !st.fin) {
                 return None
             }
-            let n = st.data.ReadInto(dst, 0, Int64(dst.size))
+            let n = st.data.ReadInto(dst, dstOffset, length)
             st.consumed += n
             if (st.consumed + AppStreamWindow - st.maxSent >= AppStreamWindow / 2) {
                 st.maxSent = st.consumed + AppStreamWindow
@@ -1617,10 +1625,12 @@ public class QuicClient {
             return
         }
         for (pn in oldest) {
-            if (let Some(sp) <- spaces[2].sent.remove(pn)) {
+            if (let Some(sp) <- spaces[2].RemoveSent(pn)) {
                 if (Int64(pendingFrames[2].size) < MaxClientQueuedFrames) {
                     enqueueFrame(2, sp.payload)
                 }
+                sp.payload = NoPayloadBytes
+                sp.hasPayload = false
             }
         }
         ptoCount += 1
@@ -1647,4 +1657,9 @@ public class QuicClient {
             sendUdp(packet)
         }
     }
+}
+
+func clientWriteBackpressured(pendingBytes: Int64, pendingCount: Int64, inflightBytes: Int64): Bool {
+    return pendingBytes >= MaxClientQueuedBytes || pendingCount >= MaxClientQueuedFrames ||
+        inflightBytes >= MaxClientInflightBytes
 }

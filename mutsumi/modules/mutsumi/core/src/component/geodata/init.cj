@@ -24,6 +24,7 @@ private let geoIpEnable: AtomicBool = AtomicBool(false)
 private let geoSiteEnable: AtomicBool = AtomicBool(false)
 private let asnEnable: AtomicBool = AtomicBool(false)
 
+private let geoUrlMutex: Mutex = Mutex()
 private var geoIpUrl: String = ""
 private var mmdbUrl: String = ""
 private var geoSiteUrl: String = ""
@@ -41,35 +42,75 @@ func pathExists(p: String): Bool {
 
 
 public func GeoIpUrl(): String {
-    return geoIpUrl
+    geoUrlMutex.lock()
+    try {
+        return geoIpUrl
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func SetGeoIpUrl(url: String): Unit {
-    geoIpUrl = url
+    geoUrlMutex.lock()
+    try {
+        geoIpUrl = url
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func MmdbUrl(): String {
-    return mmdbUrl
+    geoUrlMutex.lock()
+    try {
+        return mmdbUrl
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func SetMmdbUrl(url: String): Unit {
-    mmdbUrl = url
+    geoUrlMutex.lock()
+    try {
+        mmdbUrl = url
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func GeoSiteUrl(): String {
-    return geoSiteUrl
+    geoUrlMutex.lock()
+    try {
+        return geoSiteUrl
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func SetGeoSiteUrl(url: String): Unit {
-    geoSiteUrl = url
+    geoUrlMutex.lock()
+    try {
+        geoSiteUrl = url
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func ASNUrl(): String {
-    return asnUrl
+    geoUrlMutex.lock()
+    try {
+        return asnUrl
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 public func SetASNUrl(url: String): Unit {
-    asnUrl = url
+    geoUrlMutex.lock()
+    try {
+        asnUrl = url
+    } finally {
+        geoUrlMutex.unlock()
+    }
 }
 
 // DownloadToPath：远端下载并落盘（resource.httpGet，直连；超时 DefaultHttpTimeout）。
@@ -183,7 +224,7 @@ public func InitGeoIP(): Option<Exception> {
             }
         }
         if (initGeoIP != 2) {
-            if (!mmdb.Verify(constant.Path.MMDB())) {
+            if (!ensureMmdbLoaded()) {
                 Warnln("MMDB invalid, remove and download")
                 try {
                     fs.remove(constant.Path.MMDB())
@@ -202,6 +243,15 @@ public func InitGeoIP(): Option<Exception> {
         return None
     } finally {
         initGeoIPMutex.unlock()
+    }
+}
+
+private func ensureMmdbLoaded(): Bool {
+    try {
+        _ = mmdb.IPInstance()
+        return true
+    } catch (_: Exception) {
+        return false
     }
 }
 

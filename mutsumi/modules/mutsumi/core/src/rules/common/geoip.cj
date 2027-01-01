@@ -15,9 +15,15 @@ import std.sync.AtomicOptionReference
 
 class CachedIPMatcher {
     let matcher: router.IPMatcher
+    let gen: Int64
 
     init(matcher: router.IPMatcher) {
+        this(matcher, geodata.GeoIPGeneration())
+    }
+
+    init(matcher: router.IPMatcher, gen: Int64) {
         this.matcher = matcher
+        this.gen = gen
     }
 }
 
@@ -183,15 +189,27 @@ public class GEOIP <: constant.Rule & constant.IpMatcher {
     }
 
     func getIPMatcher(): (Option<router.IPMatcher>, Option<Exception>) {
-        if (let Some(holder) <- cachedIPMatcher.load()) {
-            return (Some(holder.matcher), None)
+        for (_ in 0..3) {
+            let gen0 = geodata.GeoIPGeneration()
+            if (let Some(holder) <- cachedIPMatcher.load()) {
+                if (holder.gen == gen0) {
+                    return (Some(holder.matcher), None)
+                }
+            }
+            let (matcher, err) = geodata.LoadGeoIPMatcher(country)
+            if (err.isSome()) {
+                return (None, Some(IllegalStateException("[GeoIP] ${err.getOrThrow().message}")))
+            }
+            if (geodata.GeoIPGeneration() == gen0) {
+                if (let Some(m) <- matcher) {
+                    cachedIPMatcher.store(Some(CachedIPMatcher(m, gen0)))
+                }
+                return (matcher, None)
+            }
         }
         let (matcher, err) = geodata.LoadGeoIPMatcher(country)
         if (err.isSome()) {
             return (None, Some(IllegalStateException("[GeoIP] ${err.getOrThrow().message}")))
-        }
-        if (let Some(m) <- matcher) {
-            cachedIPMatcher.store(Some(CachedIPMatcher(m)))
         }
         return (matcher, None)
     }
