@@ -153,36 +153,47 @@ main(args: Array<String>): Unit {
     }
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && arch == "x86_64"]
 @C
 foreign func mmap(addr: CPointer<UInt8>, len: UIntNative, prot: Int32, flags: Int32, fd: Int32, off: Int64): CPointer<UInt8>
 
-@When[os == "Linux"]
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func munmap(addr: CPointer<UInt8>, len: UIntNative): Int32
+
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func mprotect(addr: CPointer<UInt8>, len: UIntNative, prot: Int32): Int32
+
+@When[os == "Linux" && arch == "x86_64"]
 @C
 foreign func malloc(size: UIntNative): CPointer<UInt8>
 
-@When[os == "Linux"]
+@When[os == "Linux" && arch == "x86_64"]
 @C
 foreign func free(p: CPointer<UInt8>): Unit
 
-@When[os == "Linux"]
+@When[os == "Linux" && arch == "x86_64"]
 @C
 foreign func sigaction(sig: Int32, act: CPointer<UInt8>, oldAct: CPointer<UInt8>): Int32
 
-// Signal handler pages hold two tiny machine-code stubs (SIGINT at +0, SIGTERM at +64) that only do
-// "movabs rax, flagAddr; mov [rax], edi; ret". They touch no Cangjie frame or runtime lock, so the
-// kernel can invoke them on any thread (managed or native) even at 0ms after startup. Unlike
-// SignalSet's Ignore()+sigtimedwait combination (which the kernel drops at enqueue whenever the
-// leader is outside sigtimedwait), a real handler disposition never drops the signal: the flag is
-// written and the main loop polls it in bounded slices.
+@When[os == "Linux" && arch == "x86_64"]
+@C
+foreign func syscall(num: Int64, a1: Int64): Int64
+
+// Linux x86_64 signal handlers are two tiny machine-code stubs (SIGINT at +0, SIGTERM at +64) doing
+// "movabs rax, flagAddr; mov [rax], edi; ret". Code lives in an RX-only page (written RW, then
+// mprotect PROT_READ|PROT_EXEC); Int32 flags live in a separate RW non-executable mapping (strict W^X).
+// The stubs touch no Cangjie frame or runtime lock, so the kernel can invoke them on any thread even
+// at 0ms after startup; unlike SignalSet's Ignore()+sigtimedwait, a real handler never drops the signal.
 class StopSignalSource {
     var page: CPointer<UInt8> = CPointer<UInt8>()
+    var flagPage: CPointer<UInt8> = CPointer<UInt8>()
     var sigSet: Option<signal.SignalSet> = None
 }
 
-@When[os == "Linux"]
-func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagOffset: UInt64): Bool {
-    let flagAddr = unsafe { UInt64((page + Int64(flagOffset)).toUIntNative()) }
+@When[os == "Linux" && arch == "x86_64"]
+func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagAddr: UInt64): Bool {
     unsafe {
         (page + stubOffset).write(UInt8(0x48))
         (page + stubOffset + 1).write(UInt8(0xB8))
@@ -198,7 +209,7 @@ func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagOffset: UInt
     true
 }
 
-@When[os == "Linux"]
+@When[os == "Linux" && arch == "x86_64"]
 func registerRawStopHandler(sig: Int32, handlerAddr: UInt64): Bool {
     let words = unsafe { malloc(UIntNative(192)) }
     if (unsafe { words.isNull() }) {
@@ -221,30 +232,7 @@ func registerRawStopHandler(sig: Int32, handlerAddr: UInt64): Bool {
     }
 }
 
-@When[os == "Linux"]
-func createStopSignalSource(): StopSignalSource {
-    let s = StopSignalSource()
-    let page = unsafe { mmap(CPointer<UInt8>(), UIntNative(4096), 7, 0x22, -1, 0) }
-    if (page.isNull() || page.toUIntNative() == UIntNative.Max) {
-        return s
-    }
-    for (i in 0..4096) {
-        unsafe { (page + i).write(UInt8(0)) }
-    }
-    if (!writeRawStopStub(page, 0, 1024) || !writeRawStopStub(page, 64, 1028)) {
-        return s
-    }
-    let base = unsafe { UInt64(page.toUIntNative()) }
-    if (!registerRawStopHandler(2, base) || !registerRawStopHandler(15, base + 64)) {
-        return s
-    }
-    s.page = page
-    s
-}
-
-@When[os != "Linux"]
-func createStopSignalSource(): StopSignalSource {
-    let s = StopSignalSource()
+func armSignalSetStopSource(s: StopSignalSource): StopSignalSource {
     let sigSet = signal.SignalSet([signal.SIGINT, signal.SIGTERM])
     if (sigSet.valid && sigSet.Block()) {
         sigSet.Ignore()
@@ -253,24 +241,47 @@ func createStopSignalSource(): StopSignalSource {
     s
 }
 
-@When[os == "Linux"]
-func pollStopSignal(s: StopSignalSource): Int64 {
-    if (!s.page.isNull()) {
-        let sigIntHit = unsafe { (s.page + 1024).read() } != UInt8(0)
-        let sigTermHit = unsafe { (s.page + 1028).read() } != UInt8(0)
-        if (sigTermHit) {
-            return 15
-        }
-        if (sigIntHit) {
-            return 2
-        }
+@When[os == "Linux" && arch == "x86_64"]
+func createStopSignalSource(): StopSignalSource {
+    let s = StopSignalSource()
+    let flagPage = unsafe { mmap(CPointer<UInt8>(), UIntNative(4096), 3, 0x22, -1, 0) }
+    if (flagPage.isNull() || flagPage.toUIntNative() == UIntNative.Max) {
+        return armSignalSetStopSource(s)
     }
-    sleep(Duration.millisecond * 5)
-    0
+    let codePage = unsafe { mmap(CPointer<UInt8>(), UIntNative(4096), 3, 0x22, -1, 0) }
+    if (codePage.isNull() || codePage.toUIntNative() == UIntNative.Max) {
+        unsafe { munmap(flagPage, UIntNative(4096)) }
+        return armSignalSetStopSource(s)
+    }
+    let flagBase = UInt64(flagPage.toUIntNative())
+    let base = UInt64(codePage.toUIntNative())
+    let written = writeRawStopStub(codePage, 0, flagBase) && writeRawStopStub(codePage, 64, flagBase + 4)
+    let executable = written && unsafe { mprotect(codePage, UIntNative(4096), 5) } == 0
+    if (executable && registerRawStopHandler(2, base) && registerRawStopHandler(15, base + 64)) {
+        s.page = codePage
+        s.flagPage = flagPage
+        return s
+    }
+    registerRawStopHandler(2, 0)
+    registerRawStopHandler(15, 0)
+    unsafe {
+        munmap(codePage, UIntNative(4096))
+        munmap(flagPage, UIntNative(4096))
+    }
+    armSignalSetStopSource(s)
 }
 
 @When[os != "Linux"]
-func pollStopSignal(s: StopSignalSource): Int64 {
+func createStopSignalSource(): StopSignalSource {
+    armSignalSetStopSource(StopSignalSource())
+}
+
+@When[os == "Linux" && arch != "x86_64"]
+func createStopSignalSource(): StopSignalSource {
+    armSignalSetStopSource(StopSignalSource())
+}
+
+func pollSignalSetStopSource(s: StopSignalSource): Int64 {
     if (let Some(sigSet) <- s.sigSet) {
         if (let Some(sig) <- sigSet.Wait(timeoutNs: 200000000)) {
             if (sig == signal.SIGINT || sig == signal.SIGTERM) {
@@ -283,10 +294,40 @@ func pollStopSignal(s: StopSignalSource): Int64 {
     0
 }
 
+@When[os == "Linux" && arch == "x86_64"]
+func pollStopSignal(s: StopSignalSource): Int64 {
+    if (!s.flagPage.isNull()) {
+        let flags = CPointer<Int32>(s.flagPage)
+        let sigTermHit = unsafe { (flags + 1).read() } != 0
+        let sigIntHit = unsafe { flags.read() } != 0
+        // Opaque external libc syscall prevents LTO from hoisting the flag loads out of the poll loop.
+        let _ = unsafe { syscall(39, 0) }
+        if (sigTermHit) {
+            return 15
+        }
+        if (sigIntHit) {
+            return 2
+        }
+        sleep(Duration.millisecond * 5)
+        return 0
+    }
+    pollSignalSetStopSource(s)
+}
+
+@When[os != "Linux"]
+func pollStopSignal(s: StopSignalSource): Int64 {
+    pollSignalSetStopSource(s)
+}
+
+@When[os == "Linux" && arch != "x86_64"]
+func pollStopSignal(s: StopSignalSource): Int64 {
+    pollSignalSetStopSource(s)
+}
+
 func runStandalone(configPath: String): Unit {
-    // Arm signal observation BEFORE spawning startup work. Linux uses raw machine-code handler
-    // stubs (never drops SIGINT/SIGTERM regardless of which thread or instruction window receives
-    // them); other platforms keep SignalSet.
+    // Arm signal observation BEFORE spawning startup work. Linux x86_64 uses raw machine-code
+    // handler stubs (never drops SIGINT/SIGTERM regardless of which thread or instruction window
+    // receives them); other platforms and fallback paths keep SignalSet.
     let stopSrc = createStopSignalSource()
     let stBox = KernelBox()
     let stFailed = AtomicBool(false)
