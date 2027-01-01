@@ -43,6 +43,7 @@ public class Trojan <: Base {
     private let gunClient: Option<gun.GunClient>
     // 批150-D：reality-opts 解析结果
     private let realityConfig: Option<tls.RealityConfig>
+    private let warmPool: WarmConnPool = WarmConnPool()
 
     init(baseOpt: BaseOption, option: TrojanOption, dOpts: Array<dialer.DialOption>,
         hexPassword: Array<Byte>, ssCipher: Option<shadowsocks.Cipher>,
@@ -67,6 +68,7 @@ public class Trojan <: Base {
     }
 
     public func Close(): Unit {
+        warmPool.closePool()
         match (this.gunClient) {
             case Some(g) =>
                 g.Close()
@@ -102,9 +104,95 @@ public class Trojan <: Base {
         return (wc, None)
     }
 
+    // ResetSession 清空当前空闲预热连接，但池仍可继续预热；不关闭节点本身。
+    public func ResetSession(): Unit {
+        warmPool.clear()
+    }
+
+    // WarmPoolIdleSize 供观测与测试读取当前池内干净连接数（含惰性过期清理）。
+    public func WarmPoolIdleSize(): Int64 {
+        return warmPool.size()
+    }
+
+    private func warmEligible(metadata: constant.Metadata): Bool {
+        return metadata.NetWork == constant.NetWork.TCP && ssCipher.isNone() &&
+            (option.Network == "" || option.Network == "tcp" || option.Network == "ws")
+    }
+
+    // buildWarmTls 建立一条完成 TCP+TLS、未发任何协议/WS/目标头的干净连接。
+    private func buildWarmTls(): (Option<net.Conn>, Option<Exception>) {
+        var raw: net.Conn = try {
+            dialerV.DialContext(context.Background(), "tcp", addrV)
+        } catch (e: Exception) {
+            return (None, Some(e))
+        }
+        let (tconn, terr) = trojanTlsWrap(raw)
+        if (terr.isSome()) {
+            raw.Close()
+            return (None, terr)
+        }
+        return (tconn, None)
+    }
+
+    // Prewarm 同步预热 1 条干净 TLS 连接入池（已有 >=2 条或池已关闭则不动）。
+    public func Prewarm(): Unit {
+        if (warmPool.isClosed() || warmPool.size() >= 2) {
+            return
+        }
+        let (wopt, _) = buildWarmTls()
+        match (wopt) {
+            case Some(t) => warmPool.put(t)
+            case None => ()
+        }
+    }
+
+    private func trojanAfterTls(ctx: context.Context, tconn: net.Conn,
+        metadata: constant.Metadata): (net.Conn, Option<Exception>) {
+        if (option.Network == "grpc") {
+            let gcfg = gun.GunConfig()
+            gcfg.Host = option.SNI
+            gcfg.ServiceName = option.GrpcOpts.GrpcServiceName
+            gcfg.UserAgent = option.GrpcOpts.GrpcUserAgent
+            gcfg.PingInterval = option.GrpcOpts.PingInterval
+            let (gcOpt, gerr) = gun.StreamGun(tconn, gcfg)
+            if (gerr.isSome()) {
+                return (tconn, gerr)
+            }
+            return streamConnContext(ctx, gcOpt.getOrThrow(), metadata)
+        }
+        let (wc, we) = wsWrap(tconn)
+        if (we.isSome()) {
+            return (tconn, we)
+        }
+        return streamConnContext(ctx, wc, metadata)
+    }
+
+    private func dialFreshStream(ctx: context.Context,
+        metadata: constant.Metadata): (Option<net.Conn>, Option<Exception>) {
+        let raw = try {
+            dialerV.DialContext(ctx, "tcp", addrV)
+        } catch (e: Exception) {
+            return (None, Some(e))
+        }
+        let (sc, err) = StreamConnContext(ctx, raw, metadata)
+        if (err.isSome()) {
+            raw.Close()
+            return (None, err)
+        }
+        return (Some(sc), None)
+    }
+
     // StreamConnContext implements C.ProxyAdapter
     public func StreamConnContext(ctx: context.Context, c: net.Conn,
         metadata: constant.Metadata): (net.Conn, Option<Exception>) {
+        let (tconn, terr) = trojanTlsWrap(c)
+        if (terr.isSome()) {
+            return (c, terr)
+        }
+        return trojanAfterTls(ctx, tconn.getOrThrow(), metadata)
+    }
+
+    private func trojanTlsWrap(c: net.Conn): (Option<net.Conn>, Option<Exception>) {
         // tcp/ws：上游强制 TLS（alpn 兜底 trojan.DefaultALPN，option.ALPN 覆盖）；
         // grpc：ALPN 强制 h2（批 88，对照上游 gun 分支 NextProtos=["h2"]）
         var alpn: Array<String> = trojan.DefaultALPN
@@ -124,40 +212,22 @@ public class Trojan <: Base {
         for (p in alpn) {
             cfg.NextProtos.add(p)
         }
-        var tconn: net.Conn = c
         match (this.realityConfig) {
             case Some(rc) =>
-                // REALITY（批150-D）：上游同样是 StreamTLSConn 分派，命中即跳过
-                // std TLS，cfg 里的 skip-cert-verify/fingerprint 等一律不参与。
                 let (rOpt, re) = tls.getRealityConn(c, cfg.ServerName, rc)
                 if (re.isSome()) {
-                    return (c, re)
+                    return (None, re)
                 }
-                tconn = rOpt.getOrThrow()
+                let r: net.Conn = rOpt.getOrThrow()
+                return (r, None)
             case None =>
                 let (tcOpt, te) = tls.Client(c, cfg)
                 if (te.isSome()) {
-                    return (c, te)
+                    return (None, te)
                 }
-                tconn = tcOpt.getOrThrow()
+                let t: net.Conn = tcOpt.getOrThrow()
+                return (t, None)
         }
-        if (option.Network == "grpc") {
-            let gcfg = gun.GunConfig()
-            gcfg.Host = option.SNI
-            gcfg.ServiceName = option.GrpcOpts.GrpcServiceName
-            gcfg.UserAgent = option.GrpcOpts.GrpcUserAgent
-            gcfg.PingInterval = option.GrpcOpts.PingInterval
-            let (gcOpt, gerr) = gun.StreamGun(tconn, gcfg)
-            if (gerr.isSome()) {
-                return (c, gerr)
-            }
-            return streamConnContext(ctx, gcOpt.getOrThrow(), metadata)
-        }
-        let (wc, we) = wsWrap(tconn)
-        if (we.isSome()) {
-            return (c, we)
-        }
-        return streamConnContext(ctx, wc, metadata)
     }
 
     private func streamConnContext(ctx: context.Context, c: net.Conn,
@@ -192,17 +262,29 @@ public class Trojan <: Base {
             }
             return NewConn(sc, this)
         }
-        let c: net.Conn = try {
-            dialerV.DialContext(ctx, "tcp", addrV)
-        } catch (e: Exception) {
-            throw Exception("${addrV} connect error: ${e.message}")
+        if (warmEligible(metadata)) {
+            match (warmPool.take()) {
+                case Some(tc) =>
+                    let (sc, werr) = trojanAfterTls(ctx, tc, metadata)
+                    if (werr.isSome()) {
+                        tc.Close()
+                    } else {
+                        let wrapped = WarmFirstWriteRetryConn(sc, {
+                            => dialFreshStream(context.Background(), metadata)
+                        })
+                        return NewConn(wrapped, this)
+                    }
+                case None => ()
+            }
         }
-        let (sc, err) = StreamConnContext(ctx, c, metadata)
+        let (scOpt, err) = dialFreshStream(ctx, metadata)
         if (err.isSome()) {
-            safeConnClose(c, err)
             throw Exception("${addrV} connect error: ${err.getOrThrow().message}")
         }
-        return NewConn(sc, this)
+        if (warmEligible(metadata) && !warmPool.isClosed() && warmPool.size() == 0) {
+            spawn { this.Prewarm() }
+        }
+        return NewConn(scOpt.getOrThrow(), this)
     }
 
     // ListenPacketContext implements C.ProxyAdapter

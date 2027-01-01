@@ -120,6 +120,9 @@ foreign func SSL_session_reused(ssl: CPointer<Unit>): Int32
 foreign func SSL_SESSION_is_resumable(ses: CPointer<Unit>): Int32
 
 @C
+foreign func SSL_SESSION_get_timeout(ses: CPointer<Unit>): UIntNative
+
+@C
 foreign func SSL_set_bio(ssl: CPointer<Unit>, rbio: CPointer<Unit>, wbio: CPointer<Unit>): Unit
 
 // SNI：SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME=55, TLSEXT_NAMETYPE_host_name=0, name)

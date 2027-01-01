@@ -1,6 +1,6 @@
 package mutsumi_base.common.net
 
-import std.net.{IPAddress, IPSocketAddress, SocketAddress, SocketTimeoutException, TcpServerSocket, TcpSocket}
+import std.net.{IPAddress, IPSocketAddress, OptionLevel, OptionName, SocketAddress, SocketTimeoutException, TcpServerSocket, TcpSocket}
 import std.sync.Mutex
 import std.time.DateTime
 import mutsumi_base.common.netip
@@ -11,6 +11,8 @@ import mutsumi_base.common.pool.{CopyArrayToRaw, CopyRawToArray, RawSlab}
 public func _winOnlyImportAnchor(_: IPAddress, _: IPSocketAddress, _: SocketAddress, _: SocketTimeoutException, _: TcpServerSocket, _: TcpSocket, _: Mutex, _: DateTime, _: netip.Addr, _: RawSlab): Unit {
     let _: (Array<Byte>, Int64, CPointer<UInt8>, Int64) -> Unit = CopyArrayToRaw
     let _: (CPointer<UInt8>, Array<Byte>, Int64, Int64) -> Unit = CopyRawToArray
+    let _: Int32 = OptionLevel.SOCKET
+    let _: Int32 = OptionName.SO_KEEPALIVE
 }
 @When[os == "Windows"]
 public let NtcSolIp: Int32 = 0
@@ -125,9 +127,14 @@ public class NativeTcpConn <: Conn & WriteCloser & SlabConn {
         try {
             this.sock.setSocketOptionIntNative(winIpprotoTcp, winTcpNoDelay, 1)
         } catch (_: Exception) {}
+        try {
+            this.sock.setSocketOptionBool(OptionLevel.SOCKET, OptionName.SO_KEEPALIVE, true)
+        } catch (_: Exception) {}
     }
 
     public func Fd(): Int32 { return -1 }
+
+    public func PeekIdleNonBlocking(): Int64 { return 1 }
 
     private func ensureReadBufLocked(need: Int64): Array<Byte> {
         if (this.readBuf.size < need) {

@@ -179,13 +179,11 @@ class RouteTcpFlow {
             var n = length - sent
             if (n > maxSeg) { n = maxSeg }
             if (n > space) { n = space }
-            let payload = Array<Byte>(n, repeat: 0)
-            for (i in 0..n) {
-                payload[i] = b[offset + sent + i]
-            }
             let seq = this.serverNext
             this.serverNext += n
-            this.send(seq, this.clientNext, TcpFlagPSH | TcpFlagACK, payload, true)
+            // 切片视图直传 send（同步组包拷贝进新 pkt），省 1 次临时分配+逐字节拷贝。
+            this.send(seq, this.clientNext, TcpFlagPSH | TcpFlagACK,
+                b[(offset + sent)..(offset + sent + n)], true)
             this.mux.unlock()
             sent += n
         }

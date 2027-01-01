@@ -173,6 +173,7 @@ func slice(src: Array<Byte>, from: Int64, to: Int64): Array<Byte> {
 public class StreamWriter <: io.Writer {
     private let w: io.Writer
     private let s: Stream
+    private var scratch: Array<Byte> = Array<Byte>(0, repeat: 0)
 
     public init(w: io.Writer, s: Stream) {
         this.w = w
@@ -180,12 +181,18 @@ public class StreamWriter <: io.Writer {
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
-        let b = Array<Byte>(length, repeat: 0)
-        for (i in 0..length) {
-            b[i] = buffer[offset + i]
+        if (length == 0) {
+            return w.Write(buffer, offset, 0)
         }
-        s.XORKeyStream(b, b)
-        return w.Write(b, 0, b.size)
+        if (scratch.size < length) {
+            scratch = Array<Byte>(length, repeat: 0)
+        }
+        // 复用 scratch 消除每帧分配；切片整块拷贝替代逐字节循环。
+        // 拷贝变化：1 次分配 + 逐字节拷贝 + 原地异或 → 稳态 0 分配 + 1 次块拷贝（不可改调用方明文缓冲）。
+        scratch[0..length] = buffer[offset..(offset + length)]
+        let view = scratch[0..length]
+        s.XORKeyStream(view, view)
+        return w.Write(view, 0, length)
     }
 }
 
@@ -205,11 +212,9 @@ public class StreamReader <: io.Reader {
             return (0, err)
         }
         if (n > 0) {
-            let b = slice(buffer, offset, offset + n)
-            s.XORKeyStream(b, b)
-            for (i in 0..n) {
-                buffer[offset + i] = b[i]
-            }
+            // 切片视图零拷贝原地异或：拷贝变化 2 次（slice 拷贝 + 逐字节回拷）→ 0 次、0 分配。
+            let view = buffer[offset..(offset + n)]
+            s.XORKeyStream(view, view)
         }
         return (n, None)
     }
