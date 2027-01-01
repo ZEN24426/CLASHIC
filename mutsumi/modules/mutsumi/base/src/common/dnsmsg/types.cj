@@ -535,93 +535,98 @@ public struct WireHeader {
 
 func buildTypeToString(): HashMap<UInt16, String> {
     let m = HashMap<UInt16, String>()
-    m[TypeA] = "A"
-    m[TypeAAAA] = "AAAA"
-    m[TypeAFSDB] = "AFSDB"
-    m[TypeAMTRELAY] = "AMTRELAY"
-    m[TypeANY] = "ANY"
-    m[TypeAPL] = "APL"
-    m[TypeATMA] = "ATMA"
-    m[TypeAVC] = "AVC"
-    m[TypeAXFR] = "AXFR"
-    m[TypeCAA] = "CAA"
-    m[TypeCDNSKEY] = "CDNSKEY"
-    m[TypeCDS] = "CDS"
-    m[TypeCERT] = "CERT"
-    m[TypeCNAME] = "CNAME"
-    m[TypeCSYNC] = "CSYNC"
-    m[TypeDHCID] = "DHCID"
-    m[TypeDLV] = "DLV"
-    m[TypeDNAME] = "DNAME"
-    m[TypeDNSKEY] = "DNSKEY"
-    m[TypeDS] = "DS"
-    m[TypeEID] = "EID"
-    m[TypeEUI48] = "EUI48"
-    m[TypeEUI64] = "EUI64"
-    m[TypeGID] = "GID"
-    m[TypeGPOS] = "GPOS"
-    m[TypeHINFO] = "HINFO"
-    m[TypeHIP] = "HIP"
-    m[TypeHTTPS] = "HTTPS"
-    m[TypeIPSECKEY] = "IPSECKEY"
-    m[TypeISDN] = "ISDN"
-    m[TypeIXFR] = "IXFR"
-    m[TypeKEY] = "KEY"
-    m[TypeKX] = "KX"
-    m[TypeL32] = "L32"
-    m[TypeL64] = "L64"
-    m[TypeLOC] = "LOC"
-    m[TypeLP] = "LP"
-    m[TypeMAILA] = "MAILA"
-    m[TypeMAILB] = "MAILB"
-    m[TypeMB] = "MB"
-    m[TypeMD] = "MD"
-    m[TypeMF] = "MF"
-    m[TypeMG] = "MG"
-    m[TypeMINFO] = "MINFO"
-    m[TypeMR] = "MR"
-    m[TypeMX] = "MX"
-    m[TypeNAPTR] = "NAPTR"
-    m[TypeNID] = "NID"
-    m[TypeNIMLOC] = "NIMLOC"
-    m[TypeNINFO] = "NINFO"
-    m[TypeNS] = "NS"
-    m[TypeNSEC] = "NSEC"
-    m[TypeNSEC3] = "NSEC3"
-    m[TypeNSEC3PARAM] = "NSEC3PARAM"
-    m[TypeNULL] = "NULL"
-    m[TypeNXNAME] = "NXNAME"
-    m[TypeNXT] = "NXT"
-    m[TypeNone] = "None"
-    m[TypeOPENPGPKEY] = "OPENPGPKEY"
-    m[TypeOPT] = "OPT"
-    m[TypePTR] = "PTR"
-    m[TypePX] = "PX"
-    m[TypeRKEY] = "RKEY"
-    m[TypeRP] = "RP"
-    m[TypeRRSIG] = "RRSIG"
-    m[TypeRT] = "RT"
-    m[TypeReserved] = "Reserved"
-    m[TypeSIG] = "SIG"
-    m[TypeSMIMEA] = "SMIMEA"
-    m[TypeSOA] = "SOA"
-    m[TypeSPF] = "SPF"
-    m[TypeSRV] = "SRV"
-    m[TypeSSHFP] = "SSHFP"
-    m[TypeSVCB] = "SVCB"
-    m[TypeTA] = "TA"
-    m[TypeTALINK] = "TALINK"
-    m[TypeTKEY] = "TKEY"
-    m[TypeTLSA] = "TLSA"
-    m[TypeTSIG] = "TSIG"
-    m[TypeTXT] = "TXT"
-    m[TypeUID] = "UID"
-    m[TypeUINFO] = "UINFO"
-    m[TypeUNSPEC] = "UNSPEC"
-    m[TypeURI] = "URI"
-    m[TypeX25] = "X25"
-    m[TypeZONEMD] = "ZONEMD"
-    m[TypeNSAPPTR] = "NSAP-PTR"
+    let entries: Array<(UInt16, String)> = [
+        (TypeA, "A"),
+        (TypeAAAA, "AAAA"),
+        (TypeAFSDB, "AFSDB"),
+        (TypeAMTRELAY, "AMTRELAY"),
+        (TypeANY, "ANY"),
+        (TypeAPL, "APL"),
+        (TypeATMA, "ATMA"),
+        (TypeAVC, "AVC"),
+        (TypeAXFR, "AXFR"),
+        (TypeCAA, "CAA"),
+        (TypeCDNSKEY, "CDNSKEY"),
+        (TypeCDS, "CDS"),
+        (TypeCERT, "CERT"),
+        (TypeCNAME, "CNAME"),
+        (TypeCSYNC, "CSYNC"),
+        (TypeDHCID, "DHCID"),
+        (TypeDLV, "DLV"),
+        (TypeDNAME, "DNAME"),
+        (TypeDNSKEY, "DNSKEY"),
+        (TypeDS, "DS"),
+        (TypeEID, "EID"),
+        (TypeEUI48, "EUI48"),
+        (TypeEUI64, "EUI64"),
+        (TypeGID, "GID"),
+        (TypeGPOS, "GPOS"),
+        (TypeHINFO, "HINFO"),
+        (TypeHIP, "HIP"),
+        (TypeHTTPS, "HTTPS"),
+        (TypeIPSECKEY, "IPSECKEY"),
+        (TypeISDN, "ISDN"),
+        (TypeIXFR, "IXFR"),
+        (TypeKEY, "KEY"),
+        (TypeKX, "KX"),
+        (TypeL32, "L32"),
+        (TypeL64, "L64"),
+        (TypeLOC, "LOC"),
+        (TypeLP, "LP"),
+        (TypeMAILA, "MAILA"),
+        (TypeMAILB, "MAILB"),
+        (TypeMB, "MB"),
+        (TypeMD, "MD"),
+        (TypeMF, "MF"),
+        (TypeMG, "MG"),
+        (TypeMINFO, "MINFO"),
+        (TypeMR, "MR"),
+        (TypeMX, "MX"),
+        (TypeNAPTR, "NAPTR"),
+        (TypeNID, "NID"),
+        (TypeNIMLOC, "NIMLOC"),
+        (TypeNINFO, "NINFO"),
+        (TypeNS, "NS"),
+        (TypeNSEC, "NSEC"),
+        (TypeNSEC3, "NSEC3"),
+        (TypeNSEC3PARAM, "NSEC3PARAM"),
+        (TypeNULL, "NULL"),
+        (TypeNXNAME, "NXNAME"),
+        (TypeNXT, "NXT"),
+        (TypeNone, "None"),
+        (TypeOPENPGPKEY, "OPENPGPKEY"),
+        (TypeOPT, "OPT"),
+        (TypePTR, "PTR"),
+        (TypePX, "PX"),
+        (TypeRKEY, "RKEY"),
+        (TypeRP, "RP"),
+        (TypeRRSIG, "RRSIG"),
+        (TypeRT, "RT"),
+        (TypeReserved, "Reserved"),
+        (TypeSIG, "SIG"),
+        (TypeSMIMEA, "SMIMEA"),
+        (TypeSOA, "SOA"),
+        (TypeSPF, "SPF"),
+        (TypeSRV, "SRV"),
+        (TypeSSHFP, "SSHFP"),
+        (TypeSVCB, "SVCB"),
+        (TypeTA, "TA"),
+        (TypeTALINK, "TALINK"),
+        (TypeTKEY, "TKEY"),
+        (TypeTLSA, "TLSA"),
+        (TypeTSIG, "TSIG"),
+        (TypeTXT, "TXT"),
+        (TypeUID, "UID"),
+        (TypeUINFO, "UINFO"),
+        (TypeUNSPEC, "UNSPEC"),
+        (TypeURI, "URI"),
+        (TypeX25, "X25"),
+        (TypeZONEMD, "ZONEMD"),
+        (TypeNSAPPTR, "NSAP-PTR")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 
@@ -630,12 +635,17 @@ public let TypeToString: HashMap<UInt16, String> = buildTypeToString()
 
 func buildClassToString(): HashMap<UInt16, String> {
     let m = HashMap<UInt16, String>()
-    m[ClassINET] = "IN"
-    m[ClassCSNET] = "CS"
-    m[ClassCHAOS] = "CH"
-    m[ClassHESIOD] = "HS"
-    m[ClassNONE] = "NONE"
-    m[ClassANY] = "ANY"
+    let entries: Array<(UInt16, String)> = [
+        (ClassINET, "IN"),
+        (ClassCSNET, "CS"),
+        (ClassCHAOS, "CH"),
+        (ClassHESIOD, "HS"),
+        (ClassNONE, "NONE"),
+        (ClassANY, "ANY")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 
@@ -644,11 +654,16 @@ public let ClassToString: HashMap<UInt16, String> = buildClassToString()
 
 func buildOpcodeToString(): HashMap<Int64, String> {
     let m = HashMap<Int64, String>()
-    m[OpcodeQuery] = "QUERY"
-    m[OpcodeIQuery] = "IQUERY"
-    m[OpcodeStatus] = "STATUS"
-    m[OpcodeNotify] = "NOTIFY"
-    m[OpcodeUpdate] = "UPDATE"
+    let entries: Array<(Int64, String)> = [
+        (OpcodeQuery, "QUERY"),
+        (OpcodeIQuery, "IQUERY"),
+        (OpcodeStatus, "STATUS"),
+        (OpcodeNotify, "NOTIFY"),
+        (OpcodeUpdate, "UPDATE")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 
@@ -657,25 +672,30 @@ public let OpcodeToString: HashMap<Int64, String> = buildOpcodeToString()
 
 func buildRcodeToString(): HashMap<Int64, String> {
     let m = HashMap<Int64, String>()
-    m[RcodeSuccess] = "NOERROR"
-    m[RcodeFormatError] = "FORMERR"
-    m[RcodeServerFailure] = "SERVFAIL"
-    m[RcodeNameError] = "NXDOMAIN"
-    m[RcodeNotImplemented] = "NOTIMP"
-    m[RcodeRefused] = "REFUSED"
-    m[RcodeYXDomain] = "YXDOMAIN" // RFC 2136
-    m[RcodeYXRrset] = "YXRRSET"
-    m[RcodeNXRrset] = "NXRRSET"
-    m[RcodeNotAuth] = "NOTAUTH"
-    m[RcodeNotZone] = "NOTZONE"
-    m[RcodeBadSig] = "BADSIG" // 亦称 RcodeBadVers，见 RFC 6891
-    m[RcodeBadKey] = "BADKEY"
-    m[RcodeBadTime] = "BADTIME"
-    m[RcodeBadMode] = "BADMODE"
-    m[RcodeBadName] = "BADNAME"
-    m[RcodeBadAlg] = "BADALG"
-    m[RcodeBadTrunc] = "BADTRUNC"
-    m[RcodeBadCookie] = "BADCOOKIE"
+    let entries: Array<(Int64, String)> = [
+        (RcodeSuccess, "NOERROR"),
+        (RcodeFormatError, "FORMERR"),
+        (RcodeServerFailure, "SERVFAIL"),
+        (RcodeNameError, "NXDOMAIN"),
+        (RcodeNotImplemented, "NOTIMP"),
+        (RcodeRefused, "REFUSED"),
+        (RcodeYXDomain, "YXDOMAIN"), // RFC 2136
+        (RcodeYXRrset, "YXRRSET"),
+        (RcodeNXRrset, "NXRRSET"),
+        (RcodeNotAuth, "NOTAUTH"),
+        (RcodeNotZone, "NOTZONE"),
+        (RcodeBadSig, "BADSIG"), // 亦称 RcodeBadVers，见 RFC 6891
+        (RcodeBadKey, "BADKEY"),
+        (RcodeBadTime, "BADTIME"),
+        (RcodeBadMode, "BADMODE"),
+        (RcodeBadName, "BADNAME"),
+        (RcodeBadAlg, "BADALG"),
+        (RcodeBadTrunc, "BADTRUNC"),
+        (RcodeBadCookie, "BADCOOKIE")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 
@@ -684,16 +704,21 @@ public let RcodeToString: HashMap<Int64, String> = buildRcodeToString()
 
 func buildCertTypeToString(): HashMap<UInt16, String> {
     let m = HashMap<UInt16, String>()
-    m[CertPKIX] = "PKIX"
-    m[CertSPKI] = "SPKI"
-    m[CertPGP] = "PGP"
-    m[CertIPIX] = "IPIX"
-    m[CertISPKI] = "ISPKI"
-    m[CertIPGP] = "IPGP"
-    m[CertACPKIX] = "ACPKIX"
-    m[CertIACPKIX] = "IACPKIX"
-    m[CertURI] = "URI"
-    m[CertOID] = "OID"
+    let entries: Array<(UInt16, String)> = [
+        (CertPKIX, "PKIX"),
+        (CertSPKI, "SPKI"),
+        (CertPGP, "PGP"),
+        (CertIPIX, "IPIX"),
+        (CertISPKI, "ISPKI"),
+        (CertIPGP, "IPGP"),
+        (CertACPKIX, "ACPKIX"),
+        (CertIACPKIX, "IACPKIX"),
+        (CertURI, "URI"),
+        (CertOID, "OID")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 
@@ -702,22 +727,27 @@ public let CertTypeToString: HashMap<UInt16, String> = buildCertTypeToString()
 
 func buildAlgorithmToString(): HashMap<UInt8, String> {
     let m = HashMap<UInt8, String>()
-    m[RSAMD5] = "RSAMD5"
-    m[DH] = "DH"
-    m[DSA] = "DSA"
-    m[RSASHA1] = "RSASHA1"
-    m[DSANSEC3SHA1] = "DSA-NSEC3-SHA1"
-    m[RSASHA1NSEC3SHA1] = "RSASHA1-NSEC3-SHA1"
-    m[RSASHA256] = "RSASHA256"
-    m[RSASHA512] = "RSASHA512"
-    m[ECCGOST] = "ECC-GOST"
-    m[ECDSAP256SHA256] = "ECDSAP256SHA256"
-    m[ECDSAP384SHA384] = "ECDSAP384SHA384"
-    m[ED25519] = "ED25519"
-    m[ED448] = "ED448"
-    m[INDIRECT] = "INDIRECT"
-    m[PRIVATEDNS] = "PRIVATEDNS"
-    m[PRIVATEOID] = "PRIVATEOID"
+    let entries: Array<(UInt8, String)> = [
+        (RSAMD5, "RSAMD5"),
+        (DH, "DH"),
+        (DSA, "DSA"),
+        (RSASHA1, "RSASHA1"),
+        (DSANSEC3SHA1, "DSA-NSEC3-SHA1"),
+        (RSASHA1NSEC3SHA1, "RSASHA1-NSEC3-SHA1"),
+        (RSASHA256, "RSASHA256"),
+        (RSASHA512, "RSASHA512"),
+        (ECCGOST, "ECC-GOST"),
+        (ECDSAP256SHA256, "ECDSAP256SHA256"),
+        (ECDSAP384SHA384, "ECDSAP384SHA384"),
+        (ED25519, "ED25519"),
+        (ED448, "ED448"),
+        (INDIRECT, "INDIRECT"),
+        (PRIVATEDNS, "PRIVATEDNS"),
+        (PRIVATEOID, "PRIVATEOID")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 
@@ -726,11 +756,16 @@ public let AlgorithmToString: HashMap<UInt8, String> = buildAlgorithmToString()
 
 func buildHashToString(): HashMap<UInt8, String> {
     let m = HashMap<UInt8, String>()
-    m[SHA1] = "SHA1"
-    m[SHA256] = "SHA256"
-    m[GOST94] = "GOST94"
-    m[SHA384] = "SHA384"
-    m[SHA512] = "SHA512"
+    let entries: Array<(UInt8, String)> = [
+        (SHA1, "SHA1"),
+        (SHA256, "SHA256"),
+        (GOST94, "GOST94"),
+        (SHA384, "SHA384"),
+        (SHA512, "SHA512")
+    ]
+    for ((k, v) in entries) {
+        m[k] = v
+    }
     return m
 }
 

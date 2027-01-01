@@ -4,14 +4,14 @@ package mutsumi_outbound.adapter.provider
 // 差异：
 //   - Go errgroup.SetLimit(10) → errGroup（MultiConditionMonitor 计数信号量，
 //     go 在任务内部阻塞 acquire，并发上限等价）；
-//   - Go regexp2 → std.regex.Regex（单参构造无 flag，探针实测）；
+//   - Go regexp2 → NfaRegex（默认子串匹配，语义一致）；
 //   - lastTouch atomic.TypedValue[time.Time] → AtomicInt64（unix ms，0=从未）；
 //   - expectedStatus 为值类型 utils.IntRanges<UInt16>，Go nil 语义由
 //     空 ranges 承载（空 Check 恒 true，nil 语义匹配）；
 //   - time.NewTicker → 200ms sleep 分片轮询 ctx.Done()。
 
 import std.collection.{ArrayList, HashMap, HashSet}
-import std.regex.Regex
+import mutsumi_base.common.regex.NfaRegex
 import std.sync.{AtomicInt64, Mutex, Condition}
 import std.time.DateTime
 
@@ -243,7 +243,7 @@ public class HealthCheck {
             return
         }
 
-        var filterReg: Option<Regex> = None
+        var filterReg: Option<NfaRegex> = None
         if (option.filters.size != 0) {
             let sb = StringBuilder()
             var first = true
@@ -254,7 +254,7 @@ public class HealthCheck {
                 first = false
                 sb.append(f)
             }
-            filterReg = Some(Regex(sb.toString()))
+            filterReg = Some(NfaRegex(sb.toString()))
         }
 
         for (p0 in proxies) {

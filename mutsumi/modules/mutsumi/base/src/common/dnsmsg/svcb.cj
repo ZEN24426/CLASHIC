@@ -42,29 +42,39 @@ const svcb_RESERVED: UInt16 = 65535
 
 func buildSvcbKeyToStringMap(): HashMap<UInt16, String> {
     let m = HashMap<UInt16, String>()
-    m.add(SVCB_MANDATORY, "mandatory")
-    m.add(SVCB_ALPN, "alpn")
-    m.add(SVCB_NO_DEFAULT_ALPN, "no-default-alpn")
-    m.add(SVCB_PORT, "port")
-    m.add(SVCB_IPV4HINT, "ipv4hint")
-    m.add(SVCB_ECHCONFIG, "ech")
-    m.add(SVCB_IPV6HINT, "ipv6hint")
-    m.add(SVCB_DOHPATH, "dohpath")
-    m.add(SVCB_OHTTP, "ohttp")
+    let entries: Array<(UInt16, String)> = [
+        (SVCB_MANDATORY, "mandatory"),
+        (SVCB_ALPN, "alpn"),
+        (SVCB_NO_DEFAULT_ALPN, "no-default-alpn"),
+        (SVCB_PORT, "port"),
+        (SVCB_IPV4HINT, "ipv4hint"),
+        (SVCB_ECHCONFIG, "ech"),
+        (SVCB_IPV6HINT, "ipv6hint"),
+        (SVCB_DOHPATH, "dohpath"),
+        (SVCB_OHTTP, "ohttp")
+    ]
+    for ((k, v) in entries) {
+        m.add(k, v)
+    }
     return m
 }
 
 func buildSvcbStringToKeyMap(): HashMap<String, UInt16> {
     let m = HashMap<String, UInt16>()
-    m.add("mandatory", SVCB_MANDATORY)
-    m.add("alpn", SVCB_ALPN)
-    m.add("no-default-alpn", SVCB_NO_DEFAULT_ALPN)
-    m.add("port", SVCB_PORT)
-    m.add("ipv4hint", SVCB_IPV4HINT)
-    m.add("ech", SVCB_ECHCONFIG)
-    m.add("ipv6hint", SVCB_IPV6HINT)
-    m.add("dohpath", SVCB_DOHPATH)
-    m.add("ohttp", SVCB_OHTTP)
+    let entries: Array<(String, UInt16)> = [
+        ("mandatory", SVCB_MANDATORY),
+        ("alpn", SVCB_ALPN),
+        ("no-default-alpn", SVCB_NO_DEFAULT_ALPN),
+        ("port", SVCB_PORT),
+        ("ipv4hint", SVCB_IPV4HINT),
+        ("ech", SVCB_ECHCONFIG),
+        ("ipv6hint", SVCB_IPV6HINT),
+        ("dohpath", SVCB_DOHPATH),
+        ("ohttp", SVCB_OHTTP)
+    ]
+    for ((k, v) in entries) {
+        m.add(k, v)
+    }
     return m
 }
 

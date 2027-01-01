@@ -2,10 +2,10 @@ package mutsumi_core.component.geodata.strmatcher
 
 // 对齐 mihomo component/geodata/strmatcher/strmatcher.go + matchers.go：
 // Matcher 接口、Type 枚举与 Full/Substr/Domain/Regex 四类匹配器。
-// 差异：Go regexp（RE2 语义）→ std.regex（PCRE2 后端），仅匹配能力
+// 差异：Go regexp（RE2 语义）→ 内置线性 Thompson NFA 引擎，仅匹配能力
 // （MatchString）等价；strmatcher 的 regex 匹配保持大小写敏感（无 IgnoreCase）。
 
-import std.regex.Regex
+import mutsumi_base.common.regex.NfaRegex
 
 // Matcher 对齐 strmatcher.Matcher。
 public interface Matcher {
@@ -31,7 +31,7 @@ public func New(t: Type, pattern: String): (Option<Matcher>, Option<Exception>) 
             return (Some(DomainMatcher(pattern)), None)
         case Type.Regex =>
             try {
-                return (Some(RegexMatcher(pattern, Regex(pattern))), None)
+                return (Some(RegexMatcher(pattern, NfaRegex(pattern))), None)
             } catch (e: Exception) {
                 return (None, Some(e))
             }
@@ -88,9 +88,9 @@ public class DomainMatcher <: Matcher {
 // RegexMatcher 对齐 regexMatcher（大小写敏感）。
 public class RegexMatcher <: Matcher {
     private let patternStr: String
-    private let regex: Regex
+    private let regex: NfaRegex
 
-    public init(patternStr: String, regex: Regex) {
+    public init(patternStr: String, regex: NfaRegex) {
         this.patternStr = patternStr
         this.regex = regex
     }

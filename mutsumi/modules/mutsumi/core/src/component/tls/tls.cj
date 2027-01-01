@@ -1226,6 +1226,10 @@ func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<
                 return (CPointer<Unit>(), caErr)
             }
         }
+        let mobileRoot = ca.MobileExtraRootCaPem()
+        if (mobileRoot != "") {
+            let _ = loadCaPem(ctx, mobileRoot)
+        }
         let _ = unsafe { SSL_CTX_set_default_verify_paths(ctx) }
         let _ = loadEnvCaFile(ctx)
     } else if (config.InsecureSkipVerify) {
@@ -1239,6 +1243,10 @@ func buildClientCtx(config: TLSConfig, hasFpPin: Bool): (CPointer<Unit>, Option<
                 unsafe { SSL_CTX_free(ctx) }
                 return (CPointer<Unit>(), caErr)
             }
+        }
+        let mobileRoot = ca.MobileExtraRootCaPem()
+        if (mobileRoot != "") {
+            let _ = loadCaPem(ctx, mobileRoot)
         }
         let _ = unsafe { SSL_CTX_set_default_verify_paths(ctx) }
         let _ = loadEnvCaFile(ctx)
