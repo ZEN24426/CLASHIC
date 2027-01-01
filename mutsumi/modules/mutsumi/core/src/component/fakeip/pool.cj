@@ -1,10 +1,18 @@
-// fakeip Pool：无存储依赖的 fake-ip 生成器（对照 mihomo component/fakeip/pool.go）
-// Persistence（cachefileStore）依赖 profile/cachefile（bbolt），本批标 [-] 仅保留 memory store；
-// StoreState/restoreState 因此为 no-op 语义（store 恒为 memoryStore）。
+// fakeip Pool：fake-ip 生成器（对照 mihomo component/fakeip/pool.go）。
+// Persistence=false 或 CachePath 为空时保持纯内存行为不变；两者同时开启时使用
+// 轻量原子文件持久化（脏标记 + 请求驱动节流刷盘，零后台协程，StoreState/Close 同步刷盘）。
 package mutsumi_core.component.fakeip
 
 import mutsumi_base.common.netip
+import std.collection.ArrayList
 import std.sync.Mutex
+import std.time.DateTime
+
+let fakeIpFlushThrottleMs: Int64 = 2000
+
+func fakeNowMs(): Int64 {
+    return DateTime.now().toUnixTimeStamp().toMilliseconds()
+}
 
 // store 抽象存储（对照 Go store 接口）
 public interface Store {
@@ -28,6 +36,12 @@ public class Pool {
     private let mux: Mutex = Mutex()
     private let ipnet: netip.Prefix
     private let pstore: Store
+    let persistPath: String
+    var persistDirty: Bool = false
+    var persistClosed: Bool = false
+    private var persistSeq: Int64 = 0
+    private var lastFlushMs: Int64 = 0
+    private let flushMu: Mutex = Mutex()
 
     // Lookup 返回 host 对应的 fake ip（RFC4343 大小写不敏感）
     public func Lookup(host0: String): netip.Addr {
@@ -40,7 +54,13 @@ public class Pool {
         }
         let ip = get(host)
         pstore.PutByHost(host, ip)
+        markDirtyLocked()
+        let doFlush = persistPath.size > 0 && !persistClosed &&
+            (fakeNowMs() - lastFlushMs) >= fakeIpFlushThrottleMs
         mux.unlock()
+        if (doFlush) {
+            flushPersist(force: false)
+        }
         return ip
     }
 
@@ -98,6 +118,7 @@ public class Pool {
             match (snap) {
                 case Some(s) =>
                     s.CloneTo(pstore)
+                    markDirtyLocked()
                 case None =>
                     ()
             }
@@ -125,22 +146,106 @@ public class Pool {
     // FlushFakeIP 清空池（持锁保护 pstore 与游标重置）
     public func FlushFakeIP(): Option<Exception> {
         mux.lock()
+        var outErr: Option<Exception> = None
         try {
             let err = pstore.FlushFakeIP()
+            outErr = err
             if (err.isNone()) {
                 cycle = false
                 offset = first.Prev()
+                markDirtyLocked()
             }
-            return err
+        } finally {
+            mux.unlock()
+        }
+        if (outErr.isNone() && persistPath.size > 0) {
+            flushPersist(force: true)
+        }
+        return outErr
+    }
+
+    // StoreState 同步刷脏落盘（仅在启用持久化且存在未落盘脏数据时写文件）
+    public func StoreState(): Unit {
+        flushPersist(force: true)
+    }
+
+    // Close 同步刷盘并关闭持久层（后续内存 Lookup 仍可用，但不再触发任何磁盘写入）
+    public func Close(): Unit {
+        flushPersist(force: true)
+        mux.lock()
+        persistClosed = true
+        mux.unlock()
+    }
+
+    private func markDirtyLocked(): Unit {
+        persistDirty = true
+        persistSeq += 1
+    }
+
+    func restoreState(state: FakeIpPersistState): Unit {
+        mux.lock()
+        try {
+            for ((h, ip) in state.entries) {
+                pstore.PutByIP(ip, h)
+                pstore.PutByHost(h, ip)
+            }
+            let minOff = first.Prev()
+            if (!(state.offset < minOff) && state.offset < last) {
+                offset = state.offset
+            } else {
+                offset = minOff
+            }
+            cycle = state.cycle
+            persistDirty = false
+            lastFlushMs = fakeNowMs()
         } finally {
             mux.unlock()
         }
     }
 
-    // StoreState 持久化分配状态（仅 cachefileStore 有意义，本实现 no-op）
-    public func StoreState(): Unit {}
+    private func flushPersist(force!: Bool): Unit {
+        if (persistPath.size == 0) {
+            return
+        }
+        flushMu.lock()
+        try {
+            var snapOpt: Option<(Int64, Array<Byte>)> = None
+            mux.lock()
+            try {
+                if (persistClosed || !persistDirty) {
+                    return
+                }
+                if (!force && fakeNowMs() - lastFlushMs < fakeIpFlushThrottleMs) {
+                    return
+                }
+                var entries = ArrayList<(String, netip.Addr)>()
+                if (let Some(ms) <- (pstore as MemoryStore)) {
+                    entries = ms.SnapshotHosts()
+                }
+                snapOpt = Some((persistSeq, encodeFakeIpState(ipnet.toString(), cycle, offset, entries)))
+            } finally {
+                mux.unlock()
+            }
+            if (let Some((seqAtSnap, buf)) <- snapOpt) {
+                let werr = writeFakeIpFileAtomic(persistPath, buf)
+                mux.lock()
+                try {
+                    lastFlushMs = fakeNowMs()
+                    if (werr.isNone() && persistSeq == seqAtSnap) {
+                        persistDirty = false
+                    }
+                } finally {
+                    mux.unlock()
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            flushMu.unlock()
+        }
+    }
 
-    init(gateway: netip.Addr, first: netip.Addr, last: netip.Addr, ipnet: netip.Prefix, store: Store) {
+    init(gateway: netip.Addr, first: netip.Addr, last: netip.Addr, ipnet: netip.Prefix, store: Store,
+        persistPath!: String = "") {
         this.gateway = gateway
         this.first = first
         this.last = last
@@ -148,6 +253,8 @@ public class Pool {
         this.cycle = false
         this.ipnet = ipnet
         this.pstore = store
+        this.persistPath = persistPath
+        this.lastFlushMs = fakeNowMs()
     }
 }
 
@@ -156,13 +263,15 @@ public struct Options {
     public let IPNet: netip.Prefix
     // Size 内存最大条目数（Persistence 恒 false 时生效）
     public let Size: Int64
-    // Persistence 本实现不支持（[-]：依赖 profile/cachefile/bbolt），恒按 false 处理
+    // Persistence 开启后若 CachePath 非空则将分配映射原子落盘；否则纯内存
     public let Persistence: Bool
+    public let CachePath: String
 
-    public init(ipNet: netip.Prefix, size: Int64, persistence: Bool) {
+    public init(ipNet: netip.Prefix, size: Int64, persistence: Bool, cachePath!: String = "") {
         IPNet = ipNet
         Size = size
         Persistence = persistence
+        CachePath = cachePath
     }
 }
 
@@ -217,5 +326,14 @@ public func NewPool(options: Options): (Option<Pool>, Option<Exception>) {
         return (None, Some(Exception("ipnet don't have valid ip")))
     }
     let store = newMemoryStore(options.Size)
-    return (Some(Pool(gateway, first, last, options.IPNet, store)), None)
+    let persistPath = if (options.Persistence) { options.CachePath } else { "" }
+    let pool = Pool(gateway, first, last, options.IPNet, store, persistPath: persistPath)
+    if (persistPath.size > 0) {
+        if (let Some(data) <- readFakeIpFileIfSmall(persistPath)) {
+            if (let Some(state) <- decodeFakeIpState(data, options.IPNet.toString(), options.IPNet)) {
+                pool.restoreState(state)
+            }
+        }
+    }
+    return (Some(pool), None)
 }

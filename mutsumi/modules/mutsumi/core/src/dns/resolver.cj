@@ -12,8 +12,14 @@ import mutsumi_core.component.trie
 import mutsumi_contract.constant
 import mutsumi_log.log
 import std.collection.{ArrayList, HashMap}
-import std.sync.AtomicInt64
+import std.sync.{AtomicInt64, Mutex}
 import std.time.DateTime
+
+// SWR 乐观缓存参数：仅正缓存可在 TTL 到期后最多 3600s 宽限窗内乐观返回；
+// 后台异步刷新按 (小写域名, Qtype) 去重，最多 32 个并发在途刷新，零空闲常驻协程。
+let swrGraceWindowMs: Int64 = 3600_000
+let swrStaleTtl: UInt32 = 2
+let swrMaxConcurrentRefresh: Int64 = 32
 
 // RetryCounter 对照 Go exchangeWithoutCache 闭包捕获 var retryNum：
 // Cangjie lambda 不能捕获 var，用类容器持有可变计数
@@ -81,6 +87,9 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
     let group: singleflight.Group<Option<dnsmsg.Msg>> = singleflight.Group<Option<dnsmsg.Msg>>()
     let cache: DnsCache
     let cacheGen: AtomicInt64 = AtomicInt64(0)
+    private let swrLock: Mutex = Mutex()
+    let swrInFlight: HashMap<String, (Int64, () -> Unit)> = HashMap<String, (Int64, () -> Unit)>()
+    private let swrSeq: AtomicInt64 = AtomicInt64(0)
     private var policy: Array<DnsPolicy> = Array<DnsPolicy>()
     var defaultResolver: Option<Resolver> = None
 
@@ -257,9 +266,10 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
         // 对照 Go defer：continueFetch 或 ctx 超时/取消时后台刷新缓存
         if (continueFetch || isDeadlineOrCanceled(err)) {
             let r = this
+            let genSnapshot = cacheGen.load()
             spawn {
                 let (bctx, cancel) = context.WithTimeout(context.Background(), Duration.millisecond * resolver.DefaultDNSTimeout)
-                let _ = r.exchangeWithoutCache(bctx, m) // ignore result, just for putMsgToCache
+                let _ = r.exchangeWithoutCache(bctx, m, expectedGen: Some(genSnapshot)) // ignore result, just for putMsgToCache
                 cancel()
             }
         }
@@ -280,26 +290,80 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
                         0
                 }
                 log.Debugln("[DNS] cache hit ${domain} --> ${msgToLogString(msg)}, expire at unix ${expireMs / 1000}")
-                var continueFetch = false
                 if (expireMs < now) {
-                    setMsgTTL(msg, 1) // Continue fetch
-                    continueFetch = true
-                } else {
-                    // updating TTL by subtracting common delta time from each DNS record
-                    updateMsgTTL(msg, UInt32((expireMs - now) / 1000))
+                    // 仅正缓存且处于 SWR 宽限窗内才立即乐观返回旧记录；
+                    // 负缓存（NXDOMAIN/NODATA/SERVFAIL）与超宽限窗缓存一律同步走上游。
+                    let isPositive = msg.Rcode == dnsmsg.RcodeSuccess && msg.Answer.size > 0
+                    let age = now - expireMs
+                    if (isPositive && age <= swrGraceWindowMs) {
+                        setMsgTTL(msg, swrStaleTtl)
+                        scheduleSWRRefresh(q, m)
+                        return (Some(msg), None, false)
+                    }
+                    let (mm, err) = exchangeWithoutCache(ctx, m)
+                    return (mm, err, false)
                 }
-                return (Some(msg), None, continueFetch)
+                // updating TTL by subtracting common delta time from each DNS record
+                updateMsgTTL(msg, UInt32((expireMs - now) / 1000))
+                return (Some(msg), None, false)
             case None =>
                 let (mm, err) = exchangeWithoutCache(ctx, m)
                 return (mm, err, false)
         }
     }
 
-    // exchangeWithoutCache 不查缓存的批量 DNS 请求
-    func exchangeWithoutCache(ctx: context.Context, m: dnsmsg.Msg): (Option<dnsmsg.Msg>, Option<Exception>) {
+    private func swrKeyOf(q: dnsmsg.Question): String {
+        return "${q.Name.toAsciiLower()}|${q.Qtype}"
+    }
+
+    private func scheduleSWRRefresh(q: dnsmsg.Question, m: dnsmsg.Msg): Unit {
+        let swrKey = swrKeyOf(q)
+        let gen = cacheGen.load()
+        let token = swrSeq.fetchAdd(1) + 1
+        swrLock.lock()
+        if (swrInFlight.contains(swrKey) || Int64(swrInFlight.size) >= swrMaxConcurrentRefresh) {
+            swrLock.unlock()
+            return
+        }
+        let (bctx, cancel) = context.WithTimeout(context.Background(), Duration.millisecond * resolver.DefaultDNSTimeout)
+        swrInFlight[swrKey] = (token, cancel)
+        swrLock.unlock()
+        let r = this
+        spawn {
+            let _ = r.exchangeWithoutCache(bctx, m, expectedGen: Some(gen))
+            cancel()
+            r.swrLock.lock()
+            if (let Some(entry) <- r.swrInFlight.get(swrKey)) {
+                if (entry[0] == token) {
+                    r.swrInFlight.remove(swrKey)
+                }
+            }
+            r.swrLock.unlock()
+        }
+    }
+
+    private func cancelSWRRefreshes(): Unit {
+        let cancels = ArrayList<() -> Unit>()
+        swrLock.lock()
+        for ((_, entry) in swrInFlight) {
+            cancels.add(entry[1])
+        }
+        swrInFlight.clear()
+        swrLock.unlock()
+        for (c in cancels) {
+            c()
+        }
+    }
+
+    // exchangeWithoutCache 不查缓存的批量 DNS 请求；expectedGen 显式传入发起时快照，
+    // 防止异步 worker 晚于 Reset/Clear 才读取 cacheGen 而把旧请求结果写进新代际缓存。
+    func exchangeWithoutCache(ctx: context.Context, m: dnsmsg.Msg, expectedGen!: Option<Int64> = None): (Option<dnsmsg.Msg>, Option<Exception>) {
         let q = m.Question[0]
         let key = dnsCacheKey(q)
-        let gen = cacheGen.load()
+        let gen = match (expectedGen) {
+            case Some(g) => g
+            case None => cacheGen.load()
+        }
         let retryMax: Int64 = 3
         let retry = RetryCounter()
         let r = this
@@ -590,13 +654,16 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
 
     public func ClearCache(): Unit {
         let _ = cacheGen.fetchAdd(1)
+        cancelSWRRefreshes()
         cache.Clear()
     }
 
     public func ResetConnection(): Unit {
-        // 网络已变：先递增缓存代次并清 in-flight，防止旧网络在途响应污染新缓存，
-        // 再 reset client（DoH 的 clientMu 可能阻塞），避免新查询加入旧死等。
+        // 网络已变：先递增缓存代次、取消在途 SWR 刷新并清缓存与 in-flight，立即作废 stale，
+        // 防止旧网络在途响应污染新缓存；再 reset client，避免新查询加入旧死等。
         let _ = cacheGen.fetchAdd(1)
+        cancelSWRRefreshes()
+        cache.Clear()
         group.Reset()
         for (c in mainClients) {
             c.ResetConnection()
@@ -758,7 +825,10 @@ public struct Config {
             size = 4096
         }
         if (CacheAlgorithm == "arc") {
-            return ArcDnsCache(arc.ARC<String, dnsmsg.Msg>([arc.WithSize<String, dnsmsg.Msg>(size)]))
+            return ArcDnsCache(arc.ARC<String, dnsmsg.Msg>([
+                arc.WithSize<String, dnsmsg.Msg>(size),
+                arc.WithStale<String, dnsmsg.Msg>(true),
+            ]))
         }
         return LruDnsCache(lru.LruCache<String, dnsmsg.Msg>([
             lru.WithSize<String, dnsmsg.Msg>(size),

@@ -531,7 +531,8 @@ public func parseDNS(rawCfg: raana_clash.ClashConfigIR, ruleProviders: HashMap<S
 
         if (dnsCfg.FakeIPRange.IsValid()) {
             let (pool, errP) = fakeip.NewPool(fakeip.Options(
-                dnsCfg.FakeIPRange, 1000, rawCfg.Profile.StoreFakeIP))
+                dnsCfg.FakeIPRange, 1000, rawCfg.Profile.StoreFakeIP,
+                cachePath: constant.Path.Resolve("fakeip.cache")))
             if (errP.isSome()) {
                 throw (errP.getOrThrow())
             }
@@ -539,7 +540,8 @@ public func parseDNS(rawCfg: raana_clash.ClashConfigIR, ruleProviders: HashMap<S
         }
         if (dnsCfg.FakeIPRange6.IsValid()) {
             let (pool6, errP6) = fakeip.NewPool(fakeip.Options(
-                dnsCfg.FakeIPRange6, 1000, rawCfg.Profile.StoreFakeIP))
+                dnsCfg.FakeIPRange6, 1000, rawCfg.Profile.StoreFakeIP,
+                cachePath: constant.Path.Resolve("fakeip6.cache")))
             if (errP6.isSome()) {
                 throw (errP6.getOrThrow())
             }

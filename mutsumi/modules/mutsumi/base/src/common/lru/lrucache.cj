@@ -2,7 +2,7 @@ package mutsumi_base.common.lru
 
 import std.sync.Mutex
 import std.time.DateTime
-import std.collection.HashMap
+import std.collection.{HashMap, ArrayList}
 import mutsumi_base.common.list
 
 // 部分字段语义：每个 WithXxx 只设置自己负责的字段（对齐 Go 闭包式 Option），
@@ -217,6 +217,23 @@ public class LruCache<K, V> where K <: Hashable & Equatable<K> {
                 }
         }
         maybeDeleteOldest()
+    }
+
+    public func Entries(): ArrayList<(K, V)> {
+        let out = ArrayList<(K, V)>()
+        mu.lock()
+        var cur = lruList.Front()
+        while (true) {
+            match (cur) {
+                case Some(el) =>
+                    out.add((el.Value.key, el.Value.value))
+                    cur = el.Next()
+                case None =>
+                    break
+            }
+        }
+        mu.unlock()
+        return out
     }
 
     public func CloneTo(n: LruCache<K, V>): Unit {

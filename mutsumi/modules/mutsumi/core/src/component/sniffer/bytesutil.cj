@@ -78,31 +78,6 @@ func bytesCut(b: Array<Byte>, sep: Byte): (Array<Byte>, Array<Byte>, Bool) {
     return (b[0..i], b[i + 1..b.size], true)
 }
 
-// bytesTrimRight 去除尾部 cutset 中出现的字节。
-
-// bytesTrimSpace 去除首尾 ASCII 空白（对照 Go bytes.TrimSpace 的常用子集）。
-func bytesTrimSpace(b: Array<Byte>): Array<Byte> {
-    var start = 0
-    var end = b.size
-    while (start < end) {
-        let c = b[start]
-        if (c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12) {
-            start += 1
-        } else {
-            break
-        }
-    }
-    while (end > start) {
-        let c = b[end - 1]
-        if (c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12) {
-            end -= 1
-        } else {
-            break
-        }
-    }
-    return b[start..end]
-}
-
 // bytesToString：ASCII 语义直接转（嗅探域名字节均为可打印 ASCII）。
 func bytesToString(b: Array<Byte>): String {
     return String.fromUtf8(b)

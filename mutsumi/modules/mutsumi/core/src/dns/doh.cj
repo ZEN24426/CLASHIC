@@ -68,9 +68,18 @@ func isH2StreamOnlyError(err: Option<Exception>): Bool {
     }
 }
 
-// readDoHHttp1Response：按 4KB 分块读取 HTTP/1.1 DoH 响应头，精准切分 \r\n\r\n，
-// 并将首块中多读出的 body 前缀拼接回后续读取（严格按 Content-Length 截断，零错位）。
-func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<Byte>, Option<Exception>) {
+let maxOldH1DoHConns = 4
+let dohH1IdleTtlMs: Int64 = 30_000
+
+// readDoHHttp1Response：保留 3 元组签名供既有测试与调用方使用。
+public func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<Byte>, Option<Exception>) {
+    let (code, body, _, err) = readDoHHttp1ResponseEx(conn, addr)
+    return (code, body, err)
+}
+
+// readDoHHttp1ResponseEx：按 4KB 分块读取 HTTP/1.1 DoH 响应头并精准切分 \r\n\r\n；
+// 额外返回 keepAlive（对端未声明 Connection: close、HTTP/1.1 帧完整且未丢弃多余字节）。
+func readDoHHttp1ResponseEx(conn: net.Conn, addr: String): (Int64, Array<Byte>, Bool, Option<Exception>) {
     let acc = ArrayList<Byte>()
     let chunk = Array<Byte>(dohReadChunkSize, repeat: 0)
     var headerEndIdx: Int64 = -1
@@ -82,7 +91,6 @@ func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<Byte>, Op
             for (i in 0..n) {
                 acc.add(chunk[i])
             }
-            // 从 prevSize - 3 起扫，保证跨块拆分的 \r\n\r\n 也能命中
             var scan = if (prevSize >= 3) { prevSize - 3 } else { 0 }
             let limit = acc.size - 3
             while (scan < limit) {
@@ -105,57 +113,69 @@ func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<Byte>, Op
     }
 
     if (headerEndIdx < 0 || headerEndIdx > dohMaxHeaderBytes) {
-        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: malformed http response from ${addr}")))
+        return (-1, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: malformed http response from ${addr}")))
     }
 
     let headBytes = Array<Byte>(headerEndIdx, { i => acc[i] })
     let head = String.fromUtf8(headBytes)
     let lines = head.split("\r\n")
     if (lines.size < 1) {
-        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: empty http response from ${addr}")))
+        return (-1, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: empty http response from ${addr}")))
     }
 
-    // 状态行：HTTP/1.1 <code> <reason>
     let statusParts = lines[0].split(" ")
     if (statusParts.size < 2 || !statusParts[0].startsWith("HTTP/")) {
-        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: malformed http status line from ${addr}: ${lines[0]}")))
+        return (-1, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: malformed http status line from ${addr}: ${lines[0]}")))
     }
     var code: Int64 = -1
     try {
         code = Int64.parse(statusParts[1])
     } catch (_: Exception) {
-        return (-1, Array<Byte>(0, repeat: 0), Some(Exception("doh: invalid http status code from ${addr}: ${statusParts[1]}")))
+        return (-1, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: invalid http status code from ${addr}: ${statusParts[1]}")))
     }
 
-    // Content-Length（缺省 0）
-    var contentLength: Int64 = 0
+    var keepAliveHeader = statusParts[0] == "HTTP/1.1"
+    var contentLength: Int64 = -1
     for (i in 1..lines.size) {
         let idx = lines[i].indexOf(":")
         if (idx.isNone()) {
             continue
         }
         let name = lines[i][0..idx.getOrThrow()].toAsciiLower()
+        let val = lines[i][(idx.getOrThrow() + 1)..lines[i].size].trimAscii()
         if (name == "content-length") {
             try {
-                contentLength = Int64.parse(lines[i][(idx.getOrThrow() + 1)..lines[i].size].trimAscii())
-                if (contentLength < 0) {
-                    return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: invalid content-length from ${addr}")))
+                contentLength = Int64.parse(val)
+                if (contentLength < 0 || contentLength > MaxMsgSize) {
+                    return (code, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: invalid content-length from ${addr}")))
                 }
             } catch (_: Exception) {
-                return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: invalid content-length from ${addr}")))
+                return (code, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: invalid content-length from ${addr}")))
             }
+        } else if (name == "connection") {
+            let v = val.toAsciiLower()
+            if (v.contains("close")) {
+                keepAliveHeader = false
+            } else if (v.contains("keep-alive")) {
+                keepAliveHeader = true
+            }
+        } else if (name == "transfer-encoding" && val != "" && val.toAsciiLower() != "identity") {
+            return (code, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: unsupported transfer-encoding from ${addr}")))
         }
     }
 
     if (code != 200) {
-        return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: expected status 200, got ${code} from ${addr}")))
+        return (code, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: expected status 200, got ${code} from ${addr}")))
+    }
+    if (contentLength < 0) {
+        return (code, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: missing content-length from ${addr}")))
     }
 
-    // 读 body：先消费块读阶段在 \r\n\r\n 之后已落入缓冲的前缀，不足再由 ReadFull 补齐
     var body = Array<Byte>(0, repeat: 0)
+    let extraLen = acc.size - headerEndIdx
+    let reusable = keepAliveHeader && extraLen <= contentLength
     if (contentLength > 0) {
         body = Array<Byte>(contentLength, repeat: 0)
-        let extraLen = acc.size - headerEndIdx
         let copyLen = if (extraLen > contentLength) { contentLength } else { extraLen }
         for (i in 0..copyLen) {
             body[i] = acc[headerEndIdx + i]
@@ -163,12 +183,12 @@ func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<Byte>, Op
         if (copyLen < contentLength) {
             let (_, berr) = io.ReadFull(conn, body, copyLen, contentLength - copyLen)
             if (berr.isSome()) {
-                return (code, Array<Byte>(0, repeat: 0), Some(Exception("doh: short body from ${addr}: ${berr.getOrThrow().message}")))
+                return (code, Array<Byte>(0, repeat: 0), false, Some(Exception("doh: short body from ${addr}: ${berr.getOrThrow().message}")))
             }
         }
     }
 
-    return (code, body, None)
+    return (code, body, reusable, None)
 }
 
 // dnsOverHTTPS RFC 8484 DNS over HTTPS 客户端（优先 H3/H2 连接复用，回退 HTTP/1.1）。
@@ -197,6 +217,13 @@ public class dnsOverHTTPS <: DnsClient {
     var h3Session: Option<quic.QuicClient> = None
     var h3Client: Option<quic.H3Client> = None
     let h3Lock: Mutex = Mutex()
+    // HTTP/1.1 keep-alive 有界连接池（最多 4 条 + 30s 空闲 TTL，代际防旧连接回池）
+    var disableH1Reuse: Bool = false
+    let h1Lock: Mutex = Mutex()
+    let h1Idle: ArrayList<PooledDnsConn> = ArrayList<PooledDnsConn>()
+    let h1Active: HashMap<Int64, net.Conn> = HashMap<Int64, net.Conn>()
+    var h1Gen: Int64 = 0
+    var h1NextId: Int64 = 0
 
     init(addr!: String, dialHost!: String, urlPath!: String, sniHost!: String,
         useTLS!: Bool, dialer!: tunnel.DNSDialer) {
@@ -433,12 +460,11 @@ public class dnsOverHTTPS <: DnsClient {
         if (ctx.Done()) {
             return (None, ctx.Err())
         }
-        // RFC 8484：DNS ID 置 0 最大化 HTTP 缓存友好；应答恢复原值
-        // （上游 m.Copy() 防篡改调用方消息；本实现 pack 后立即恢复，等价且免拷贝）
+        // RFC 8484：DNS ID 置 0 最大化 HTTP 缓存友好；用副本避免并发改调用方消息
         let id = m.Id
-        m.Id = 0
-        let wire = m.Pack()
-        m.Id = id
+        let cm = m.Copy()
+        cm.Id = 0
+        let wire = cm.Pack()
 
         if (preferH3) {
             if (let Some(resp) <- exchangeH3(ctx, wire, id)) {
@@ -453,7 +479,7 @@ public class dnsOverHTTPS <: DnsClient {
             "Host: ${dialHost}\r\n" +
             "Accept: application/dns-message\r\n" +
             "User-Agent: \r\n" +
-            "Connection: close\r\n" +
+            "Connection: keep-alive\r\n" +
             "\r\n"
 
         // h2 连接复用：优先使用既有会话（多流）；单流 RST 不误杀共享会话，
@@ -512,47 +538,202 @@ public class dnsOverHTTPS <: DnsClient {
             }
         }
 
-        // HTTP/1.1 回退路径：若单飞探测已顺手建好非 h2 连接则直接复用，避免二次握手
-        var connOpt: Option<net.Conn> = None
-        if (useTLS) {
-            connOpt = takePendingHttp1Conn()
-        }
-        if (connOpt.isNone()) {
-            let (dialed, derr) = dialTLSConn(ctx)
-            if (derr.isSome()) {
-                return (None, derr)
+        return exchangeHttp1(ctx, reqLine.toArray(), id)
+    }
+
+    private func untrackH1(id: Int64): Unit {
+        h1Lock.lock()
+        h1Active.remove(id)
+        h1Lock.unlock()
+    }
+
+    private func exchangeHttp1(ctx: context.Context, reqBytes: Array<Byte>, id: UInt16): (Option<dnsmsg.Msg>, Option<Exception>) {
+        let ch = AsyncResult<ExchangeResult>()
+        let guard = DnsCancelGuard()
+        let self = this
+        spawn {
+            var msg: Option<dnsmsg.Msg> = None
+            var err: Option<Exception> = None
+            var retried = false
+            var firstAttempt = true
+            while (true) {
+                if (ctx.Done() || guard.isCanceled()) {
+                    err = ctx.Err()
+                    break
+                }
+
+                let expiredIdle = ArrayList<net.Conn>()
+                var entryOpt: Option<PooledDnsConn> = None
+                var isOldConn = true
+                h1Lock.lock()
+                let genAtBorrow = h1Gen
+                if (!disableH1Reuse) {
+                    while (h1Idle.size > 0) {
+                        let cand = h1Idle.remove(at: h1Idle.size - 1)
+                        if (nowMs() - cand.idleSinceMs <= dohH1IdleTtlMs) {
+                            entryOpt = Some(cand)
+                            h1Active[cand.id] = cand.conn
+                            break
+                        }
+                        expiredIdle.add(cand.conn)
+                    }
+                }
+                h1Lock.unlock()
+                for (old in expiredIdle) {
+                    closeConnQuietly(old)
+                }
+
+                var entry: PooledDnsConn
+                match (entryOpt) {
+                    case Some(e) =>
+                        entry = e
+                    case None =>
+                        var pendingOpt: Option<net.Conn> = None
+                        if (useTLS && firstAttempt) {
+                            pendingOpt = takePendingHttp1Conn()
+                        }
+                        firstAttempt = false
+                        match (pendingOpt) {
+                            case Some(pc) =>
+                                h1Lock.lock()
+                                h1NextId += 1
+                                entry = PooledDnsConn(h1NextId, pc)
+                                h1Active[entry.id] = pc
+                                h1Lock.unlock()
+                            case None =>
+                                let (dialed, derr) = dialTLSConn(ctx)
+                                if (derr.isSome()) {
+                                    msg = None
+                                    err = if (ctx.Done()) { ctx.Err() } else { derr }
+                                    break
+                                }
+                                let nc = dialed.getOrThrow()
+                                h1Lock.lock()
+                                if (h1Gen != genAtBorrow) {
+                                    h1Lock.unlock()
+                                    closeConnQuietly(nc)
+                                    msg = None
+                                    err = Some(Exception("doh: http/1.1 connection reset during dial"))
+                                    break
+                                }
+                                h1NextId += 1
+                                entry = PooledDnsConn(h1NextId, nc)
+                                h1Active[entry.id] = nc
+                                h1Lock.unlock()
+                                isOldConn = false
+                        }
+                }
+                firstAttempt = false
+
+                let conn = entry.conn
+                if (!guard.setPrimary(conn)) {
+                    untrackH1(entry.id)
+                    closeConnQuietly(conn)
+                    msg = None
+                    err = ctx.Err()
+                    break
+                }
+
+                var ioErr: Option<Exception> = None
+                var keepAlive = false
+                let rwTimeout = remainingTimeoutMs(ctx, 5000)
+                if (rwTimeout <= 0) {
+                    ioErr = ctx.Err() ?? context.DeadlineExceededError
+                } else {
+                    conn.SetWriteDeadline(nowMs() + rwTimeout)
+                    let werr = writeAllBytes(conn, reqBytes)
+                    if (werr.isSome()) {
+                        ioErr = werr
+                    } else {
+                        conn.SetReadDeadline(nowMs() + remainingTimeoutMs(ctx, rwTimeout))
+                        let (_, body, ka, rerr) = readDoHHttp1ResponseEx(conn, addr)
+                        if (rerr.isSome()) {
+                            ioErr = rerr
+                        } else {
+                            let (um, uerr) = unpackDoHResponse(body, id, addr)
+                            if (uerr.isSome()) {
+                                ioErr = uerr
+                            } else {
+                                msg = um
+                                keepAlive = ka
+                            }
+                        }
+                    }
+                }
+
+                if (ioErr.isSome()) {
+                    guard.clearPrimary()
+                    untrackH1(entry.id)
+                    closeConnQuietly(conn)
+                    msg = None
+                    if (isOldConn && !retried && !guard.isCanceled() && !ctx.Done()) {
+                        retried = true
+                        continue
+                    }
+                    if (guard.isCanceled() || ctx.Done()) {
+                        err = ctx.Err() ?? Exception("doh: request canceled")
+                    } else {
+                        err = ioErr
+                    }
+                    break
+                }
+
+                var pooled = false
+                if (!disableH1Reuse && keepAlive && guard.tryClearPrimaryIfNotCanceled() && !ctx.Done()) {
+                    h1Lock.lock()
+                    if (h1Gen == genAtBorrow && h1Idle.size < maxOldH1DoHConns) {
+                        entry.idleSinceMs = nowMs()
+                        h1Idle.add(entry)
+                        pooled = true
+                    }
+                    h1Active.remove(entry.id)
+                    h1Lock.unlock()
+                }
+                if (!pooled) {
+                    guard.clearPrimary()
+                    untrackH1(entry.id)
+                    closeConnQuietly(conn)
+                }
+                break
             }
-            connOpt = dialed
-        }
-        let conn = connOpt.getOrThrow()
-
-        let reqBytes = reqLine.toArray()
-        let (_, werr) = conn.Write(reqBytes, 0, reqBytes.size)
-        if (werr.isSome()) {
-            conn.Close()
-            return (None, werr)
+            ch.set(ExchangeResult(msg, err))
         }
 
-        if (ctx.Done()) {
-            conn.Close()
-            return (None, ctx.Err())
+        while (true) {
+            if (ctx.Done()) {
+                guard.cancelAndClose()
+                return (None, ctx.Err())
+            }
+            let waitMs = nextCtxPollWaitMs(ctx, 20)
+            let (v, ended) = ch.waitTimeout(Duration.millisecond * waitMs)
+            if (ended) {
+                match (v) {
+                    case Some(ret) =>
+                        return (ret.Msg, ret.Err)
+                    case None =>
+                        return (None, None)
+                }
+            }
         }
-        let readTimeout = remainingTimeoutMs(ctx, 5000)
-        if (readTimeout <= 0) {
-            conn.Close()
-            return (None, ctx.Err() ?? context.DeadlineExceededError)
-        }
-        conn.SetReadDeadline(nowMs() + readTimeout)
-        let (_, body, rerr) = readDoHHttp1Response(conn, addr)
-        conn.Close()
-        if (rerr.isSome()) {
-            return (None, rerr)
-        }
-
-        return unpackDoHResponse(body, id, addr)
+        return (None, None)
     }
 
     public func ResetConnection(): Unit {
+        h1Lock.lock()
+        h1Gen += 1
+        let h1ToClose = ArrayList<net.Conn>()
+        for (p in h1Idle) {
+            h1ToClose.add(p.conn)
+        }
+        h1Idle.clear()
+        for ((_, c) in h1Active) {
+            h1ToClose.add(c)
+        }
+        h1Active.clear()
+        h1Lock.unlock()
+        for (c in h1ToClose) {
+            closeConnQuietly(c)
+        }
         h2Lock.lock()
         let sess = h2Session
         let pending = pendingHttp1Conn
@@ -629,6 +810,9 @@ public func NewDoHClient(
         dialer: tunnel.NewDNSDialer(r, proxyAdapter, proxyName),
     )
     c.preferH3 = preferH3 || params.get("h3") == "true"
+    if (params.get("disable-reuse") == "true") {
+        c.disableH1Reuse = true
+    }
     if (params.get("skip-cert-verify") == "true") {
         c.skipCertVerify = true
     }

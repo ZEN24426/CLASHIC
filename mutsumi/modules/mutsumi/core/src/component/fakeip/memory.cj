@@ -151,6 +151,17 @@ public class MemoryStore <: Store {
         }
     }
 
+    public func SnapshotHosts(): ArrayList<(String, netip.Addr)> {
+        drainEvicts()
+        let out = ArrayList<(String, netip.Addr)>()
+        for ((h, ip) in cacheIP.Entries()) {
+            if (cacheHost.Get(ip) == Some(h)) {
+                out.add((h, ip))
+            }
+        }
+        return out
+    }
+
     public func FlushFakeIP(): Option<Exception> {
         cacheIP.Clear()
         cacheHost.Clear()

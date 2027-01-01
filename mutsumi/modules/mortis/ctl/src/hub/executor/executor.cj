@@ -492,14 +492,16 @@ func updateDNS(c: config.DNS, generalIPv6: Bool): Unit {
         fakeIPPool6: c.FakeIPPool6, fakeIPSkipper: c.FakeIPSkipper, fakeIPTTL: c.FakeIPTTL,
         fakeIPDisableMapping: c.FakeIPDisableMapping, useHosts: c.UseHosts))
 
-    // 复用旧 host mapper 的缓存（上游 PatchFrom）
+    // 复用旧 host mapper 的缓存（上游 PatchFrom），随后刷入新池并关闭旧池持久层防回写覆盖
     match (resolver.DefaultHostMapper) {
         case Some(old) =>
             if (let Some(o) <- (old as dns.ResolverEnhancer)) {
                 m.PatchFrom(o)
+                o.CloseFakePoolState()
             }
         case None => ()
     }
+    m.StoreFakePoolState()
 
     let s = dns.NewService(r.MainResolver, m)
 
