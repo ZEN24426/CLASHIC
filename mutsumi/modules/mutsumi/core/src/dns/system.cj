@@ -144,6 +144,7 @@ public func NewSystemClient(): SystemClient {
 // resolvConf / dnsReadConfig 已按平台拆至 system_unix.cj / system_windows.cj
 
 // fields 按空白切分（对照 Go strings.Fields）
+@When[os != "Windows"]
 func fields(line: String): Array<String> {
     let out = ArrayList<String>()
     let bytes = line.toArray()

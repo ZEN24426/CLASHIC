@@ -11,13 +11,14 @@
 #   DEPS_LIB_DIR          required: dir with libquictlsbridge.so, libssl.so, libcrypto.so
 #   OUT_SO                default: $DEPS_LIB_DIR/libmutsumi.so
 #   BUILD_ROOT            default: mktemp dir (removed on exit)
-#   MUTSUMI_STD_MODE      default: dy-std (or static-std)
+#   MUTSUMI_STD_MODE      default: $ANDROID_DEFAULT_STD_MODE from build-abi-matrix.env (static-std)
 #   MUTSUMI_LINK_FLAGS    default: -z max-page-size=16384 -Bsymbolic --gc-sections
 #   MUTSUMI_VERSION_SCRIPT  default: $SCRIPT_DIR/mutsumi-embed.map (set empty to disable --version-script)
 #   MUTSUMI_DISABLE_REFLECT  default: 1 (set to 0 to omit --disable-reflection)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/build-abi-matrix.env"
 CLASHIC_ROOT="${CLASHIC_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 MUTSUMI_SRC="${MUTSUMI_SRC:-$CLASHIC_ROOT/mutsumi}"
 TOOLCHAIN_ROOT="${TOOLCHAIN_ROOT:-}"
@@ -28,14 +29,14 @@ ANDROID_API="${ANDROID_API:-31}"
 DEPS_LIB_DIR="${DEPS_LIB_DIR:?Set DEPS_LIB_DIR to the dir containing slim libssl.so/libcrypto.so and libquictlsbridge.so}"
 OUT_SO="${OUT_SO:-$DEPS_LIB_DIR/libmutsumi.so}"
 BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-android-build.XXXXXX")}"
-MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
+MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-$ANDROID_DEFAULT_STD_MODE}"
 MUTSUMI_LINK_FLAGS="${MUTSUMI_LINK_FLAGS:--z max-page-size=16384 -Bsymbolic --gc-sections}"
 MUTSUMI_VERSION_SCRIPT="${MUTSUMI_VERSION_SCRIPT-$SCRIPT_DIR/mutsumi-embed.map}"
 if [ -n "$MUTSUMI_VERSION_SCRIPT" ]; then
     [ -f "$MUTSUMI_VERSION_SCRIPT" ] || { echo "ERROR: missing version script: $MUTSUMI_VERSION_SCRIPT" >&2; exit 1; }
     MUTSUMI_LINK_FLAGS="$MUTSUMI_LINK_FLAGS --version-script=$MUTSUMI_VERSION_SCRIPT"
 fi
-MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-1}"
+MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-$MUTSUMI_DEFAULT_DISABLE_REFLECT}"
 MUTSUMI_REFLECT_FLAGS=""
 if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
     MUTSUMI_REFLECT_FLAGS="--disable-reflection"
@@ -182,8 +183,9 @@ if [ -z "$SO_PATH" ] || [ ! -f "$SO_PATH" ]; then
     exit 1
 fi
 
-echo "[3/4] Verifying 16KB LOAD alignment, C ABI exports, and OpenSSL isolation"
-NON_16K_LOAD="$("$READELF" -l "$SO_PATH" | awk '/LOAD/{if ($NF != "0x4000") print}' | wc -l)"
+echo "[3/4] Verifying ${ANDROID_EXPECTED_PAGE_SIZE}-byte LOAD alignment, C ABI exports, and OpenSSL isolation"
+PAGE_HEX="$(printf '0x%x' "$ANDROID_EXPECTED_PAGE_SIZE")"
+NON_16K_LOAD="$("$READELF" -l "$SO_PATH" | awk -v want="$PAGE_HEX" '/LOAD/{if ($NF != want) print}' | wc -l)"
 MUTSUMI_CJ_COUNT="$("$NM" -D --defined-only "$SO_PATH" | grep -c " T mutsumi_cj_" || true)"
 OPENSSL_SYM_RE=" (T|D|B|R|W) (SSL_|TLS_|EVP_|CRYPTO_|BIO_|X509_|PEM_|OPENSSL_|ERR_|BN_|EC_|RSA_|AES_|SHA)"
 OPENSSL_LEAK_COUNT="$("$NM" -D --defined-only "$SO_PATH" | grep -Ec "$OPENSSL_SYM_RE" || true)"
@@ -203,7 +205,7 @@ echo "OPENSSL_OTHER_NEEDED=$OPENSSL_OTHER_NEEDED"
 echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
 echo "PROCESS_NEEDED_COUNT=$PROCESS_NEEDED_COUNT"
 
-if [ "$NON_16K_LOAD" -ne 0 ] || [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$OPENSSL_LEAK_COUNT" -ne 0 ] \
+if [ "$NON_16K_LOAD" -ne 0 ] || [ "$MUTSUMI_CJ_COUNT" -ne "$MUTSUMI_EXPECTED_CABI_COUNT" ] || [ "$OPENSSL_LEAK_COUNT" -ne 0 ] \
     || [ "$PROCESS_NEEDED_COUNT" -ne 0 ] \
     || [ "$OPENSSL_NEEDED_SSL" -ne 1 ] || [ "$OPENSSL_NEEDED_CRYPTO" -ne 1 ] || [ "$OPENSSL_OTHER_NEEDED" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2

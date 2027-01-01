@@ -17,12 +17,18 @@
 //     link-local、destination 在子网内优先）
 package mutsumi_core.component.iface
 
+@When[os != "Windows"]
 import std.collection.{ArrayList, HashMap}
+@When[os != "Windows"]
 import std.fs
+@When[os != "Windows"]
 import std.math.countOnes
 
+@When[os != "Windows"]
 import mutsumi_base.common.netip
+@When[os != "Windows"]
 import mutsumi_base.common.singledo
+@When[os != "Windows"]
 import mutsumi_base.common.pool.TinySlabPool
 
 // ===== FFI getifaddrs =====

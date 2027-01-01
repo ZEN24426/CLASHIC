@@ -5,6 +5,7 @@ package mutsumi_base.common.mmap
 // 仅用 open/close/pread/mmap/munmap/msync/madvise/ftruncate/fsync/rename/unlink，
 // 不使用 mremap / MAP_POPULATE / memfd_create。页大小运行时由 sysconf(_SC_PAGESIZE) 获取。
 
+@When[os != "Windows"]
 import std.sync.AtomicInt64
 
 @When[os != "Windows"]

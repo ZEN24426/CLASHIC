@@ -1,8 +1,12 @@
 package mutsumi_core.dns
 
+@When[os != "Windows"]
 import mutsumi_base.common.netip
+@When[os != "Windows"]
 import raana_pal as raana
+@When[os != "Windows"]
 import std.collection.ArrayList
+@When[os != "Windows"]
 import std.fs
 
 @When[os != "Windows"]

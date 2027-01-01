@@ -6,9 +6,12 @@ package mutsumi_core.component.tun
 // 管道；Close 写一个唤醒字节即可让阻塞中的读在毫秒级返回，且绝不关闭外部
 // （owns=false）tunFd——Linux 自建路径也不再依赖"关 fd 打断 read"这种竞态语义。
 
+@When[os != "Windows"]
 import std.sync.Mutex
 
+@When[os != "Windows"]
 import mutsumi_base.common.io
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 
 @When[os != "Windows"]

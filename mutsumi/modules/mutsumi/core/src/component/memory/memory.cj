@@ -59,6 +59,7 @@ func parseUInt64(s: String): Option<UInt64> {
 }
 
 // readFileOrEmpty：读文本文件，缺失/异常（Windows 无 /proc、容器无某路径）安全回退空串，绝不 panic。
+@When[os != "Windows"]
 func readFileOrEmpty(path: String): String {
     try {
         return String.fromUtf8(fs.File.readFrom(path))

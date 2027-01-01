@@ -3,10 +3,14 @@ package mutsumi_base.common.net
 // std.net UnixSocket/UnixServerSocket → mihomo.net.Conn/Listener 适配。
 // 用途：external-controller-unix 等（此前 route 以 [-] 报错）。
 
+@When[os != "Windows"]
 import std.net.{UnixServerSocket, UnixSocket, UnixSocketAddress}
+@When[os != "Windows"]
 import std.sync.Mutex
+@When[os != "Windows"]
 import std.time.DateTime
 
+@When[os != "Windows"]
 import mutsumi_base.common.io
 
 // UnixAddr：Unix socket 路径地址。
@@ -27,6 +31,7 @@ public class UnixAddr <: Addr {
 }
 
 // UnixConn：UnixSocket → net.Conn（read/write 切片语义 + deadline 近似）。
+@When[os != "Windows"]
 public class UnixConn <: Conn {
     private let sock: UnixSocket
     private let addr: Addr
@@ -122,6 +127,7 @@ public class UnixConn <: Conn {
 }
 
 // UnixListener：UnixServerSocket → net.Listener。
+@When[os != "Windows"]
 public class UnixListener <: Listener {
     private let srv: UnixServerSocket
     private let path: String
@@ -150,8 +156,16 @@ public class UnixListener <: Listener {
 }
 
 // ListenUnix：绑定并监听 Unix socket（调用方负责清理已存在的旧路径）。
+// SDK 1.2.1 仅在 Windows std.net 将 UnixSocket/UnixServerSocket 标为弃用；Windows 分支显式抛异常，
+// 由 route.cj startUnix 的既有 catch 记录并返回，Linux/POSIX 行为保持不变。
+@When[os != "Windows"]
 public func ListenUnix(path: String): Listener {
     let srv = UnixServerSocket(bindAt: UnixSocketAddress(path))
     srv.bind()
     return UnixListener(srv, path)
+}
+
+@When[os == "Windows"]
+public func ListenUnix(path: String): Listener {
+    throw Exception("Unix domain socket controller is not supported on Windows: ${path}")
 }

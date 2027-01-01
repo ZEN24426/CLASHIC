@@ -15,8 +15,11 @@ package mutsumi_base.common.net
 // 归还规则见 SplicePipePool.Put：只有 inPipe==0 且本次借用没出过 I/O 错的管道
 // 才允许回池，其余一律当场 close 两根 fd——带着残留字节回池等于下一条连接串话。
 
+@When[os != "Windows"]
 import std.collection.ArrayList
+@When[os != "Windows"]
 import std.env
+@When[os != "Windows"]
 import std.sync.{AtomicInt64, Mutex}
 
 @When[os != "Windows"]

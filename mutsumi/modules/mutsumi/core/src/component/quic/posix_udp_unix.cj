@@ -8,12 +8,18 @@ package mutsumi_core.component.quic
 //     托管数组接口只做 CopyArrayToRaw/CopyRawToArray 宽拷贝，零 acquireArrayRawData；
 //   - PATH 另提供 CPointer<UInt8> 直通接口，供 QUIC 层堆外缓冲直接收发。
 
+@When[os != "Windows"]
 import std.net.{IPAddress, IPSocketAddress}
+@When[os != "Windows"]
 import std.sync.Mutex
+@When[os != "Windows"]
 import std.time.DateTime
 
+@When[os != "Windows"]
 import mutsumi_base.common.net.{EpollReactor, EpollSlot, EpollWaitChange}
+@When[os != "Windows"]
 import raana_pal as raana
+@When[os != "Windows"]
 import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool,
     SmallSlabSize, LargeSlabSize, CopyArrayToRaw, CopyRawToArray}
 

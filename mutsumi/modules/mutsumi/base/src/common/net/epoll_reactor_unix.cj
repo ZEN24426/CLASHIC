@@ -11,8 +11,11 @@ package mutsumi_base.common.net
 //   - 事件数组放堆外 RawSlab，Reactor 循环栈只保留原始整型与指针。
 // 平台隔离：仅本文件使用 Linux epoll/eventfd FFI；非 Linux 目标可回退 sysnet.cj。
 
+@When[os != "Windows"]
 import std.collection.ArrayList
+@When[os != "Windows"]
 import std.sync.{AtomicInt64, Condition, Mutex}
+@When[os != "Windows"]
 import mutsumi_base.common.pool.DefaultRawSlabPool
 
 @When[os != "Windows"]
