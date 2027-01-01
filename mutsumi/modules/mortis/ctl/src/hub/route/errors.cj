@@ -3,15 +3,21 @@ package mortis_ctl.hub.route
 // 对齐 mihomo hub/route/errors.go。
 // 差异：Go *HTTPError 实现 error 接口；Cangjie 直接以类承载 Message 字段。
 
-import mutsumi_schema.common.json.Tag
+import mutsumi_schema.common.json.{Tag, JsonSerializable, WriteEscapedString}
 
 // HTTPError：API 自定义错误体。
-public class HTTPError {
+public class HTTPError <: JsonSerializable {
     @Tag["message"]
     public let Message: String
 
     public init(message: String) {
         this.Message = message
+    }
+
+    public func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit {
+        sb.append("{\"message\":")
+        WriteEscapedString(sb, Message, escapeHTML)
+        sb.append("}")
     }
 
     public func toString(): String {

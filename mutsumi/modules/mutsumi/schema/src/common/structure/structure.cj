@@ -1,9 +1,7 @@
 package mutsumi_schema.common.structure
 
-import std.collection.{ArrayList, HashMap}
-import std.reflect.{TypeInfo, ClassTypeInfo, InstanceVariableInfo}
-import std.sync.Mutex
-import mutsumi_schema.common.json.{JsonNull, ParseFloatText, Tag, Parse}
+import std.collection.{ArrayList, HashMap, HashSet}
+import mutsumi_schema.common.json.{JsonNull, ParseFloatText, Parse, OptionalJsonValue}
 import mutsumi_base.common.orderedmap.OrderedMap
 import mutsumi_base.common.utils.{IsAnyMap, AnyMapPairs, ToLower}
 import std.core.Option as CoreOption
@@ -52,7 +50,7 @@ public class StringReplacer {
 
 public let DefaultKeyReplacer: StringReplacer = StringReplacer(from: "_", to: "-")
 
-public class OptVal<T> {
+public class OptVal<T> <: OptionalJsonValue {
     private let box: ArrayList<T> = ArrayList<T>()
 
     public init() {
@@ -80,9 +78,16 @@ public class OptVal<T> {
         }
         return d
     }
+
+    public func OptionalJsonItem(): CoreOption<Any> {
+        if (!isSet()) {
+            return CoreOption<Any>.None
+        }
+        return CoreOption<Any>.Some(get())
+    }
 }
 
-public class Option {
+public class DecodeOption {
     public let TagName: String
     public let WeaklyTypedInput: Bool
     public let KeyReplacer: StringReplacer
@@ -105,40 +110,22 @@ public class Option {
     }
 }
 
-public func NewDecoder(option: Option): Decoder {
+public func NewDecoder(option: DecodeOption): Decoder {
     return Decoder(option)
 }
 
-// 文本解码器注册表：枚举与 struct 类型（Cangjie 无法实现变异式 UnmarshalText 实例方法）
-// 经此注册 文本→值 解析器，由 Decoder 在目标类型匹配注册名时调用。
-// 对齐 Go encoding.TextUnmarshaler 的解码路径（上游 yaml 库对实现该接口的类型走文本解码）。
-// 注册键：类型全限定名（亦接受简单名兜底）。注册动作通常在 config 包初始化时完成。
+// 文本解码器注册表：枚举/自定义文本格式可经 RegisterTextDecoder 注册，
+// 解码侧由显式 DecodeText 或 TextField 工厂按键名显式调用（零运行时类型反射）。
 private let textDecoderRegistry: HashMap<String, (String) -> Any> = HashMap<String, (String) -> Any>()
 
 public func RegisterTextDecoder(typeQName: String, fn: (String) -> Any): Unit {
     textDecoderRegistry.add(typeQName, fn)
 }
 
-// Unmarshal：对齐 Go json.Unmarshal 的类型化解码。
-// 解析 JSON 文本并解码到 T（类、ArrayList<E>、HashMap、基础类型均可）。
-// 语义：缺失字段保持零值不报错；数字类型间按 Go json 规则转换；字段名精确→KeyReplacer→忽略大小写匹配。
-// 注意：因 Cangjie 禁止包循环依赖而置于 structure 包（json 包被本包依赖）。
-public func Unmarshal<T>(text: String): T {
-    let v = Parse(text)
-    let dec = NewDecoder(Option(JSONMode: true))
-    let ti = TypeInfo.of<T>()
-    let r = dec.DecodeValue(v, ti)
-    return (r as T).getOrThrow()
-}
-
-// UnmarshalInto：解码到已存在的类实例（对象顶层 JSON）。
-public func UnmarshalInto(text: String, dst: Any): Unit {
-    let v = Parse(text)
-    if (!(v is HashMap<String, Any>)) {
-        throw IllegalArgumentException("UnmarshalInto: top-level JSON must be an object")
-    }
-    let dec = NewDecoder(Option(JSONMode: true))
-    dec.Decode((v as HashMap<String, Any>).getOrThrow(), dst)
+// StructureDecodable：类显式声明字段解码规则（Tag 名、类型转换与字段赋值）。
+// 实现方在 DecodeStructure 内调用 dec.DecodeFields(data, fields()) 即可。
+public interface StructureDecodable {
+    func DecodeStructure(data: HashMap<String, Any>, dec: Decoder): Unit
 }
 
 class SkipValue {
@@ -146,139 +133,210 @@ class SkipValue {
     }
 }
 
-
-
-// 字段计划：collectFields 的产物中与实例无关的部分（tag 解析、squash 展平、omitempty）。
-// 每个结构体类型只求一次；解码时按 chain 从根实例走到 owner，语义与逐次反射收集一致。
-class PlanEntry {
-    let vi: InstanceVariableInfo
-    let chain: Array<InstanceVariableInfo>
+// FieldRule：单字段显式解码规则。tag 写法与原注解一致（如 "proxy-name,omitempty"、"-"）。
+public class FieldRule {
     let fieldName: String
     let dash: Bool
     let omitempty: Bool
+    let squash: Bool
+    let remain: Bool
+    let subRules: Array<FieldRule>
+    let decodeField: (String, Any, Decoder) -> Any
+    let assign: (Any) -> Unit
 
-    init(vi: InstanceVariableInfo, chain: Array<InstanceVariableInfo>, fieldName: String,
-            dash: Bool, omitempty: Bool) {
-        this.vi = vi
-        this.chain = chain
-        this.fieldName = fieldName
-        this.dash = dash
-        this.omitempty = omitempty
-    }
-}
-
-class FieldPlan {
-    let entries: Array<PlanEntry>
-    let remainList: ArrayList<PlanEntry>
-    let preErrors: Array<String>
-
-    init(entries: Array<PlanEntry>, remainList: ArrayList<PlanEntry>, preErrors: Array<String>) {
-        this.entries = entries
-        this.remainList = remainList
-        this.preErrors = preErrors
-    }
-}
-
-private func emptyViChain(): Array<InstanceVariableInfo> {
-    return ArrayList<InstanceVariableInfo>().toArray()
-}
-
-private let planMux = Mutex()
-private let planCache = HashMap<String, FieldPlan>()
-
-func fieldPlanOf(cti: ClassTypeInfo): FieldPlan {
-    let qn = cti.qualifiedName
-    planMux.lock()
-    let hit = planCache.get(qn)
-    planMux.unlock()
-    if (let Some(p) <- hit) {
-        return p
-    }
-    let entries = ArrayList<PlanEntry>()
-    let remainBox = ArrayList<PlanEntry>()
-    let errors = ArrayList<String>()
-    collectPlan(cti, emptyViChain(), entries, remainBox, errors)
-    let plan = FieldPlan(entries.toArray(), remainBox, errors.toArray())
-    planMux.lock()
-    planCache.add(qn, plan)
-    planMux.unlock()
-    return plan
-}
-
-func collectPlan(cti: ClassTypeInfo, chain: Array<InstanceVariableInfo>,
-        entries: ArrayList<PlanEntry>, remainBox: ArrayList<PlanEntry>,
-        errors: ArrayList<String>): Unit {
-    for (vi in cti.instanceVariables) {
-        var tagValue = ""
-        match (vi.findAnnotation<Tag>()) {
-            case Some(t) =>
-                tagValue = t.value
-            case None =>
-                ()
-        }
-        let parts = if (tagValue == "") {
+    public init(tag: String, memberName: String, isSquash: Bool, isRemain: Bool,
+            subRules: Array<FieldRule>, decodeField: (String, Any, Decoder) -> Any,
+            assign: (Any) -> Unit) {
+        let parts = if (tag == "") {
             Array<String>(1, repeat: "")
         } else {
-            tagValue.split(",")
+            tag.split(",")
         }
-        var squash = false
-        var remain = false
-        var pi: Int64 = 1
-        while (pi < parts.size) {
-            if (parts[pi] == "squash") {
-                squash = true
-                break
-            }
-            if (parts[pi] == "remain") {
-                remain = true
-                break
-            }
-            pi += 1
-        }
-        let fieldName = if (parts[0] == "") {
-            vi.name
+        this.fieldName = if (parts[0] == "") {
+            memberName
         } else {
             parts[0]
         }
-        let dash = parts[0] == "-"
-        if (squash) {
-            let subCtiOpt = vi.typeInfo as ClassTypeInfo
-            if (subCtiOpt.isNone()) {
-                errors.add("${vi.name}: unsupported type for squash: ${vi.typeInfo.qualifiedName}")
-            } else {
-                let subChain = Array<InstanceVariableInfo>(chain.size + 1, { i =>
-                    if (i < chain.size) {
-                        chain[i]
-                    } else {
-                        vi
-                    }
-                })
-                collectPlan(subCtiOpt.getOrThrow(), subChain, entries, remainBox, errors)
+        this.dash = parts[0] == "-"
+        var omit = false
+        var hasRemain = isRemain
+        var pi: Int64 = 1
+        while (pi < parts.size) {
+            if (parts[pi] == "omitempty") {
+                omit = true
             }
-            continue
-        }
-        if (remain) {
-            remainBox.add(PlanEntry(vi, chain, fieldName, dash, false))
-            continue
-        }
-        var omitempty = false
-        var pj: Int64 = 1
-        while (pj < parts.size) {
-            if (parts[pj] == "omitempty") {
-                omitempty = true
+            if (parts[pi] == "remain") {
+                hasRemain = true
             }
-            pj += 1
+            pi += 1
         }
-        entries.add(PlanEntry(vi, chain, fieldName, dash, omitempty))
+        this.omitempty = omit
+        this.squash = isSquash
+        this.remain = hasRemain
+        this.subRules = subRules
+        this.decodeField = decodeField
+        this.assign = assign
     }
 }
 
-func ownerOf(inst: Any, chain: Array<InstanceVariableInfo>): Any {
-    var cur = inst
-    for (c in chain) {
-        cur = c.getValue(cur)
+// Field：普通字段规则。tag 留空首段时回落 memberName；tag 首段为 "-" 时跳过。
+public func Field(tag: String, memberName: String,
+        decodeField: (String, Any, Decoder) -> Any, assign: (Any) -> Unit): FieldRule {
+    return FieldRule(tag, memberName, false, false, ArrayList<FieldRule>().toArray(), decodeField, assign)
+}
+
+// SquashField：展平子规则到当前层级解码（对应 tag ",squash"）。
+public func SquashField(subRules: Array<FieldRule>): FieldRule {
+    return FieldRule("", "", true, false, subRules,
+        { _, _, _ => SkipValue() }, { _ => () })
+}
+
+// RemainField：未匹配键汇总到 map 字段（对应 tag ",remain"；同结构只取首个 remain）。
+public func RemainField(tag: String, memberName: String,
+        decodeField: (String, Any, Decoder) -> Any, assign: (Any) -> Unit): FieldRule {
+    return FieldRule(tag, memberName, false, true, ArrayList<FieldRule>().toArray(), decodeField, assign)
+}
+
+// ===== 标准字段解码闭包工厂（处理 JsonNull 的字段级语义） =====
+
+private func fieldScalar(decodeOne: (String, Any, Decoder) -> Any): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder =>
+        if (data is JsonNull) {
+            SkipValue()
+        } else {
+            decodeOne(name, data, dec)
+        }
     }
-    return cur
+}
+
+public func StrField(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeString(name, data) })
+}
+
+public func BoolField(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeBool(name, data) })
+}
+
+public func Int64Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeInt64(name, data) })
+}
+
+public func Int32Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeInt32(name, data) })
+}
+
+public func Int16Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeInt16(name, data) })
+}
+
+public func Int8Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeInt8(name, data) })
+}
+
+public func UInt64Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeUInt64(name, data) })
+}
+
+public func UInt32Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeUInt32(name, data) })
+}
+
+public func UInt16Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeUInt16(name, data) })
+}
+
+public func UInt8Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeUInt8(name, data) })
+}
+
+public func Float64Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeFloat64(name, data) })
+}
+
+public func Float32Field(): (String, Any, Decoder) -> Any {
+    fieldScalar({ name: String, data: Any, dec: Decoder => dec.DecodeFloat32(name, data) })
+}
+
+// ListField：ArrayList<T> 字段；nullElem 传 Some(零值) 时 JsonNull 元素按
+// WeaklyTypedInput（或 nullClassElem 类元素）写零值，否则报错。字段值本身为 JsonNull 时给空列表。
+public func ListField<T>(elem: (String, Any, Decoder) -> T,
+        nullElem!: CoreOption<T> = CoreOption<T>.None, nullClassElem!: Bool = false): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder =>
+        dec.DecodeList<T>(name, data, elem, nullElem: nullElem, nullClassElem: nullClassElem)
+    }
+}
+
+public func SetField<T>(elem: (String, Any, Decoder) -> T): (String, Any, Decoder) -> Any where T <: Hashable & Equatable<T> {
+    return { name: String, data: Any, dec: Decoder => dec.DecodeSet<T>(name, data, elem) }
+}
+
+public func MapField<V>(valFn: (String, Any, Decoder) -> V,
+        nullValue!: CoreOption<V> = CoreOption<V>.None): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder =>
+        dec.DecodeMap<V>(name, data, valFn, nullValue: nullValue)
+    }
+}
+
+public func AnyListField(): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder => dec.DecodeAnyList(name, data) }
+}
+
+public func AnyMapField(): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder => dec.DecodeAnyMap(name, data) }
+}
+
+public func OrderedMapField(): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder => dec.DecodeOrderedMap(name, data) }
+}
+
+// OptField：OptVal<T> 字段。字段值为 JsonNull 时不覆盖（返回 SkipValue，与原行为一致）。
+public func OptField<T>(inner: (String, Any, Decoder) -> T): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder =>
+        if (data is JsonNull) {
+            SkipValue()
+        } else {
+            dec.DecodeOptVal<T>(name, data, inner)
+        }
+    }
+}
+
+// ObjField：嵌套结构体字段，decodeMap 接收已规范为 HashMap 的对象与当前 Decoder。
+public func ObjField<T>(decodeMap: (HashMap<String, Any>, Decoder, String) -> T): (String, Any, Decoder) -> Any {
+    return { name: String, data: Any, dec: Decoder =>
+        if (data is JsonNull) {
+            SkipValue()
+        } else if (IsAnyMap(data)) {
+            dec.DecodeNested(name, data, { n: String, v: Any, d: Decoder =>
+                decodeMap(d.AsMap(v), d, n)
+            })
+        } else {
+            throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
+        }
+    }
+}
+
+// TextField：注册文本解码器字段（typeQName 优先，simpleName 兜底）。
+public func TextField(typeQName: String, simpleName: String): (String, Any, Decoder) -> Any {
+    return fieldScalar({ name: String, data: Any, dec: Decoder =>
+        dec.DecodeText(typeQName, simpleName, name, data)
+    })
+}
+
+// Unmarshal：解析 JSON 文本并用显式 decode 闭包构造 T（JSONMode 语义：缺失字段不报错）。
+public func Unmarshal<T>(text: String, decode: (Any, Decoder) -> T): T {
+    let v = Parse(text)
+    let dec = NewDecoder(DecodeOption(JSONMode: true))
+    return dec.DecodeNested<T>("", v, { _: String, _: Any, d2: Decoder => decode(v, d2) })
+}
+
+// UnmarshalInto：解码到已存在的 StructureDecodable 实例（对象顶层 JSON）。
+public func UnmarshalInto(text: String, dst: StructureDecodable): Unit {
+    let v = Parse(text)
+    if (!(v is HashMap<String, Any>)) {
+        throw IllegalArgumentException("UnmarshalInto: top-level JSON must be an object")
+    }
+    let dec = NewDecoder(DecodeOption(JSONMode: true))
+    dec.Decode((v as HashMap<String, Any>).getOrThrow(), dst)
 }
 
 // 与 equalFold 等价的归一化键：仅折叠 ASCII 大写，全小写时零分配。
@@ -310,143 +368,404 @@ private func buildKeyIndex(out: HashMap<String, String>, data: HashMap<String, A
 }
 
 public class Decoder {
-    private let option: Option
+    private let option: DecodeOption
     private var decodeDepth: Int64 = 0
 
-    public init(option: Option) {
+    public init(option: DecodeOption) {
         this.option = option
     }
 
-    // src 可为 HashMap<String,Any> 或 OrderedMap<String,Any>（OrderedMap 转为 HashMap 后
-    // 按无序结构解码；字段级保序由 OrderedMap 目标字段自身承担）
-    public func Decode(src: Any, dst: Any): Unit {
-        let cti = ClassTypeInfo.of(dst)
-        decodeStructFromMap("", toHashMap(src), cti, dst)
+    public func Decode(src: Any, dst: StructureDecodable): Unit {
+        dst.DecodeStructure(toHashMap(src), this)
     }
 
-    // 公开的单值解码入口：json.Unmarshal 等复用
-    public func DecodeValue(data: Any, target: TypeInfo): Any {
-        return decodeValue("", data, target)
+    public func AsMap(data: Any): HashMap<String, Any> {
+        return toHashMap(data)
+    }
+
+    public func IsNull(data: Any): Bool {
+        return data is JsonNull
     }
 
     private let MaxDecodeDepth: Int64 = 64
 
-    private func decodeValue(name: String, data: Any, target: TypeInfo): Any {
+    // Guarded：所有标量/容器/嵌套入口共用的深度守卫（finally 保证异常后计数恢复）。
+    public func Guarded<T>(body: () -> T): T {
         if (this.decodeDepth >= this.MaxDecodeDepth) {
             throw IllegalArgumentException("structure: decode nesting too deep (max ${this.MaxDecodeDepth})")
         }
         this.decodeDepth += 1
         try {
-            return this.decodeValueInner(name, data, target)
+            return body()
         } finally {
             this.decodeDepth -= 1
         }
     }
 
-    private func decodeValueInner(name: String, data: Any, target: TypeInfo): Any {
+    public func DecodeNested<T>(name: String, data: Any, fn: (String, Any, Decoder) -> T): T {
+        return Guarded<T>({ => fn(name, data, this) })
+    }
+
+    // ===== 显式标量入口 =====
+
+    public func DecodeBool(name: String, data: Any): Bool {
+        return Guarded<Bool>({ => (decodeBoolValue(name, data) as Bool).getOrThrow() })
+    }
+
+    public func DecodeInt64(name: String, data: Any): Int64 {
+        return Guarded<Int64>({ => (decodeIntValue(name, data, 64, "Int64") as Int64).getOrThrow() })
+    }
+
+    public func DecodeInt32(name: String, data: Any): Int32 {
+        return Guarded<Int32>({ => (decodeIntValue(name, data, 32, "Int32") as Int32).getOrThrow() })
+    }
+
+    public func DecodeInt16(name: String, data: Any): Int16 {
+        return Guarded<Int16>({ => (decodeIntValue(name, data, 16, "Int16") as Int16).getOrThrow() })
+    }
+
+    public func DecodeInt8(name: String, data: Any): Int8 {
+        return Guarded<Int8>({ => (decodeIntValue(name, data, 8, "Int8") as Int8).getOrThrow() })
+    }
+
+    public func DecodeUInt64(name: String, data: Any): UInt64 {
+        return Guarded<UInt64>({ => (decodeUintValue(name, data, 64, "UInt64") as UInt64).getOrThrow() })
+    }
+
+    public func DecodeUInt32(name: String, data: Any): UInt32 {
+        return Guarded<UInt32>({ => (decodeUintValue(name, data, 32, "UInt32") as UInt32).getOrThrow() })
+    }
+
+    public func DecodeUInt16(name: String, data: Any): UInt16 {
+        return Guarded<UInt16>({ => (decodeUintValue(name, data, 16, "UInt16") as UInt16).getOrThrow() })
+    }
+
+    public func DecodeUInt8(name: String, data: Any): UInt8 {
+        return Guarded<UInt8>({ => (decodeUintValue(name, data, 8, "UInt8") as UInt8).getOrThrow() })
+    }
+
+    public func DecodeFloat64(name: String, data: Any): Float64 {
+        return Guarded<Float64>({ => (decodeFloatValue(name, data, "Float64") as Float64).getOrThrow() })
+    }
+
+    public func DecodeFloat32(name: String, data: Any): Float32 {
+        return Guarded<Float32>({ => (decodeFloatValue(name, data, "Float32") as Float32).getOrThrow() })
+    }
+
+    public func DecodeString(name: String, data: Any): String {
+        return Guarded<String>({ => (decodeStringValue(name, data) as String).getOrThrow() })
+    }
+
+    public func DecodeAny(_: String, data: Any): Any {
+        return data
+    }
+
+    public func DecodeOptVal<T>(name: String, data: Any, inner: (String, Any, Decoder) -> T): OptVal<T> {
+        let o = OptVal<T>()
         if (data is JsonNull) {
-            // 对齐 Go encoding/json：JSON null 解到 slice/map/interface/pointer 时
-            // 将目标设为 nil（Cangjie 集合无 nil，近似为空集合）；
-            // 解到其他类型 no effect（保持原值，返回 SkipValue 跳过赋值）。
-            let nqn = target.qualifiedName
-            if (nqn.startsWith("std.collection.ArrayList<") || nqn.startsWith("ArrayList<") ||
-                nqn.startsWith("std.collection.HashSet<") || nqn.startsWith("HashSet<") ||
-                nqn.startsWith("std.collection.HashMap<") || nqn.startsWith("HashMap<")) {
-                let ncti = (target as ClassTypeInfo).getOrThrow()
-                return ncti.construct(Array<Any>())
-            }
-            return SkipValue()
+            return o
         }
-        let qn = target.qualifiedName
-        if (qn == "Bool") {
-            return decodeBoolValue(name, data)
+        o.set(DecodeNested<T>(name, data, inner))
+        return o
+    }
+
+    public func DecodeText(typeQName: String, simpleName: String, name: String, data: Any): Any {
+        let fnOpt: CoreOption<(String) -> Any> = if (textDecoderRegistry.contains(typeQName)) {
+            textDecoderRegistry.get(typeQName)
+        } else if (textDecoderRegistry.contains(simpleName)) {
+            textDecoderRegistry.get(simpleName)
+        } else {
+            CoreOption<(String) -> Any>.None
         }
-        if (qn == "Int64" || qn == "Int32" || qn == "Int16" || qn == "Int8") {
-            let bits: Int64 = if (qn == "Int64") {
-                64
-            } else if (qn == "Int32") {
-                32
-            } else if (qn == "Int16") {
-                16
+        match (fnOpt) {
+            case Some(fn) =>
+                let str = DecodeString(name, data)
+                return Guarded<Any>({ => fn(str) })
+            case None =>
+                throw IllegalArgumentException("structure: no text decoder registered for ${typeQName}")
+        }
+    }
+
+    // ===== 显式容器入口 =====
+
+    public func DecodeList<T>(name: String, data: Any, elem: (String, Any, Decoder) -> T,
+            nullElem!: CoreOption<T> = CoreOption<T>.None, nullClassElem!: Bool = false): ArrayList<T> {
+        return Guarded<ArrayList<T>>({
+            => if (data is JsonNull) {
+                ArrayList<T>()
             } else {
-                8
+                if (!(data is ArrayList<Any>)) {
+                    throw IllegalArgumentException("'${name}' is not a slice")
+                }
+                let src = (data as ArrayList<Any>).getOrThrow()
+                let out = ArrayList<T>()
+                var i: Int64 = 0
+                while (i < src.size) {
+                    let e = (src.get(i)).getOrThrow()
+                    let fieldName = "${name}[${i}]"
+                    if (e is JsonNull) {
+                        if (option.WeaklyTypedInput || nullClassElem) {
+                            match (nullElem) {
+                                case Some(z) => out.add(z)
+                                case None => ()
+                            }
+                        } else {
+                            throw IllegalArgumentException("'${fieldName}' can not be null")
+                        }
+                    } else {
+                        out.add(Guarded<T>({ => elem(fieldName, e, this) }))
+                    }
+                    i += 1
+                }
+                out
             }
-            return decodeIntValue(name, data, bits, qn)
-        }
-        if (qn == "UInt64" || qn == "UInt32" || qn == "UInt16" || qn == "UInt8") {
-            let bits: Int64 = if (qn == "UInt64") {
-                64
-            } else if (qn == "UInt32") {
-                32
-            } else if (qn == "UInt16") {
-                16
+        })
+    }
+
+    public func DecodeAnyList(name: String, data: Any): ArrayList<Any> {
+        return Guarded<ArrayList<Any>>({
+            => if (data is JsonNull) {
+                ArrayList<Any>()
             } else {
-                8
+                if (!(data is ArrayList<Any>)) {
+                    throw IllegalArgumentException("'${name}' is not a slice")
+                }
+                let src = (data as ArrayList<Any>).getOrThrow()
+                let out = ArrayList<Any>()
+                var k: Int64 = 0
+                while (k < src.size) {
+                    let e = (src.get(k)).getOrThrow()
+                    if (e is JsonNull) {
+                        if (!option.WeaklyTypedInput) {
+                            throw IllegalArgumentException("'${name}[${k}]' can not be null")
+                        }
+                    } else {
+                        out.add(e)
+                    }
+                    k += 1
+                }
+                out
             }
-            return decodeUintValue(name, data, bits, qn)
-        }
-        if (qn == "Float64" || qn == "Float32") {
-            return decodeFloatValue(name, data, qn)
-        }
-        if (qn == "String") {
-            return decodeStringValue(name, data)
-        }
-        if (qn == "Any" || qn == "std.core.Any") {
-            return data
-        }
-        if (qn.startsWith("mutsumi_schema.common.structure.OptVal<") || qn.startsWith("OptVal<")) {
-            return decodeOptVal(name, data, target)
-        }
-        if (qn.startsWith("std.collection.ArrayList<") || qn.startsWith("ArrayList<")) {
-            return decodeSliceValue(name, data, target)
-        }
-        if (qn.startsWith("std.collection.HashSet<") || qn.startsWith("HashSet<")) {
-            return decodeSetValue(name, data, target)
-        }
-        if (qn.startsWith("std.collection.HashMap<") || qn.startsWith("HashMap<")) {
-            return decodeMapValue(name, data, target)
-        }
-        if (qn.startsWith("mutsumi_base.common.orderedmap.OrderedMap<") || qn.startsWith("OrderedMap<")) {
-            return decodeOrderedMapValue(name, data, target)
-        }
-        // 注册表：枚举/struct 等无法实现实例 UnmarshalText 的类型（全限定名优先，简单名兜底）
-        if (textDecoderRegistry.contains(qn)) {
-            let fn = (textDecoderRegistry.get(qn)).getOrThrow()
-            let str = (decodeStringValue(name, data) as String).getOrThrow()
-            return fn(str)
-        }
-        if (textDecoderRegistry.contains(target.name)) {
-            let fn = (textDecoderRegistry.get(target.name)).getOrThrow()
-            let str = (decodeStringValue(name, data) as String).getOrThrow()
-            return fn(str)
-        }
-        let ctiOpt = target as ClassTypeInfo
-        if (ctiOpt.isNone()) {
-            throw IllegalArgumentException("type ${qn} not support")
-        }
-        return decodeClassValue(name, data, ctiOpt.getOrThrow())
+        })
+    }
+
+    public func DecodeSet<T>(name: String, data: Any, elem: (String, Any, Decoder) -> T): HashSet<T> where T <: Hashable & Equatable<T> {
+        return Guarded<HashSet<T>>({
+            => if (data is JsonNull) {
+                HashSet<T>()
+            } else {
+                if (!(data is ArrayList<Any>)) {
+                    throw IllegalArgumentException("'${name}' is not a slice")
+                }
+                let src = (data as ArrayList<Any>).getOrThrow()
+                let out = HashSet<T>()
+                var i: Int64 = 0
+                while (i < src.size) {
+                    let e = (src.get(i)).getOrThrow()
+                    if (!(e is JsonNull)) {
+                        let fieldName = "${name}[${i}]"
+                        out.add(Guarded<T>({ => elem(fieldName, e, this) }))
+                    }
+                    i += 1
+                }
+                out
+            }
+        })
+    }
+
+    public func DecodeMap<V>(name: String, data: Any, valFn: (String, Any, Decoder) -> V,
+            nullValue!: CoreOption<V> = CoreOption<V>.None): HashMap<String, V> {
+        return Guarded<HashMap<String, V>>({
+            => if (data is JsonNull) {
+                HashMap<String, V>()
+            } else {
+                if (!IsAnyMap(data)) {
+                    throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
+                }
+                let src = toHashMap(data)
+                let inst = HashMap<String, V>()
+                let errors = ArrayList<String>()
+                for ((k, v) in src) {
+                    let fieldName = "${name}[${k}]"
+                    if (v is JsonNull) {
+                        match (nullValue) {
+                            case Some(z) => inst.add(k, z)
+                            case None => ()
+                        }
+                        continue
+                    }
+                    try {
+                        let dv = Guarded<V>({ => valFn(fieldName, v, this) })
+                        inst.add(k, dv)
+                    } catch (e: Exception) {
+                        errors.add(e.message)
+                    }
+                }
+                if (errors.size > 0) {
+                    throw IllegalArgumentException(joinAll(errors, ","))
+                }
+                inst
+            }
+        })
+    }
+
+    public func DecodeAnyMap(name: String, data: Any): HashMap<String, Any> {
+        return Guarded<HashMap<String, Any>>({
+            => if (data is JsonNull) {
+                HashMap<String, Any>()
+            } else {
+                if (!IsAnyMap(data)) {
+                    throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
+                }
+                let out = HashMap<String, Any>()
+                for ((k, v) in toHashMap(data)) {
+                    out.add(k, v)
+                }
+                out
+            }
+        })
     }
 
     // OrderedMap<String, Any> 目标：保序接收 map 数据（HashMap 数据按其内部序，OrderedMap
-    // 数据按插入序）。上游对应 *orderedmap.OrderedMap / orderedmap.New[any] 的 yaml 解码。
-    private func decodeOrderedMapValue(name: String, data: Any, target: TypeInfo): Any {
-        if (!IsAnyMap(data)) {
-            throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
+    // 数据按插入序）。
+    public func DecodeOrderedMap(name: String, data: Any): OrderedMap<String, Any> {
+        return Guarded<OrderedMap<String, Any>>({
+            => if (data is JsonNull) {
+                OrderedMap<String, Any>()
+            } else {
+                if (!IsAnyMap(data)) {
+                    throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
+                }
+                let typed = OrderedMap<String, Any>()
+                for ((k, v) in AnyMapPairs(data)) {
+                    let _ = typed.Set(k, v)
+                }
+                typed
+            }
+        })
+    }
+
+    // ===== 显式字段映射 =====
+
+    public func DecodeFields(data: HashMap<String, Any>, rules: Array<FieldRule>, name!: String = ""): Unit {
+        decodeFieldsInner(name, data, rules)
+    }
+
+    private func flattenRules(rules: Array<FieldRule>, entries: ArrayList<FieldRule>,
+            remainList: ArrayList<FieldRule>): Unit {
+        for (r in rules) {
+            if (r.squash) {
+                flattenRules(r.subRules, entries, remainList)
+            } else if (r.remain) {
+                remainList.add(r)
+            } else {
+                entries.add(r)
+            }
         }
-        let inner = innerOf(target.qualifiedName)
-        let (_, vRaw) = splitMapInner(inner)
-        let vName = trimSpaces(vRaw)
-        if (vName != "Any" && vName != "std.core.Any") {
-            throw IllegalArgumentException("'${name}' unsupported OrderedMap value type '${vName}'")
+    }
+
+    private func decodeFieldsInner(name: String, data: HashMap<String, Any>, rules: Array<FieldRule>): Unit {
+        let planEntries = ArrayList<FieldRule>()
+        let remainBox = ArrayList<FieldRule>()
+        flattenRules(rules, planEntries, remainBox)
+        let remainList = remainBox.toArray()
+
+        let errors = ArrayList<String>()
+        let keyIndex = HashMap<String, String>()
+        var keyIndexBuilt = false
+        let targetUnused = ArrayList<String>()
+        // 未匹配键清单只有 remain 字段会用；没有 remain 时不再建表、不再逐个线性删。
+        let wantRemain = remainList.size > 0
+        let dataKeysUnused = ArrayList<String>()
+        if (wantRemain) {
+            for ((k0, _) in data) {
+                dataKeysUnused.add(k0)
+            }
         }
-        let cti = (target as ClassTypeInfo).getOrThrow()
-        let inst = cti.construct(Array<Any>())
-        let typed = (inst as OrderedMap<String, Any>).getOrThrow()
-        for ((k, v) in AnyMapPairs(data)) {
-            // 同 decodeMapValue：orderedmap[string]any 经 yaml.v3 可存 nil，放行 JsonNull
-            let _ = typed.Set(k, v)
+        for (f in planEntries) {
+            let fieldName = f.fieldName
+            if (f.dash) {
+                continue
+            }
+            var found = ""
+            var replacedField = fieldName
+            if (data.contains(fieldName)) {
+                found = fieldName
+            } else {
+                replacedField = option.KeyReplacer.replace(fieldName)
+                if (!keyIndexBuilt) {
+                    buildKeyIndex(keyIndex, data, option.KeyReplacer)
+                    keyIndexBuilt = true
+                }
+                let hit = keyIndex.get(foldKey(replacedField))
+                if (hit.isNone()) {
+                    if (!f.omitempty) {
+                        targetUnused.add(replacedField)
+                    }
+                    continue
+                }
+                found = hit.getOrThrow()
+            }
+            if (wantRemain) {
+                var idx: Int64 = 0
+                while (idx < dataKeysUnused.size) {
+                    if (dataKeysUnused.get(idx) == found) {
+                        dataKeysUnused.remove(at: idx)
+                        break
+                    }
+                    idx += 1
+                }
+            }
+            let childName = if (name == "") {
+                fieldName
+            } else {
+                "${name}.${fieldName}"
+            }
+            let rawVal = (data.get(found)).getOrThrow()
+            try {
+                let v = (f.decodeField)(childName, rawVal, this)
+                if (!(v is SkipValue)) {
+                    (f.assign)(v)
+                }
+            } catch (e: Exception) {
+                errors.add(e.message)
+            }
         }
-        return inst
+        if (wantRemain && dataKeysUnused.size > 0) {
+            let rv = (remainList.get(0)).getOrThrow()
+            let remainMap = HashMap<String, Any>()
+            for (k in dataKeysUnused) {
+                remainMap.add(k, (data.get(k)).getOrThrow())
+            }
+            try {
+                let v = (rv.decodeField)(name, remainMap, this)
+                if (!(v is SkipValue)) {
+                    (rv.assign)(v)
+                }
+            } catch (e: Exception) {
+                errors.add(e.message)
+            }
+        }
+        if (targetUnused.size > 0 && !option.JSONMode) {
+            errors.add("'${name}' has unset fields: ${sortedJoin(targetUnused, ", ")}")
+        }
+        if (errors.size > 0) {
+            throw IllegalArgumentException(joinAll(errors, ","))
+        }
+    }
+
+    private func toHashMap(data: Any): HashMap<String, Any> {
+        if (data is HashMap<String, Any>) {
+            return (data as HashMap<String, Any>).getOrThrow()
+        }
+        if (data is OrderedMap<String, Any>) {
+            let out = HashMap<String, Any>()
+            for ((k, v) in AnyMapPairs(data)) {
+                out.add(k, v)
+            }
+            return out
+        }
+        throw IllegalArgumentException("expected a map, got '${kindName(data)}'")
     }
 
     private func decodeIntValue(name: String, data: Any, bits: Int64, targetQn: String): Any {
@@ -589,283 +908,6 @@ public class Decoder {
         }
         throw IllegalArgumentException("'${name}' expected type 'Bool', got unconvertible type '${kindName(data)}'")
     }
-
-    private func decodeOptVal(name: String, data: Any, target: TypeInfo): Any {
-        let cti = (target as ClassTypeInfo).getOrThrow()
-        let innerTi = cti.getInstanceFunction("get", Array<TypeInfo>()).returnType
-        let innerVal = decodeValue(name, data, innerTi)
-        let inst = cti.construct(Array<Any>())
-        let fn = cti.getInstanceFunction("set", [innerTi])
-        fn.apply(inst, [innerVal])
-        return inst
-    }
-
-    private func decodeSliceValue(name: String, data: Any, target: TypeInfo): Any {
-        if (!(data is ArrayList<Any>)) {
-            throw IllegalArgumentException("'${name}' is not a slice")
-        }
-        let src = (data as ArrayList<Any>).getOrThrow()
-        let cti = (target as ClassTypeInfo).getOrThrow()
-        let elemName = trimSpaces(innerOf(target.qualifiedName))
-        let inst = cti.construct(Array<Any>())
-        if (elemName == "Any" || elemName == "std.core.Any") {
-            let typed = (inst as ArrayList<Any>).getOrThrow()
-            var k: Int64 = 0
-            while (k < src.size) {
-                let e = (src.get(k)).getOrThrow()
-                if (e is JsonNull) {
-                    if (!option.WeaklyTypedInput) {
-                        throw IllegalArgumentException("'${name}[${k}]' can not be null")
-                    }
-                } else {
-                    typed.add(e)
-                }
-                k += 1
-            }
-            return inst
-        }
-        let elemTi = cti.getInstanceFunction("[]", [TypeInfo.of<Int64>()]).returnType
-        let addFn = cti.getInstanceFunction("add", [elemTi])
-        var i: Int64 = 0
-        while (i < src.size) {
-            let e = (src.get(i)).getOrThrow()
-            let fieldName = "${name}[${i}]"
-            if (e is JsonNull) {
-                if (option.WeaklyTypedInput) {
-                    addFn.apply(inst, [zeroValue(elemTi)])
-                    i += 1
-                    continue
-                }
-                if ((elemTi as ClassTypeInfo).isSome()) {
-                    addFn.apply(inst, [zeroValue(elemTi)])
-                    i += 1
-                    continue
-                }
-                throw IllegalArgumentException("'${fieldName}' can not be null")
-            }
-            let v = decodeValue(fieldName, e, elemTi)
-            if (!(v is SkipValue)) {
-                addFn.apply(inst, [v])
-            }
-            i += 1
-        }
-        return inst
-    }
-
-    private func decodeSetValue(name: String, data: Any, target: TypeInfo): Any {
-        if (!(data is ArrayList<Any>)) {
-            throw IllegalArgumentException("'${name}' is not a slice")
-        }
-        let src = (data as ArrayList<Any>).getOrThrow()
-        let cti = (target as ClassTypeInfo).getOrThrow()
-        let elemTi = setElemTypeOf(cti)
-        let inst = cti.construct(Array<Any>())
-        let addFn = cti.getInstanceFunction("add", [elemTi])
-        var i: Int64 = 0
-        while (i < src.size) {
-            let e = (src.get(i)).getOrThrow()
-            if (e is JsonNull) {
-                i += 1
-                continue
-            }
-            let v = decodeValue("${name}[${i}]", e, elemTi)
-            if (!(v is SkipValue)) {
-                addFn.apply(inst, [v])
-            }
-            i += 1
-        }
-        return inst
-    }
-
-    private func setElemTypeOf(cti: ClassTypeInfo): TypeInfo {
-        for (f in cti.getInstanceFunctions("contains")) {
-            let ps = f.parameters
-            if (ps.size == 1) {
-                let pt = ps[0].typeInfo
-                if (!pt.qualifiedName.startsWith("std.core.Collection<")) {
-                    return pt
-                }
-            }
-        }
-        throw IllegalArgumentException("cannot resolve set element type from ${cti.qualifiedName}")
-    }
-
-    private func decodeMapValue(name: String, data: Any, target: TypeInfo): Any {
-        if (!IsAnyMap(data)) {
-            throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
-        }
-        let src = toHashMap(data)
-        let cti = (target as ClassTypeInfo).getOrThrow()
-        let (kRaw, vRaw) = splitMapInner(innerOf(target.qualifiedName))
-        let kName = trimSpaces(kRaw)
-        let vName = trimSpaces(vRaw)
-        if (kName != "String") {
-            throw IllegalArgumentException("'${name}' needs a map with string keys")
-        }
-        let inst = cti.construct(Array<Any>())
-        let errors = ArrayList<String>()
-        // 差异：上游 structure.go 对 map 值中的 nil 报 "filed %s invalid"，但 config 路径
-        // 实际走 yaml.v3 直解（map[string]any 存 nil、map[string]T 存零值且键保留），
-        // 本解码器承担 config 解码，故按 yaml.v3 语义放行 null（批 155/#84）。
-        if (vName == "Any" || vName == "std.core.Any") {
-            let typed = (inst as HashMap<String, Any>).getOrThrow()
-            for ((k, v) in src) {
-                typed.add(k, v)
-            }
-        } else {
-            let vTi = cti.getInstanceFunction("[]", [TypeInfo.of<String>()]).returnType
-            let addFn = cti.getInstanceFunction("add", [TypeInfo.of<String>(), vTi])
-            for ((k, v) in src) {
-                let fieldName = "${name}[${k}]"
-                if (v is JsonNull) {
-                    addFn.apply(inst, [k, zeroValue(vTi)])
-                    continue
-                }
-                try {
-                    let dv = decodeValue(fieldName, v, vTi)
-                    if (!(dv is SkipValue)) {
-                        addFn.apply(inst, [k, dv])
-                    }
-                } catch (e: Exception) {
-                    errors.add(e.message)
-                }
-            }
-        }
-        if (errors.size > 0) {
-            throw IllegalArgumentException(joinAll(errors, ","))
-        }
-        return inst
-    }
-
-    private func decodeClassValue(name: String, data: Any, cti: ClassTypeInfo): Any {
-        let textFns = cti.getInstanceFunctions("UnmarshalText")
-        // UnmarshalText 钩子仅在数据为字符串时生效：LC.Tunnel 等双形态类型
-        // 字符串短格式走钩子，map 形态继续走结构化解码
-        if (textFns.size > 0 && data is String) {
-            let str = (data as String).getOrThrow()
-            let inst = cti.construct(Array<Any>())
-            try {
-                let fn = cti.getInstanceFunction("UnmarshalText", [TypeInfo.of<String>()])
-                fn.apply(inst, [str])
-            } catch (e: Exception) {
-                throw IllegalArgumentException("cannot parse '${name}' as ${cti.name}: ${e.message}")
-            }
-            return inst
-        }
-        if (IsAnyMap(data)) {
-            let inst = cti.construct(Array<Any>())
-            decodeStructFromMap(name, toHashMap(data), cti, inst)
-            return inst
-        }
-        throw IllegalArgumentException("'${name}' expected a map, got '${kindName(data)}'")
-    }
-
-    // 将任意受支持 map 形态（HashMap/OrderedMap）规范为 HashMap（OrderedMap 丢失顺序，
-    // 仅用于无需保序的结构化解码路径）
-    private func toHashMap(data: Any): HashMap<String, Any> {
-        if (data is HashMap<String, Any>) {
-            return (data as HashMap<String, Any>).getOrThrow()
-        }
-        if (data is OrderedMap<String, Any>) {
-            let out = HashMap<String, Any>()
-            for ((k, v) in AnyMapPairs(data)) {
-                out.add(k, v)
-            }
-            return out
-        }
-        throw IllegalArgumentException("expected a map, got '${kindName(data)}'")
-    }
-
-    private func decodeStructFromMap(name: String, data: HashMap<String, Any>,
-            targetCti: ClassTypeInfo, inst: Any): Unit {
-        let plan = fieldPlanOf(targetCti)
-        let errors = ArrayList<String>()
-        for (m in plan.preErrors) {
-            errors.add(m)
-        }
-        let keyIndex = HashMap<String, String>()
-        var keyIndexBuilt = false
-        let targetUnused = ArrayList<String>()
-        // 未匹配键清单只有 remain 字段会用；没有 remain 时不再建表、不再逐个线性删。
-        let wantRemain = plan.remainList.size > 0
-        let dataKeysUnused = ArrayList<String>()
-        if (wantRemain) {
-            for ((k0, _) in data) {
-                dataKeysUnused.add(k0)
-            }
-        }
-        for (f in plan.entries) {
-            let fieldName = f.fieldName
-            if (f.dash) {
-                continue
-            }
-            var found = ""
-            var replacedField = fieldName
-            if (data.contains(fieldName)) {
-                found = fieldName
-            } else {
-                replacedField = option.KeyReplacer.replace(fieldName)
-                if (!keyIndexBuilt) {
-                    buildKeyIndex(keyIndex, data, option.KeyReplacer)
-                    keyIndexBuilt = true
-                }
-                let hit = keyIndex.get(foldKey(replacedField))
-                if (hit.isNone()) {
-                    if (!f.omitempty) {
-                        targetUnused.add(replacedField)
-                    }
-                    continue
-                }
-                found = hit.getOrThrow()
-            }
-            if (wantRemain) {
-                var idx: Int64 = 0
-                while (idx < dataKeysUnused.size) {
-                    if (dataKeysUnused.get(idx) == found) {
-                        dataKeysUnused.remove(at: idx)
-                        break
-                    }
-                    idx += 1
-                }
-            }
-            let childName = if (name == "") {
-                fieldName
-            } else {
-                "${name}.${fieldName}"
-            }
-            let rawVal = (data.get(found)).getOrThrow()
-            try {
-                let v = decodeValue(childName, rawVal, f.vi.typeInfo)
-                if (!(v is SkipValue)) {
-                    f.vi.setValue(ownerOf(inst, f.chain), v)
-                }
-            } catch (e: Exception) {
-                errors.add(e.message)
-            }
-        }
-        if (wantRemain && dataKeysUnused.size > 0) {
-            let rv = plan.remainList.get(0).getOrThrow()
-            let remainMap = HashMap<String, Any>()
-            for (k in dataKeysUnused) {
-                remainMap.add(k, (data.get(k)).getOrThrow())
-            }
-            try {
-                let v = decodeValue(name, remainMap, rv.vi.typeInfo)
-                if (!(v is SkipValue)) {
-                    rv.vi.setValue(ownerOf(inst, rv.chain), v)
-                }
-            } catch (e: Exception) {
-                errors.add(e.message)
-            }
-        }
-        if (targetUnused.size > 0 && !option.JSONMode) {
-            errors.add("'${name}' has unset fields: ${sortedJoin(targetUnused, ", ")}")
-        }
-        if (errors.size > 0) {
-            throw IllegalArgumentException(joinAll(errors, ","))
-        }
-    }
-
 }
 
 private func kindName(data: Any): String {
@@ -894,105 +936,6 @@ private func kindName(data: Any): String {
         return "nil"
     }
     return "unknown"
-}
-
-
-private func zeroValue(ti: TypeInfo): Any {
-    let qn = ti.qualifiedName
-    if (qn == "String") {
-        return ""
-    }
-    if (qn == "Bool") {
-        return false
-    }
-    if (qn == "Int64") {
-        return Int64(0)
-    }
-    if (qn == "Int32") {
-        return Int32(0)
-    }
-    if (qn == "Int16") {
-        return Int16(0)
-    }
-    if (qn == "Int8") {
-        return Int8(0)
-    }
-    if (qn == "UInt64") {
-        return UInt64(0)
-    }
-    if (qn == "UInt32") {
-        return UInt32(0)
-    }
-    if (qn == "UInt16") {
-        return UInt16(0)
-    }
-    if (qn == "UInt8") {
-        return UInt8(0)
-    }
-    if (qn == "Float64") {
-        return 0.0
-    }
-    if (qn == "Float32") {
-        return Float32(0.0)
-    }
-    let ctiOpt = ti as ClassTypeInfo
-    if (ctiOpt.isNone()) {
-        throw IllegalArgumentException("cannot make zero value of ${qn}")
-    }
-    return ctiOpt.getOrThrow().construct(Array<Any>())
-}
-
-private func innerOf(qn: String): String {
-    let posOpt = qn.indexOf("<")
-    if (posOpt.isNone()) {
-        return ""
-    }
-    let start = posOpt.getOrThrow() + 1
-    let b = qn.toArray()
-    if (start >= b.size) {
-        return ""
-    }
-    return String.fromUtf8(b[start..(b.size - 1)])
-}
-
-private func splitMapInner(inner: String): (String, String) {
-    let r = inner.toRuneArray()
-    var depth: Int64 = 0
-    var i: Int64 = 0
-    var cut: Int64 = -1
-    while (i < r.size) {
-        if (r[i] == r'<') {
-            depth += 1
-        } else if (r[i] == r'>') {
-            depth -= 1
-        } else if (r[i] == r',' && depth == 0) {
-            cut = i
-            break
-        }
-        i += 1
-    }
-    if (cut < 0) {
-        return ("", "")
-    }
-    let b = inner.toArray()
-    return (String.fromUtf8(b[0..cut]), String.fromUtf8(b[(cut + 1)..b.size]))
-}
-
-private func trimSpaces(s: String): String {
-    let r = s.toRuneArray()
-    var a: Int64 = 0
-    var z: Int64 = r.size
-    while (a < z && r[a] == r' ') {
-        a += 1
-    }
-    while (z > a && r[z - 1] == r' ') {
-        z -= 1
-    }
-    if (a == 0 && z == r.size) {
-        return s
-    }
-    let b = s.toArray()
-    return String.fromUtf8(b[a..z])
 }
 
 private func joinAll(lst: ArrayList<String>, sep: String): String {

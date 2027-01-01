@@ -12,6 +12,7 @@
 #   OUT_SO                default: $DEPS_LIB_DIR/libmutsumi.so
 #   BUILD_ROOT            default: mktemp dir (removed on exit)
 #   MUTSUMI_STD_MODE      default: dy-std (or static-std)
+#   MUTSUMI_DISABLE_REFLECT  default: 0 (set to 1 to pass --disable-reflection)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,6 +27,11 @@ DEPS_LIB_DIR="${DEPS_LIB_DIR:?Set DEPS_LIB_DIR to the dir containing slim libssl
 OUT_SO="${OUT_SO:-$DEPS_LIB_DIR/libmutsumi.so}"
 BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-android-build.XXXXXX")}"
 MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
+MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-0}"
+MUTSUMI_REFLECT_FLAGS=""
+if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
+    MUTSUMI_REFLECT_FLAGS="--disable-reflection"
+fi
 
 TARGET_TRIPLE="aarch64-linux-android${ANDROID_API}"
 NDK_LLVM="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
@@ -86,9 +92,50 @@ mutsumi_contract = { path = "../modules/mutsumi/contract" }
 mutsumi_log = { path = "../modules/mutsumi/log" }
 
 [target.${TARGET_TRIPLE}]
-compile-option = "-O2 --${MUTSUMI_STD_MODE} --lto=thin -s --sysroot=${NDK_SYSROOT} -B ${NDK_BIN}"
+compile-option = "-O2 --${MUTSUMI_STD_MODE} --lto=thin ${MUTSUMI_REFLECT_FLAGS:+$MUTSUMI_REFLECT_FLAGS }-s --sysroot=${NDK_SYSROOT} -B ${NDK_BIN}"
 link-option = "-L${DEPS_LIB_DIR} -lquictlsbridge -lssl -lcrypto -ldl -lm -z max-page-size=16384 -Bsymbolic --gc-sections"
 EOF
+
+if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
+    python3 - "$BUILD_ROOT/src/modules" "$TARGET_TRIPLE" <<'PY'
+import glob
+import os
+import sys
+
+modules_root, triple = sys.argv[1], sys.argv[2]
+target_header = f"[target.{triple}]"
+for path in glob.glob(os.path.join(modules_root, "**", "cjpm.toml"), recursive=True):
+    lines = open(path).read().splitlines()
+    out = []
+    in_target = False
+    found_target = False
+    found_co = False
+
+    for line in lines:
+        if line.startswith("["):
+            if in_target and not found_co:
+                out.append('compile-option = "--disable-reflection"')
+            in_target = False
+            found_co = False
+            if line == target_header:
+                in_target = True
+                found_target = True
+        if in_target and line.startswith("compile-option") and not line.startswith("#"):
+            found_co = True
+            if "--disable-reflection" not in line:
+                line = line.rstrip('"') + ' --disable-reflection"'
+        out.append(line)
+    if in_target and not found_co:
+        out.append('compile-option = "--disable-reflection"')
+    if not found_target:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(target_header)
+        out.append('compile-option = "--disable-reflection"')
+    with open(path, "w") as f:
+        f.write("\n".join(out) + "\n")
+PY
+fi
 
 cat > "$BUILD_ROOT/src/mutsumi_so/src/mutsumi_so.cj" << 'EOF'
 package mutsumi_so
@@ -136,6 +183,7 @@ DT_NEEDED="$("$READELF" -dW "$SO_PATH" | sed -n 's/.*Shared library: \[\(.*\)\]/
 OPENSSL_NEEDED_SSL="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libssl\.so$' || true)"
 OPENSSL_NEEDED_CRYPTO="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcrypto\.so$' || true)"
 OPENSSL_OTHER_NEEDED="$(printf '%s\n' "$DT_NEEDED" | awk '/^lib(ssl|crypto)/ && !/^lib(ssl|crypto)\.so$/ {n++} END {print n+0}')"
+REFLECT_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-reflect\.so' || true)"
 
 echo "NON_16K_LOAD=$NON_16K_LOAD"
 echo "MUTSUMI_CJ_COUNT=$MUTSUMI_CJ_COUNT"
@@ -143,10 +191,15 @@ echo "OPENSSL_LEAK_COUNT=$OPENSSL_LEAK_COUNT"
 echo "OPENSSL_NEEDED_SSL=$OPENSSL_NEEDED_SSL"
 echo "OPENSSL_NEEDED_CRYPTO=$OPENSSL_NEEDED_CRYPTO"
 echo "OPENSSL_OTHER_NEEDED=$OPENSSL_OTHER_NEEDED"
+echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
 
 if [ "$NON_16K_LOAD" -ne 0 ] || [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$OPENSSL_LEAK_COUNT" -ne 0 ] \
     || [ "$OPENSSL_NEEDED_SSL" -ne 1 ] || [ "$OPENSSL_NEEDED_CRYPTO" -ne 1 ] || [ "$OPENSSL_OTHER_NEEDED" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2
+    exit 1
+fi
+if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ] && [ "$REFLECT_NEEDED_COUNT" -ne 0 ]; then
+    echo "ERROR: --disable-reflection still has $REFLECT_NEEDED_COUNT libcangjie-std-reflect DT_NEEDED" >&2
     exit 1
 fi
 

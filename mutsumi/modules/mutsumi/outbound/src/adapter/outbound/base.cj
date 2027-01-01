@@ -248,8 +248,8 @@ public class BasicOption {
     public var Interface: String = ""
     @Tag["routing-mark,omitempty"]
     public var RoutingMark: Int64 = 0
-    // ip-version：枚举字段以 String 承载（rawconfig 先例：std.reflect 无法为
-    // enum 字段生成 TypeInfo，解析延迟到 New* 构造期经 constant.ParseDNSPrefer）。
+    // ip-version：枚举字段以 String 承载（rawconfig 先例：配置阶段统一按字符串承载，
+    // 解析延迟到 New* 构造期经 constant.ParseDNSPrefer）。
     @Tag["ip-version,omitempty"]
     public var IPVersion: String = ""
     @Tag["dialer-proxy,omitempty"]

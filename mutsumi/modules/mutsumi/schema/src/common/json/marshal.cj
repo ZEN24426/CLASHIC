@@ -1,21 +1,31 @@
 package mutsumi_schema.common.json
 
-// Marshal：对齐 Go encoding/json 的序列化语义。
-// - 类字段用 @Tag("name,omitempty") 标注（与 structure 解码共用同一注解）
+// Marshal：对齐 Go encoding/json 的序列化语义（零运行时反射实现）。
+// - 自定义类型实现 JsonSerializable（WriteJson 按字段声明顺序显式写出）
+// - OptVal<T> 等可选包装实现 OptionalJsonValue（未 set 输出 null）
 // - 浮点输出 Go 最短往返表示（'f' / 'e' 规则同 Go json：abs<1e-6 或 >=1e21 用指数）
 // - 默认 HTML 转义（<、>、& → \u003c 等），MarshalNoEscapeHTML 关闭
-// - MarshalJSON(): String 协议：类可实现该方法自定义输出（对应 Go json.Marshaler）
 // - HashMap key 排序输出（对齐 Go json.Marshal 的 map 行为）
 
 import std.collection.ArrayList
-import std.core.Collection
 import std.collection.HashMap
 import std.collection.HashSet
 import std.convert.*
-import std.reflect.{TypeInfo, ClassTypeInfo}
 import std.sort.sort
 
 import std.core.StringBuilder
+
+// JsonSerializable：显式 JSON 序列化接口。实现方须按 Go 目标结构体字段声明序
+// 依次写出键值；escapeHTML 透传给 WriteEscapedString / EncodeKey。
+public interface JsonSerializable {
+    func WriteJson(sb: StringBuilder, escapeHTML: Bool): Unit
+}
+
+// OptionalJsonValue：可选包装（如 structure.OptVal<T>）与 json 包解耦的桥接接口。
+// 未赋值返回 None（编码为 null），已赋值返回 Some(内部值)。
+public interface OptionalJsonValue {
+    func OptionalJsonItem(): Option<Any>
+}
 
 public func Marshal(v: Any): String {
     let sb = StringBuilder()
@@ -29,11 +39,86 @@ public func MarshalNoEscapeHTML(v: Any): String {
     return sb.toString()
 }
 
-// ===== 动态值序列化（Parse 产出的动态树 + 任意类实例） =====
+// MarshalList / MarshalMap：显式泛型容器入口，避免动态 Any 逐元素类型分派。
+public func MarshalList<T>(arr: ArrayList<T>, escapeHTML!: Bool = true): String {
+    let sb = StringBuilder()
+    marshalGenericList(arr, sb, escapeHTML)
+    return sb.toString()
+}
+
+public func MarshalMap<V>(m: HashMap<String, V>, escapeHTML!: Bool = true): String {
+    let sb = StringBuilder()
+    marshalGenericMap(m, sb, escapeHTML)
+    return sb.toString()
+}
+
+// WriteEscapedString：供显式 WriteJson 实现写字符串值（含引号与 HTML 转义口径）。
+public func WriteEscapedString(sb: StringBuilder, s: String, escapeHTML: Bool): Unit {
+    encodeString(sb, s, escapeHTML)
+}
+
+// WriteJSONKey：与 map 序列化一致的键名输出（默认 HTML 转义）。
+public func WriteJSONKey(sb: StringBuilder, k: String): Unit {
+    encodeString(sb, k, true)
+}
+
+// IsJSONEmpty：对齐 omitempty 的空值判定（供显式 WriteJson 判断可选字段是否省略）。
+public func IsJSONEmpty(v: Any): Bool {
+    if (let Some(s) <- (v as String)) {
+        return s == ""
+    }
+    if (let Some(b) <- (v as Bool)) {
+        return !b
+    }
+    if (let Some(n) <- (v as Int64)) {
+        return n == 0
+    }
+    if (let Some(n) <- (v as Int32)) {
+        return n == Int32(0)
+    }
+    if (let Some(n) <- (v as Int16)) {
+        return n == Int16(0)
+    }
+    if (let Some(n) <- (v as Int8)) {
+        return n == Int8(0)
+    }
+    if (let Some(n) <- (v as UInt64)) {
+        return n == UInt64(0)
+    }
+    if (let Some(n) <- (v as UInt32)) {
+        return n == UInt32(0)
+    }
+    if (let Some(n) <- (v as UInt16)) {
+        return n == UInt16(0)
+    }
+    if (let Some(n) <- (v as UInt8)) {
+        return n == UInt8(0)
+    }
+    if (let Some(f) <- (v as Float64)) {
+        return f == 0.0
+    }
+    if (let Some(f) <- (v as Float32)) {
+        return f == Float32(0.0)
+    }
+    if (v is JsonNull) {
+        return true
+    }
+    if (let Some(arr) <- (v as ArrayList<Any>)) {
+        return arr.size == 0
+    }
+    if (let Some(arr) <- (v as ArrayList<String>)) {
+        return arr.size == 0
+    }
+    if (let Some(o) <- (v as OptionalJsonValue)) {
+        return o.OptionalJsonItem().isNone()
+    }
+    return false
+}
+
+// ===== 动态值序列化（Parse 产出的动态树 + 显式接口/具体集合） =====
 
 func marshalValue(v: Any, sb: StringBuilder, esc: Bool): Unit {
-    // 单一 checked-cast（旧写法 is + as 每值查两次）+ 按实际负载频次排序：
-    // 这些 API 响应里 String / Int64 / Bool / map / list 占绝大多数，原先 String 排在第 13 位。
+    // 按实际负载频次排序：String / Int64 / Bool / map / list 占绝大多数。
     if (let Some(x) <- (v as String)) {
         encodeString(sb, x, esc)
         return
@@ -51,24 +136,11 @@ func marshalValue(v: Any, sb: StringBuilder, esc: Bool): Unit {
         return
     }
     if (let Some(m) <- (v as HashMap<String, Any>)) {
-        sb.append("{")
-        if (m.size > 0) {
-            marshalPairs(sortedAnyPairs(m), sb, esc)
-        }
-        sb.append("}")
+        marshalGenericMap(m, sb, esc)
         return
     }
     if (let Some(arr) <- (v as ArrayList<Any>)) {
-        sb.append("[")
-        var i: Int64 = 0
-        while (i < arr.size) {
-            if (i > 0) {
-                sb.append(",")
-            }
-            marshalValue((arr.get(i)).getOrThrow(), sb, esc)
-            i += 1
-        }
-        sb.append("]")
+        marshalGenericList(arr, sb, esc)
         return
     }
     if (let Some(x) <- (v as RawJson)) {
@@ -115,8 +187,19 @@ func marshalValue(v: Any, sb: StringBuilder, esc: Bool): Unit {
         sb.append(formatFloatJSON32(x))
         return
     }
-    // 具体元素类型集合快路：泛型实参不同则 is 不命中上面的 canonical 分支，
-    // 若直接落到下方 marshalTyped 要付 ~13us/次的反射建表/取值开销（GET /configs 实测占 marshal 7 成）。
+    // 显式接口与可选包装（替代类字段遍历与 OptVal 类型名判断）
+    if (let Some(j) <- (v as JsonSerializable)) {
+        j.WriteJson(sb, esc)
+        return
+    }
+    if (let Some(o) <- (v as OptionalJsonValue)) {
+        match (o.OptionalJsonItem()) {
+            case Some(iv) => marshalValue(iv, sb, esc)
+            case None => sb.append("null")
+        }
+        return
+    }
+    // 具体元素类型集合快路：泛型实参不同则 is 不命中上面的 canonical 分支
     if (v is ArrayList<String>) {
         marshalRawList((v as ArrayList<String>).getOrThrow(), sb, esc)
         return
@@ -145,46 +228,91 @@ func marshalValue(v: Any, sb: StringBuilder, esc: Bool): Unit {
         marshalBoolList((v as ArrayList<Bool>).getOrThrow(), sb)
         return
     }
+    if (v is ArrayList<HashMap<String, Any>>) {
+        marshalGenericList((v as ArrayList<HashMap<String, Any>>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is ArrayList<HashMap<String, String>>) {
+        marshalGenericList((v as ArrayList<HashMap<String, String>>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is ArrayList<RawJson>) {
+        marshalGenericList((v as ArrayList<RawJson>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is ArrayList<Float64>) {
+        marshalGenericList((v as ArrayList<Float64>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is ArrayList<Float32>) {
+        marshalGenericList((v as ArrayList<Float32>).getOrThrow(), sb, esc)
+        return
+    }
+    if (let Some(arr) <- (v as Array<String>)) {
+        sb.append("[")
+        var i: Int64 = 0
+        while (i < arr.size) {
+            if (i > 0) {
+                sb.append(",")
+            }
+            encodeString(sb, arr[i], esc)
+            i += 1
+        }
+        sb.append("]")
+        return
+    }
     if (v is HashMap<String, String>) {
-        marshalRawMap((v as HashMap<String, String>).getOrThrow(), sb, esc)
+        marshalGenericMap((v as HashMap<String, String>).getOrThrow(), sb, esc)
         return
     }
     if (v is HashMap<String, RawJson>) {
-        marshalRawMap((v as HashMap<String, RawJson>).getOrThrow(), sb, esc)
+        marshalGenericMap((v as HashMap<String, RawJson>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, UInt16>) {
+        marshalGenericMap((v as HashMap<String, UInt16>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, Int64>) {
+        marshalGenericMap((v as HashMap<String, Int64>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, UInt64>) {
+        marshalGenericMap((v as HashMap<String, UInt64>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, UInt32>) {
+        marshalGenericMap((v as HashMap<String, UInt32>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, Bool>) {
+        marshalGenericMap((v as HashMap<String, Bool>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, Float64>) {
+        marshalGenericMap((v as HashMap<String, Float64>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, HashMap<String, Any>>) {
+        marshalGenericMap((v as HashMap<String, HashMap<String, Any>>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, ArrayList<String>>) {
+        marshalGenericMap((v as HashMap<String, ArrayList<String>>).getOrThrow(), sb, esc)
+        return
+    }
+    if (v is HashMap<String, ArrayList<Any>>) {
+        marshalGenericMap((v as HashMap<String, ArrayList<Any>>).getOrThrow(), sb, esc)
         return
     }
     if (v is HashSet<String>) {
         marshalRawSet((v as HashSet<String>).getOrThrow(), sb, esc)
         return
     }
-    // typed 集合兜底：is 检查对泛型实参严格（ArrayList<String> is ArrayList<Any> == false），
-    // 未命中上方 canonical 分支的 typed 列表/映射按运行时类型走 marshalTyped 通用集合路径
-    // （对齐 Go json.Marshal([]string{...}) 语义，此前会误落类反射分支输出 "{}"）
-    let ti = TypeInfo.of(v)
-    let qnDyn = ti.qualifiedName
-    if (qnDyn.startsWith("std.collection.ArrayList<") || qnDyn.startsWith("std.collection.HashSet<") ||
-            qnDyn.startsWith("std.collection.HashMap<")) {
-        marshalTyped(v, ti, sb, esc)
-        return
-    }
-    // 类实例：MarshalJSON 协议优先，否则反射序列化
-    let ctiOpt = ti as ClassTypeInfo
-    if (ctiOpt.isSome()) {
-        let cti = ctiOpt.getOrThrow()
-        if (cti.getInstanceFunctions("MarshalJSON").size > 0) {
-            let fn = cti.getInstanceFunction("MarshalJSON", Array<TypeInfo>())
-            sb.append((fn.apply(v, Array<Any>()) as String).getOrThrow())
-            return
-        }
-        sb.append("{")
-        marshalClassFields(cti, v, sb, esc, firstIn: true)
-        sb.append("}")
-        return
-    }
-    throw IllegalArgumentException("json: unsupported type: ${ti.qualifiedName}")
+    throw IllegalArgumentException("json: unsupported value")
 }
 
-// ===== 具体类型集合快路（输出与 marshalTyped 反射路径逐字节一致） =====
+// ===== 具体类型集合序列化 =====
 
 func marshalRawList(arr: ArrayList<String>, sb: StringBuilder, esc: Bool): Unit {
     sb.append("[")
@@ -242,7 +370,20 @@ func marshalBoolList(arr: ArrayList<Bool>, sb: StringBuilder): Unit {
     sb.append("]")
 }
 
-func marshalRawMap<V>(m: HashMap<String, V>, sb: StringBuilder, esc: Bool): Unit {
+func marshalGenericList<T>(arr: ArrayList<T>, sb: StringBuilder, esc: Bool): Unit {
+    sb.append("[")
+    var i: Int64 = 0
+    while (i < arr.size) {
+        if (i > 0) {
+            sb.append(",")
+        }
+        marshalValue(arr[i], sb, esc)
+        i += 1
+    }
+    sb.append("]")
+}
+
+func marshalGenericMap<V>(m: HashMap<String, V>, sb: StringBuilder, esc: Bool): Unit {
     sb.append("{")
     if (m.size > 0) {
         marshalPairs(sortedAnyPairs(m), sb, esc)
@@ -264,7 +405,6 @@ func jsonPairLess(a: (String, Any), b: (String, Any)): Ordering {
 }
 
 // sortedAnyPairs：单次遍历取 (key, value) 后排序。
-// 旧写法 m.keys() 填数组 + 每键 m.get() 二次哈希，实测 37 键 24.8us；此路 17.8us。
 func sortedAnyPairs<V>(m: HashMap<String, V>): Array<(String, Any)> {
     let items = ArrayList<(String, Any)>()
     for ((k, val) in m) {
@@ -287,308 +427,6 @@ func marshalPairs(items: Array<(String, Any)>, sb: StringBuilder, esc: Bool): Un
         marshalValue(val, sb, esc)
         i += 1
     }
-}
-
-// ===== 类字段序列化（@Tag 注解驱动） =====
-
-func marshalClassFields(cti: ClassTypeInfo, inst: Any, sb: StringBuilder, esc: Bool, firstIn!: Bool): Bool {
-    var first = firstIn
-    for (vi in cti.instanceVariables) {
-        var tagValue = ""
-        match (vi.findAnnotation<Tag>()) {
-            case Some(t) =>
-                tagValue = t.value
-            case None =>
-                ()
-        }
-        if (tagValue == "-") {
-            continue
-        }
-        let parts = if (tagValue == "") {
-            Array<String>(1, repeat: "")
-        } else {
-            tagValue.split(",")
-        }
-        var squash = false
-        var pi: Int64 = 1
-        while (pi < parts.size) {
-            if (parts[pi] == "squash") {
-                squash = true
-            }
-            pi += 1
-        }
-        if (squash) {
-            let subCtiOpt = vi.typeInfo as ClassTypeInfo
-            let subInst = vi.getValue(inst)
-            first = marshalClassFields(subCtiOpt.getOrThrow(), subInst, sb, esc, firstIn: first)
-            continue
-        }
-        var omitempty = false
-        var pj: Int64 = 1
-        while (pj < parts.size) {
-            if (parts[pj] == "omitempty") {
-                omitempty = true
-            }
-            pj += 1
-        }
-        let name = if (parts[0] == "") {
-            vi.name
-        } else {
-            parts[0]
-        }
-        let val = vi.getValue(inst)
-        if (omitempty && isEmptyValue(val, vi.typeInfo)) {
-            continue
-        }
-        if (!first) {
-            sb.append(",")
-        }
-        first = false
-        encodeString(sb, name, esc)
-        sb.append(":")
-        marshalTyped(val, vi.typeInfo, sb, esc)
-    }
-    return first
-}
-
-// ===== 按声明类型序列化（反射字段值） =====
-
-// 反射遍历 Collection<E> 的通用手段：
-// 迭代器实现类（ArrayListIterator/MapIterator 等）非 public，hasNext 反射不可达，
-// next() 返回 Option<E> 装在 Any 中无法通用解包（as Option<具体类型> 需编译期类型）。
-// 因此统一经 ArrayList<E>(elements: Collection<E>) 构造器转换（ArrayList/HashSet/HashMapKeys
-// 均实现 Collection），再以 size prop + [](Int64) 反射逐元素取裸值。
-func jsonCollectionToArrayList(v: Any, elemQn: String): Any {
-    let alCti = if (elemQn == "String") {
-        (TypeInfo.of<ArrayList<String>>() as ClassTypeInfo).getOrThrow()
-    } else {
-        (jsonTypeInfoByName("std.collection.ArrayList<${elemQn}>") as ClassTypeInfo).getOrThrow()
-    }
-    let colTi = if (elemQn == "String") {
-        TypeInfo.of<Collection<String>>()
-    } else {
-        jsonTypeInfoByName("std.core.Collection<${elemQn}>")
-    }
-    let ctor = alCti.getConstructor([colTi])
-    return ctor.apply([v])
-}
-
-func marshalTyped(v: Any, ti: TypeInfo, sb: StringBuilder, esc: Bool): Unit {
-    let qn = ti.qualifiedName
-    if (qn == "Bool") {
-        sb.append(if ((v as Bool).getOrThrow()) {
-            "true"
-        } else {
-            "false"
-        })
-        return
-    }
-    if (qn == "Int64") {
-        sb.append("${(v as Int64).getOrThrow()}")
-        return
-    }
-    if (qn == "Int32") {
-        sb.append("${(v as Int32).getOrThrow()}")
-        return
-    }
-    if (qn == "Int16") {
-        sb.append("${(v as Int16).getOrThrow()}")
-        return
-    }
-    if (qn == "Int8") {
-        sb.append("${(v as Int8).getOrThrow()}")
-        return
-    }
-    if (qn == "UInt64") {
-        sb.append("${(v as UInt64).getOrThrow()}")
-        return
-    }
-    if (qn == "UInt32") {
-        sb.append("${(v as UInt32).getOrThrow()}")
-        return
-    }
-    if (qn == "UInt16") {
-        sb.append("${(v as UInt16).getOrThrow()}")
-        return
-    }
-    if (qn == "UInt8") {
-        sb.append("${(v as UInt8).getOrThrow()}")
-        return
-    }
-    if (qn == "Float64") {
-        sb.append(formatFloatJSON((v as Float64).getOrThrow()))
-        return
-    }
-    if (qn == "Float32") {
-        sb.append(formatFloatJSON32((v as Float32).getOrThrow()))
-        return
-    }
-    if (qn == "String") {
-        encodeString(sb, (v as String).getOrThrow(), esc)
-        return
-    }
-    if (qn == "Any" || qn == "std.core.Any") {
-        marshalValue(v, sb, esc)
-        return
-    }
-    if (qn == "mutsumi_schema.common.json.JsonNull") {
-        sb.append("null")
-        return
-    }
-    if (qn == "mutsumi_schema.common.json.RawJson") {
-        sb.append((v as RawJson).getOrThrow().raw)
-        return
-    }
-    if (qn.startsWith("std.collection.ArrayList<") || qn.startsWith("std.collection.HashSet<")) {
-        let elemQn = trimJsonSpaces(jsonInnerOf(qn))
-        // 反射限制：迭代器实例（非 public 类）上 hasNext/next 需解包 Option<E> 且无法通用解包；
-        // HashSet 经 ArrayList<E>(Collection<E>) 构造器转换，ArrayList 直接走 size prop + []。
-        let al = if (qn.startsWith("std.collection.ArrayList<")) {
-            v
-        } else {
-            jsonCollectionToArrayList(v, elemQn)
-        }
-        let alCti = ClassTypeInfo.of(al)
-        let size = (alCti.getInstanceProperty("size").getValue(al) as Int64).getOrThrow()
-        let idxFn = alCti.getInstanceFunction("[]", [TypeInfo.of<Int64>()])
-        let elemTi = idxFn.returnType
-        sb.append("[")
-        var i: Int64 = 0
-        while (i < size) {
-            if (i > 0) {
-                sb.append(",")
-            }
-            marshalTyped(idxFn.apply(al, [i]), elemTi, sb, esc)
-            i += 1
-        }
-        sb.append("]")
-        return
-    }
-    if (qn.startsWith("std.collection.HashMap<")) {
-        let inner = trimJsonSpaces(jsonInnerOf(qn))
-        let (kq, _) = jsonSplitMapInner(inner)
-        let keyQn = trimJsonSpaces(kq)
-        if (keyQn != "String") {
-            throw IllegalArgumentException("json: map key must be String, got ${keyQn}")
-        }
-        let cti = ClassTypeInfo.of(v)
-        let valTi = cti.getInstanceFunction("[]", [TypeInfo.of<String>()]).returnType
-        let keysFn = cti.getInstanceFunction("keys", Array<TypeInfo>())
-        let keysView = keysFn.apply(v, Array<Any>())
-        // HashMapKeys <: Collection<String>，同样经构造器转 ArrayList 后 size+[] 取键
-        let keysAl = jsonCollectionToArrayList(keysView, "String")
-        let kaCti = ClassTypeInfo.of(keysAl)
-        let kSize = (kaCti.getInstanceProperty("size").getValue(keysAl) as Int64).getOrThrow()
-        let kIdx = kaCti.getInstanceFunction("[]", [TypeInfo.of<Int64>()])
-        let keysList = ArrayList<String>()
-        var j: Int64 = 0
-        while (j < kSize) {
-            keysList.add((kIdx.apply(keysAl, [j]) as String).getOrThrow())
-            j += 1
-        }
-        let keys = keysList.toArray()
-        sort(keys)
-        let getFn = cti.getInstanceFunction("[]", [TypeInfo.of<String>()])
-        sb.append("{")
-        var i: Int64 = 0
-        while (i < keys.size) {
-            if (i > 0) {
-                sb.append(",")
-            }
-            encodeString(sb, keys[i], esc)
-            sb.append(":")
-            marshalTyped(getFn.apply(v, [keys[i]]), valTi, sb, esc)
-            i += 1
-        }
-        sb.append("}")
-        return
-    }
-    if (qn.startsWith("mutsumi_schema.common.structure.OptVal<")) {
-        let cti = ClassTypeInfo.of(v)
-        let isSetFn = cti.getInstanceFunction("isSet", Array<TypeInfo>())
-        if (!((isSetFn.apply(v, Array<Any>()) as Bool).getOrThrow())) {
-            sb.append("null")
-            return
-        }
-        let getFn = cti.getInstanceFunction("get", Array<TypeInfo>())
-        let innerTi = getFn.returnType
-        let inner = getFn.apply(v, Array<Any>())
-        marshalTyped(inner, innerTi, sb, esc)
-        return
-    }
-    let ctiOpt = ti as ClassTypeInfo
-    if (ctiOpt.isSome()) {
-        // MarshalJSON 协议
-        let cti = ctiOpt.getOrThrow()
-        let fns = cti.getInstanceFunctions("MarshalJSON")
-        if (fns.size > 0) {
-            let fn = cti.getInstanceFunction("MarshalJSON", Array<TypeInfo>())
-            sb.append((fn.apply(v, Array<Any>()) as String).getOrThrow())
-            return
-        }
-        sb.append("{")
-        marshalClassFields(cti, v, sb, esc, firstIn: true)
-        sb.append("}")
-        return
-    }
-    throw IllegalArgumentException("json: unsupported type: ${qn}")
-}
-
-// ===== omitempty 空值判定 =====
-
-func isEmptyValue(v: Any, ti: TypeInfo): Bool {
-    let qn = ti.qualifiedName
-    if (qn == "String") {
-        return (v as String).getOrThrow() == ""
-    }
-    if (qn == "Bool") {
-        return !((v as Bool).getOrThrow())
-    }
-    if (qn == "Int64") {
-        return (v as Int64).getOrThrow() == 0
-    }
-    if (qn == "Int32") {
-        return (v as Int32).getOrThrow() == Int32(0)
-    }
-    if (qn == "Int16") {
-        return (v as Int16).getOrThrow() == Int16(0)
-    }
-    if (qn == "Int8") {
-        return (v as Int8).getOrThrow() == Int8(0)
-    }
-    if (qn == "UInt64") {
-        return (v as UInt64).getOrThrow() == UInt64(0)
-    }
-    if (qn == "UInt32") {
-        return (v as UInt32).getOrThrow() == UInt32(0)
-    }
-    if (qn == "UInt16") {
-        return (v as UInt16).getOrThrow() == UInt16(0)
-    }
-    if (qn == "UInt8") {
-        return (v as UInt8).getOrThrow() == UInt8(0)
-    }
-    if (qn == "Float64") {
-        return (v as Float64).getOrThrow() == 0.0
-    }
-    if (qn == "Float32") {
-        return (v as Float32).getOrThrow() == Float32(0.0)
-    }
-    if (qn == "mutsumi_schema.common.json.JsonNull") {
-        return true
-    }
-    if (qn.startsWith("std.collection.ArrayList<") || qn.startsWith("std.collection.HashSet<") ||
-            qn.startsWith("std.collection.HashMap<")) {
-        let cti = ClassTypeInfo.of(v)
-        let sizeProp = cti.getInstanceProperty("size")
-        return ((sizeProp.getValue(v)) as Int64).getOrThrow() == 0
-    }
-    if (qn.startsWith("mutsumi_schema.common.structure.OptVal<")) {
-        let cti = ClassTypeInfo.of(v)
-        let isSetFn = cti.getInstanceFunction("isSet", Array<TypeInfo>())
-        return !((isSetFn.apply(v, Array<Any>()) as Bool).getOrThrow())
-    }
-    return false
 }
 
 // ===== 字符串转义（对齐 Go encoding/json） =====
@@ -807,108 +645,9 @@ func reformatGoJSON(g: String, v: Float64): String {
     return out
 }
 
-// ===== 小工具（structure.cj 私有版本的 json 侧副本，避免包循环依赖） =====
-
-func jsonTypeInfoByName(n: String): TypeInfo {
-    if (n == "Bool") {
-        return TypeInfo.of<Bool>()
-    }
-    if (n == "Int64") {
-        return TypeInfo.of<Int64>()
-    }
-    if (n == "Int32") {
-        return TypeInfo.of<Int32>()
-    }
-    if (n == "Int16") {
-        return TypeInfo.of<Int16>()
-    }
-    if (n == "Int8") {
-        return TypeInfo.of<Int8>()
-    }
-    if (n == "UInt64") {
-        return TypeInfo.of<UInt64>()
-    }
-    if (n == "UInt32") {
-        return TypeInfo.of<UInt32>()
-    }
-    if (n == "UInt16") {
-        return TypeInfo.of<UInt16>()
-    }
-    if (n == "UInt8") {
-        return TypeInfo.of<UInt8>()
-    }
-    if (n == "Float64") {
-        return TypeInfo.of<Float64>()
-    }
-    if (n == "Float32") {
-        return TypeInfo.of<Float32>()
-    }
-    if (n == "Rune") {
-        return TypeInfo.of<Rune>()
-    }
-    if (n == "String") {
-        return TypeInfo.of<String>()
-    }
-    return TypeInfo.get(n)
-}
-
-func jsonInnerOf(qn: String): String {
-    let posOpt = qn.indexOf("<")
-    if (posOpt.isNone()) {
-        return ""
-    }
-    let start = posOpt.getOrThrow() + 1
-    let b = qn.toArray()
-    if (start >= b.size) {
-        return ""
-    }
-    return String.fromUtf8(b[start..(b.size - 1)])
-}
-
-func jsonSplitMapInner(inner: String): (String, String) {
-    let r = inner.toRuneArray()
-    var depth: Int64 = 0
-    var i: Int64 = 0
-    var cut: Int64 = -1
-    while (i < r.size) {
-        if (r[i] == r'<') {
-            depth += 1
-        } else if (r[i] == r'>') {
-            depth -= 1
-        } else if (r[i] == r',' && depth == 0) {
-            cut = i
-            break
-        }
-        i += 1
-    }
-    if (cut < 0) {
-        return ("", "")
-    }
-    let b = inner.toArray()
-    return (String.fromUtf8(b[0..cut]), String.fromUtf8(b[(cut + 1)..b.size]))
-}
-
-func trimJsonSpaces(s: String): String {
-    let r = s.toRuneArray()
-    var a: Int64 = 0
-    var z: Int64 = r.size
-    while (a < z && r[a] == r' ') {
-        a += 1
-    }
-    while (z > a && r[z - 1] == r' ') {
-        z -= 1
-    }
-    if (a == 0 && z == r.size) {
-        return s
-    }
-    let b = s.toArray()
-    return String.fromUtf8(b[a..z])
-}
-
 // ===== 流式映射写出（控制面热路径） =====
 
 // EncodeKey：按 Marshal 写 map 键的方式转义输出（含引号，默认 HTML 转义）。
-// 手写 "{"k":v}" 的拼装必须走这里，否则 < > & 的键会与 Marshal 输出不一致。
 public func EncodeKey(sb: StringBuilder, k: String): Unit {
     encodeString(sb, k, true)
 }
