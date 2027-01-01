@@ -8,6 +8,9 @@ package mortis_ctl.hub.executor
 //    命令与参数序列与上游逐条同序，规则内容不变。
 // 2. 上游 -m mark --mark 用 %#x（0x86e），此处用十进制（2158）；iptables 两者解析同值。
 
+// cjc --scan-dependency 只认标注在 import 语句本身的 @When：若把裸 import 留在文件头、
+// 仅给函数加 @When，交叉编译会报 unused import 告警且仍链入 libcangjie-std-process.so。
+@When[env != "ohos" && env != "android"]
 import std.process.*
 import mutsumi_base.common.netip
 import mutsumi_core.component.dialer
@@ -29,6 +32,7 @@ var netfilterAllowed = true
 // 宿主/测试可注入记录器或空实现——注入生效后本文件不再触碰任何真实进程执行。
 var netCmdRunner: (Array<String>) -> (Bool, String) = defaultNetCmdRunner
 
+@When[env != "ohos" && env != "android"]
 func defaultNetCmdRunner(args: Array<String>): (Bool, String) {
     try {
         let (code, _, errOut) = executeWithOutput(args[0], args[1..args.size])
@@ -36,6 +40,12 @@ func defaultNetCmdRunner(args: Array<String>): (Bool, String) {
     } catch (e: Exception) {
         (false, e.message)
     }
+}
+
+@When[env == "ohos" || env == "android"]
+func defaultNetCmdRunner(args: Array<String>): (Bool, String) {
+    let cmd = if (args.size > 0) { args[0] } else { "<empty>" }
+    (false, "external command '${cmd}' is unsupported on OHOS/Android mobile targets")
 }
 
 // SetNetCmdRunner 注入命令执行实现（P1 平台隔离点）。

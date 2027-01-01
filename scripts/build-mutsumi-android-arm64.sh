@@ -12,7 +12,9 @@
 #   OUT_SO                default: $DEPS_LIB_DIR/libmutsumi.so
 #   BUILD_ROOT            default: mktemp dir (removed on exit)
 #   MUTSUMI_STD_MODE      default: dy-std (or static-std)
-#   MUTSUMI_DISABLE_REFLECT  default: 0 (set to 1 to pass --disable-reflection)
+#   MUTSUMI_LINK_FLAGS    default: -z max-page-size=16384 -Bsymbolic --gc-sections
+#   MUTSUMI_VERSION_SCRIPT  default: $SCRIPT_DIR/mutsumi-embed.map (set empty to disable --version-script)
+#   MUTSUMI_DISABLE_REFLECT  default: 1 (set to 0 to omit --disable-reflection)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +29,13 @@ DEPS_LIB_DIR="${DEPS_LIB_DIR:?Set DEPS_LIB_DIR to the dir containing slim libssl
 OUT_SO="${OUT_SO:-$DEPS_LIB_DIR/libmutsumi.so}"
 BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-android-build.XXXXXX")}"
 MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
-MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-0}"
+MUTSUMI_LINK_FLAGS="${MUTSUMI_LINK_FLAGS:--z max-page-size=16384 -Bsymbolic --gc-sections}"
+MUTSUMI_VERSION_SCRIPT="${MUTSUMI_VERSION_SCRIPT-$SCRIPT_DIR/mutsumi-embed.map}"
+if [ -n "$MUTSUMI_VERSION_SCRIPT" ]; then
+    [ -f "$MUTSUMI_VERSION_SCRIPT" ] || { echo "ERROR: missing version script: $MUTSUMI_VERSION_SCRIPT" >&2; exit 1; }
+    MUTSUMI_LINK_FLAGS="$MUTSUMI_LINK_FLAGS --version-script=$MUTSUMI_VERSION_SCRIPT"
+fi
+MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-1}"
 MUTSUMI_REFLECT_FLAGS=""
 if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
     MUTSUMI_REFLECT_FLAGS="--disable-reflection"
@@ -93,7 +101,7 @@ mutsumi_log = { path = "../modules/mutsumi/log" }
 
 [target.${TARGET_TRIPLE}]
 compile-option = "-O2 --${MUTSUMI_STD_MODE} --lto=thin ${MUTSUMI_REFLECT_FLAGS:+$MUTSUMI_REFLECT_FLAGS }-s --sysroot=${NDK_SYSROOT} -B ${NDK_BIN}"
-link-option = "-L${DEPS_LIB_DIR} -lquictlsbridge -lssl -lcrypto -ldl -lm -z max-page-size=16384 -Bsymbolic --gc-sections"
+link-option = "-L${DEPS_LIB_DIR} -lquictlsbridge -lssl -lcrypto -ldl -lm $MUTSUMI_LINK_FLAGS"
 EOF
 
 if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
@@ -184,6 +192,7 @@ OPENSSL_NEEDED_SSL="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libssl\.so$' || tru
 OPENSSL_NEEDED_CRYPTO="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcrypto\.so$' || true)"
 OPENSSL_OTHER_NEEDED="$(printf '%s\n' "$DT_NEEDED" | awk '/^lib(ssl|crypto)/ && !/^lib(ssl|crypto)\.so$/ {n++} END {print n+0}')"
 REFLECT_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-reflect\.so' || true)"
+PROCESS_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-process\.so' || true)"
 
 echo "NON_16K_LOAD=$NON_16K_LOAD"
 echo "MUTSUMI_CJ_COUNT=$MUTSUMI_CJ_COUNT"
@@ -192,8 +201,10 @@ echo "OPENSSL_NEEDED_SSL=$OPENSSL_NEEDED_SSL"
 echo "OPENSSL_NEEDED_CRYPTO=$OPENSSL_NEEDED_CRYPTO"
 echo "OPENSSL_OTHER_NEEDED=$OPENSSL_OTHER_NEEDED"
 echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
+echo "PROCESS_NEEDED_COUNT=$PROCESS_NEEDED_COUNT"
 
 if [ "$NON_16K_LOAD" -ne 0 ] || [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$OPENSSL_LEAK_COUNT" -ne 0 ] \
+    || [ "$PROCESS_NEEDED_COUNT" -ne 0 ] \
     || [ "$OPENSSL_NEEDED_SSL" -ne 1 ] || [ "$OPENSSL_NEEDED_CRYPTO" -ne 1 ] || [ "$OPENSSL_OTHER_NEEDED" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2
     exit 1
