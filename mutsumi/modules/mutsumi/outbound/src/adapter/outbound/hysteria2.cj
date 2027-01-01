@@ -316,6 +316,37 @@ public class Hysteria2 <: Base {
         }
         super.Close()
     }
+
+    // ResetSession 切网时非销毁式重置底层 QUIC 会话：摘除并关闭持有旧 UDP socket 的
+    // 客户端（其 Close 幂等），下次 Dial 会在新网卡上新建连接；不永久关闭适配器。
+    public func ResetSession(): Unit {
+        var c: Option<hy.Hysteria2Client> = None
+        mu.lock()
+        try {
+            if (!closed) {
+                c = client
+                client = None
+            }
+        } finally {
+            mu.unlock()
+        }
+        if (let Some(h) <- c) {
+            try {
+                h.Close()
+            } catch (_: Exception) {
+                ()
+            }
+        }
+    }
+
+    public func IsClosed(): Bool {
+        mu.lock()
+        try {
+            return closed
+        } finally {
+            mu.unlock()
+        }
+    }
 }
 
 func parseHopInterval(text: String): Int64 {

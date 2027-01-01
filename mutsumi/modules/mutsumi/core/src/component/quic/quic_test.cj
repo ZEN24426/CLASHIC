@@ -9,7 +9,7 @@ import std.unittest.testmacro.*
 import mutsumi_base.common.crypto.AES
 import mutsumi_base.common.net.{NativeUdp, UDPAddr}
 import mutsumi_base.common.netip
-import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool, CopyArrayToRaw, CopyRawToArray}
+import mutsumi_base.common.pool.{RawSlab, TinySlabPool, SmallSlabPool, LargeSlabPool}
 
 func quicTestHexVal(c: Byte): Int64 {
     let v = Int64(c)

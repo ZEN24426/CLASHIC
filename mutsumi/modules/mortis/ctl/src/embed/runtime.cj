@@ -9,8 +9,51 @@ import mortis_ctl.hub.executor
 import mortis_ctl.hub.route
 import raana_pal as raana
 import mutsumi_contract.constant
+import mutsumi_core.component.iface
+import mutsumi_core.component.resolver
 import mutsumi_core.tunnel
+import mutsumi_core.tunnel.statistic
 import mutsumi_inbound.listener
+import mutsumi_outbound.adapter.outbound.{Hysteria2, Tuic}
+
+private let networkSwitchMux: Mutex = Mutex()
+
+// resetQuicOutboundProxies 对 tunnel 内代理及 provider 内代理的 HY2/TUIC 适配器执行幂等会话重置。
+func resetQuicOutboundProxies(): Unit {
+    let all = ArrayList<constant.Proxy>()
+    try {
+        for ((_, p) in tunnel.Proxies()) {
+            all.add(p)
+        }
+    } catch (_: Exception) {
+        ()
+    }
+    try {
+        for ((_, pv) in tunnel.Providers()) {
+            try {
+                for (sub in pv.Proxies()) {
+                    all.add(sub)
+                }
+            } catch (_: Exception) {
+                ()
+            }
+        }
+    } catch (_: Exception) {
+        ()
+    }
+    for (p in all) {
+        try {
+            let ad = p.Adapter()
+            if (let Some(h) <- (ad as Hysteria2)) {
+                h.ResetSession()
+            } else if (let Some(t) <- (ad as Tuic)) {
+                t.ResetSession()
+            }
+        } catch (_: Exception) {
+            ()
+        }
+    }
+}
 
 private let initOnceMux: Mutex = Mutex()
 private var embedPolicyApplied: Bool = false
@@ -303,13 +346,43 @@ public class EmbedSession {
         }
     }
 
+    // onNetworkChanged 切网处理：串行化并发回调，关闭失效代理连接、重置 QUIC/HY2/TUIC
+    // 会话持有的旧 UDP socket、清 DNS/接口缓存，最后推进 raana epoch 并通知监听。
+    // 全程不持 this.mu 调外部回调或 Close，遵守 C-46b 锁序，杜绝死锁与永久关闭适配器。
     public func onNetworkChanged(): Int32 {
-        let ep = raana.notifyNetworkChanged()
-        this.mu.lock()
-        this.lastError = ""
-        this.mu.unlock()
-        let _ = ep
-        return 0
+        networkSwitchMux.lock()
+        try {
+            try {
+                let _ = statistic.DefaultManager.CloseAll()
+            } catch (_: Exception) {
+                ()
+            }
+            resetQuicOutboundProxies()
+            try {
+                resolver.ClearCache()
+                resolver.ResetConnection()
+                if (let Some(r) <- resolver.ProxyServerHostResolver) {
+                    spawn { r.ClearCache() }
+                }
+                if (let Some(r) <- resolver.DirectHostResolver) {
+                    spawn { r.ClearCache() }
+                }
+            } catch (_: Exception) {
+                ()
+            }
+            try {
+                iface.FlushCache()
+            } catch (_: Exception) {
+                ()
+            }
+            let _ = raana.notifyNetworkChanged()
+            this.mu.lock()
+            this.lastError = ""
+            this.mu.unlock()
+            return 0
+        } finally {
+            networkSwitchMux.unlock()
+        }
     }
 
     public func statusJson(): String {

@@ -141,6 +141,24 @@ public class QuicServerListener {
     }
 
     public func Start(): Option<Exception> {
+        // 绑定 UDP 端口前先做服务端 TLS 预检：桥桩返回空句柄时直接返回错误，
+        // 不绑定 socket、不拉起 recv/tick 线程，避免客户端握手空等超时。
+        let probe = if (options.certPem.size > 0 && options.keyPem.size > 0) {
+            QuicTlsServer.FromPem(options.certPem, options.keyPem, options.alpn,
+                options.clientCaPem, options.requireClientCert)
+        } else {
+            QuicTlsServer(options.certFile, options.keyFile, options.alpn,
+                options.clientCaFile, options.requireClientCert)
+        }
+        try {
+            probe.RequireValid()
+        } catch (e: Exception) {
+            probe.Close()
+            running = false
+            return Some(e)
+        }
+        probe.Close()
+
         let (sOpt, sErr) = PosixUdp.Bind(bindAddr)
         if (sOpt.isNone()) {
             return sErr
@@ -328,7 +346,16 @@ public class QuicServerListener {
         var conn: Option<QuicServerConn> = byDcid.get(key)
         if (conn.isNone() && typeBits == 0) {
             let localCid = randomCid(8)
-            let c = QuicServerConn(this, options, from, localCid, CopyBytes(scid), CopyBytes(dcid))
+            let cNew: Option<QuicServerConn> = try {
+                Some(QuicServerConn(this, options, from, localCid, CopyBytes(scid), CopyBytes(dcid)))
+            } catch (_: Exception) {
+                None
+            }
+            if (cNew.isNone()) {
+                lock.unlock()
+                return
+            }
+            let c = cNew.getOrThrow()
             byDcid.add(hexKey(localCid), c)
             // 首个 Initial 的随机 DCID 也登记，兼容客户端在收到响应前重传 Initial。
             if (!byDcid.contains(key)) {

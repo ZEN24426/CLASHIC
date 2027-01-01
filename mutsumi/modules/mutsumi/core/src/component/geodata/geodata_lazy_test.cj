@@ -33,7 +33,7 @@ class LazyMockLoaderImpl <: LoaderImplementation {
         }
     }
 
-    public func LoadSiteByPath(filename: String, list: String): (Array<router.Domain>, Option<Exception>) {
+    public func LoadSiteByPath(_: String, _: String): (Array<router.Domain>, Option<Exception>) {
         siteCalls.fetchAdd(1)
         let (d, _) = currentData()
         let item = router.Domain()
@@ -42,11 +42,11 @@ class LazyMockLoaderImpl <: LoaderImplementation {
         return ([item], None)
     }
 
-    public func LoadSiteByBytes(geositeBytes: Array<UInt8>, list: String): (Array<router.Domain>, Option<Exception>) {
+    public func LoadSiteByBytes(_: Array<UInt8>, list: String): (Array<router.Domain>, Option<Exception>) {
         return LoadSiteByPath("", list)
     }
 
-    public func LoadIPByPath(filename: String, country: String): (Array<router.CIDR>, Option<Exception>) {
+    public func LoadIPByPath(_: String, _: String): (Array<router.CIDR>, Option<Exception>) {
         ipCalls.fetchAdd(1)
         let (_, oct) = currentData()
         let c = router.CIDR()
@@ -55,7 +55,7 @@ class LazyMockLoaderImpl <: LoaderImplementation {
         return ([c], None)
     }
 
-    public func LoadIPByBytes(geoipBytes: Array<UInt8>, country: String): (Array<router.CIDR>, Option<Exception>) {
+    public func LoadIPByBytes(_: Array<UInt8>, country: String): (Array<router.CIDR>, Option<Exception>) {
         return LoadIPByPath("", country)
     }
 }

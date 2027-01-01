@@ -9,10 +9,10 @@ import mutsumi_core.component.nat
 import mutsumi_inbound.listener.config as LC
 
 class InjectPreserveStubTunnel <: constant.Tunnel {
-    public func HandleTCPConn(conn: net.Conn, metadata: constant.Metadata): Unit {
+    public func HandleTCPConn(_: net.Conn, _: constant.Metadata): Unit {
         throw Exception("stub tunnel unused in preserve branch")
     }
-    public func HandleUDPPacket(packet: constant.UDPPacket, metadata: constant.Metadata): Unit {
+    public func HandleUDPPacket(_: constant.UDPPacket, _: constant.Metadata): Unit {
         throw Exception("stub tunnel unused in preserve branch")
     }
     public func NatTable(): constant.NatTableT {
