@@ -13,7 +13,8 @@
 #   MUTSUMI_STD_MODE      default: dy-std (or static-std)
 #   MUTSUMI_OPT_FLAGS     default: -O2 --lto=thin -s
 #   MUTSUMI_LINK_FLAGS    default: --gc-sections -Bsymbolic
-#   MUTSUMI_DISABLE_REFLECT  default: 0 (set to 1 to pass --disable-reflection)
+#   MUTSUMI_VERSION_SCRIPT  default: $SCRIPT_DIR/mutsumi-embed.map (set empty to disable --version-script)
+#   MUTSUMI_DISABLE_REFLECT  default: 1 (set to 0 to omit --disable-reflection)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +33,12 @@ BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-ohos-build.XXXXXX
 MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
 MUTSUMI_OPT_FLAGS="${MUTSUMI_OPT_FLAGS:--O2 --lto=thin -s}"
 MUTSUMI_LINK_FLAGS="${MUTSUMI_LINK_FLAGS:---gc-sections -Bsymbolic}"
-MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-0}"
+MUTSUMI_VERSION_SCRIPT="${MUTSUMI_VERSION_SCRIPT-$SCRIPT_DIR/mutsumi-embed.map}"
+if [ -n "$MUTSUMI_VERSION_SCRIPT" ]; then
+    [ -f "$MUTSUMI_VERSION_SCRIPT" ] || { echo "ERROR: missing version script: $MUTSUMI_VERSION_SCRIPT" >&2; exit 1; }
+    MUTSUMI_LINK_FLAGS="$MUTSUMI_LINK_FLAGS --version-script=$MUTSUMI_VERSION_SCRIPT"
+fi
+MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-1}"
 MUTSUMI_REFLECT_FLAGS=""
 if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
     MUTSUMI_REFLECT_FLAGS="--disable-reflection"
@@ -186,14 +192,16 @@ STD_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std' || tr
 SSL_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -Ec '^lib(ssl|crypto)\.so\.4$' || true)"
 BRIDGE_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libquictlsbridge\.so$' || true)"
 REFLECT_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-reflect\.so' || true)"
+PROCESS_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-process\.so' || true)"
 
 echo "MUTSUMI_CJ_COUNT=$MUTSUMI_CJ_COUNT"
 echo "STD_NEEDED_COUNT=$STD_NEEDED_COUNT"
 echo "SSL_NEEDED_COUNT=$SSL_NEEDED_COUNT"
 echo "BRIDGE_NEEDED_COUNT=$BRIDGE_NEEDED_COUNT"
 echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
+echo "PROCESS_NEEDED_COUNT=$PROCESS_NEEDED_COUNT"
 
-if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ]; then
+if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ] || [ "$PROCESS_NEEDED_COUNT" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2
     exit 1
 fi

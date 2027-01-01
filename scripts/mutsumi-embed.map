@@ -1,0 +1,6 @@
+{
+  global:
+    mutsumi_cj_*;
+  local:
+    *;
+};
