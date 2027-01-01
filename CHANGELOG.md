@@ -2,6 +2,20 @@
 
 本文件记录 CLASHIC 的主要版本变更，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 
+## [2.2.0] - 2027-01-01
+
+### mutsumi 内核增强（3 项移植）
+
+- 内置 Mozilla CA 信任根并合并 QUIC 相关增强，减少外部 CA 依赖与握手开销。
+- TUN 支持 MTU 分段，修复大数据包在 TUN 下的传输问题；RST 处理中的 `closeFlow` 移至锁外执行，消除锁内阻塞与潜在死锁。
+- 修复 embed 模式 `reload` 与默认配置（`defaults`）处理逻辑，保证热重载与嵌入式启动行为一致。
+
+### Windows 构建与 CLI 体验
+
+- Windows `platforms/windows/build.ps1` 支持零参数一键构建自包含独立包（自动探测 MSVC / Cangjie SDK / OpenSSL 并收拢运行库 DLL）。
+- `clashic-core` 新增 `--help` / `--version` CLI 标志，便于脚本与部署自检。
+- 全端统一封装最新 `mutsumi` 内核（Android arm64、HarmonyOS arm64、Windows x64 与 Linux x86_64）。
+
 ## [2.1.1] - 2026-12-31
 
 ### Fixed (Windows / MSVC)

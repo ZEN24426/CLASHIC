@@ -180,10 +180,6 @@ struct Index {
     } catch (_) { /* polling best-effort */ }
   }
 
-  aboutToDisappear(): void {
-    this.stopStatusPolling();
-  }
-
   @StorageProp(CLASHIC_BP_KEY) private breakpoint: ClashicBreakpoint = 'sm';
   @StorageProp(CLASHIC_TOP_INSET_KEY) private topInset: number = 0;
   @StorageProp(CLASHIC_BOTTOM_INSET_KEY) private bottomInset: number = 0;
@@ -248,6 +244,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.stopStatusPolling();
     this.stopLogsPolling();
   }
 
