@@ -1,9 +1,12 @@
 package mutsumi_inbound.listener.redir
 
-import mutsumi_base.common.net
 import mutsumi_contract.constant
 import mutsumi_inbound.adapter.inbound
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: constant.AdapterType, _: inbound.ListenConfig): Unit {
+}
 @When[os == "Windows"]
 public class UdpListener <: constant.Listener {
     private let addr: String

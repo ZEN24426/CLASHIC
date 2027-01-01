@@ -4,6 +4,12 @@ import std.net.{IPAddress, IPSocketAddress, SocketAddress, SocketTimeoutExceptio
 import std.sync.Mutex
 import mutsumi_base.common.pool.{CopyArrayToRaw, CopyRawToArray}
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: IPAddress, _: IPSocketAddress, _: SocketAddress, _: SocketTimeoutException, _: UdpSocket, _: Mutex): Unit {
+    let _: (Array<Byte>, Int64, CPointer<UInt8>, Int64) -> Unit = CopyArrayToRaw
+    let _: (CPointer<UInt8>, Array<Byte>, Int64, Int64) -> Unit = CopyRawToArray
+}
 @When[os == "Windows"]
 func toIpSocketAddr(sa: SocketAddress): IPSocketAddress {
     match (sa) {

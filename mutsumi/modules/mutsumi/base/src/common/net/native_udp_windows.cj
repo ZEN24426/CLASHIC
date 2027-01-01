@@ -6,6 +6,11 @@ import std.sync.Mutex
 import std.time.DateTime
 import mutsumi_base.common.netip
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: IPAddress, _: IPSocketAddress, _: SocketAddress, _: SocketTimeoutException, _: UdpSocket, _: Mutex, _: DateTime, _: netip.Addr): Unit {
+    let _ = UInt16.parse("0")
+}
 @When[os == "Windows"]
 func winUdpDeadline(deadlineMs: Int64): Option<Duration> {
     if (deadlineMs <= 0) {

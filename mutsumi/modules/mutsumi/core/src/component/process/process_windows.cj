@@ -3,6 +3,10 @@ package mutsumi_core.component.process
 import mutsumi_base.common.netip
 import mutsumi_contract.constant
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: netip.Addr, _: constant.AdapterType): Unit {
+}
 @When[os == "Windows"]
 public let ErrInvalidNetwork: Exception = Exception("invalid network")
 @When[os == "Windows"]

@@ -171,7 +171,6 @@ func tlsTestSlabClient(port: UInt16, expect: Int64, seed: Int64): Bool {
     }
 }
 
-
 func tlsTestRangeServer(ln: NativeTcpListener, cert: String, key: String): Bool {
     let accepted = ln.Accept()
     let conn = match (accepted) {
@@ -320,6 +319,134 @@ class TlsSlabConnTests {
     }
 }
 
+func tlsHostVerifyCertPem(): String {
+    let lines = [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIDDTCCAfWgAwIBAgIUCV0Wj2yItYuOFNh9tZ/9ad85Us0wDQYJKoZIhvcNAQEL",
+        "BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI3MDEwMTA4Mzk0OFoXDTM2MTIy",
+        "OTA4Mzk0OFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF",
+        "AAOCAQ8AMIIBCgKCAQEAqdj2dXqF8tXq+x7LR8ne/eaNSknG5cbIoFCZd8QJQCE3",
+        "Lkdkbylj4ACMzDlFdjTuJMwagkl2I6+gd7f0zSFp5Ah0Cs5uFqP6xpqR+z/TKg0G",
+        "YsmhTyDUyd9Q21602dDBUjOQRC3ynhKLE2FJDurqm1JdvXDYLxhZNZfBXNZevy2z",
+        "UoPEl5QzZwnSpVheh/k7q+7JJ05ng4RF0Y1NTNXR4pDUALKmRI6AFZeDsUx2FfvM",
+        "cEneCG/gfdHkPJSuLXkkFs4G513vunTPXhg8+d1xmlQ3F0eSXnWqziqny9NKx/xM",
+        "fM+cTGdQfxazh+mTe8hfjz+otywRZbc/QgKCzc5/DQIDAQABo1cwVTAdBgNVHQ4E",
+        "FgQU9LvJiyWmCHab7HZ+6jV2ytMnTDAwIwYDVR0RBBwwGoIJbG9jYWxob3N0gg0q",
+        "LmV4YW1wbGUuY29tMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEB",
+        "AHnwQzv2j44koKgzsOyQvXYjvd87LFlQ6LYWaIwqUSLWfDbHGs5t5q2r5xPihoFW",
+        "3J06feqR1YAkrNn6FReyb3E5CxZqQPkxlxPFEcYY8Sptqms151jxCj1kcmeSyi9B",
+        "Uv2hICa732t/AiMmqhaV9Hb71iPIiYoZPx+Vo3j1zuAppfq/JD4diqTMvYDRVUaT",
+        "CvPdW8T2T4/+Br8hInhMYWpyZvbsA4DW4Szkco2PhxE5Vr9fkw7+uKUyL2iFiA1b",
+        "+4ZAkHTFl+iBhlfPkiY5DjnA7ojp5Zyo4OX59A+VHxexw6aMsPEmwQ0foe9IoYz1",
+        "bepio9jC1IJxPfs75I9Lz8M=",
+        "-----END CERTIFICATE-----",
+    ]
+    var out = ""
+    for (l in lines) {
+        out += l + "\n"
+    }
+    return out
+}
+
+func tlsHostVerifyKeyPem(): String {
+    let lines = [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCp2PZ1eoXy1er7",
+        "HstHyd795o1KScblxsigUJl3xAlAITcuR2RvKWPgAIzMOUV2NO4kzBqCSXYjr6B3",
+        "t/TNIWnkCHQKzm4Wo/rGmpH7P9MqDQZiyaFPINTJ31DbXrTZ0MFSM5BELfKeEosT",
+        "YUkO6uqbUl29cNgvGFk1l8Fc1l6/LbNSg8SXlDNnCdKlWF6H+Tur7sknTmeDhEXR",
+        "jU1M1dHikNQAsqZEjoAVl4OxTHYV+8xwSd4Ib+B90eQ8lK4teSQWzgbnXe+6dM9e",
+        "GDz53XGaVDcXR5JedarOKqfL00rH/Ex8z5xMZ1B/FrOH6ZN7yF+PP6i3LBFltz9C",
+        "AoLNzn8NAgMBAAECggEADP13WWQl4H0J5sDj1+QRoPuZbMgYZTR/MvuscSOAzZ3S",
+        "Duu45mOVAZR+hZQPwvWot7nAgUcbDlRSrTVYN2QfKX3tWhzlqzz0DhfToxKuP3YV",
+        "j0f6hVxudINsN2BBQV4c8FYvP3eq1E94wY0G6GmBHfX+Y2HBDFZhZEmXVAFf57Z3",
+        "+QWAqagswlROHtH749M1n3FU1WmrHLFuzJ7RauuqJu4lEamos6Z4rQkpzIfcv9nS",
+        "Ac9+yYedmYoLLf+LWGzBChRAyo0JzA/JZtcMCjgFVEktviRDGkCK6WxocVvnrQAC",
+        "ceEqRLcjLYQD66Fu4dqhZY//QzWD0pl/IScxcc2VRQKBgQDpsiKqLos+4oMv4ofE",
+        "P6PofUzgPaJz1GmeEzm/Ru0wuyYkjGt0UgQmk/BBay0p1koFz1uYHjMhnHgx7cAL",
+        "ejFdOOwYoWsXiTVoZzM2PlZdG/bLdBJ5d+lnkHJ1/xHj58MbjOnADsqSr/7a28I6",
+        "yFb+jQdvQvJ0eU4JHtWfrEjIywKBgQC6DtQAdOAb1gCyXcBGFpliO5LUMJZ9s5rX",
+        "yMyQb9lay28uDzvJd95q9wM8DvrIWzYU9gLtdBl7HToyvWuB9qRVUhhUye69pVN8",
+        "E7qBOn6bmk9+KTmyz7gKr9YqL0bJ0/+tFjB0coVwq711BzNbUzowbWvAAakOC+yj",
+        "hZQYJV5UhwKBgQCu5CdZIRgIadAvx+I/Fjl+RjeAIeAvuymHqW+wHE5qB8UV2RiZ",
+        "pr+Ad3p4GtNj2gDvtC0h/IfbgZPaGcl9TWcgEvdtv2+7321ewszqrWBIsiLSQ/2H",
+        "dhvw64Mdl1Q2MT4sohpVJzym5pteAtSq1T91pOmJdJqqXBXwcWkB5BdcXQKBgA+H",
+        "eU5ocuQf4oMArDGtZTP7wO+Q9p6bRQtJqTlM/JlFbYwsnVLdfGT1JQH4Rho+8q6h",
+        "MfFbxVyvPdJKWRTJ30F3zqwVBqYxjFxI0UJD/ZlDMetXyYcRK01JC9kNhR0HYsmx",
+        "lm3BuT2EOBXyeejfc3XjTCEEgnW3rRKg7ZFuXQc1AoGACpivvhHpjab/Vf2JouPm",
+        "twNOJGIIqbxU//c9/qdX/4IxE06st5v+Os/XdVZ41cHvKahEbbYeBJJ2lvrlY+8H",
+        "DJsvFR3BJcJBuh7ErLiFXxxgiAjuhjtxsvO/ItYKdk8M13cyvQmH59QlEMEGZvQy",
+        "+xgQh6lBl/wKYhsgzx61bI0=",
+        "-----END PRIVATE KEY-----",
+    ]
+    var out = ""
+    for (l in lines) {
+        out += l + "\n"
+    }
+    return out
+}
+
+func tlsHostVerifyServerOnce(ln: NativeTcpListener, cert: String, key: String): Bool {
+    let conn = match (ln.Accept()) {
+        case x: NativeTcpConn => x
+        case _ => return false
+    }
+    conn.SetDeadline(tlsTestDeadline())
+    let cfg = TLSConfig()
+    cfg.CertificatePem = cert
+    cfg.KeyPem = key
+    cfg.DisableSessionTickets = true
+    let (sOpt, serr) = Server(conn, cfg)
+    if (serr.isSome()) {
+        conn.Close()
+        return false
+    }
+    sOpt.getOrThrow().Close()
+    conn.Close()
+    return true
+}
+
+// 返回 (客户端握手是否成功, 服务端握手是否成功)。
+func tlsHostVerifyRound(srvCert: String, srvKey: String, caPem: String, serverName: String,
+    nameCertVerify: String): (Bool, Bool) {
+    let (lnOpt, lerr) = NativeTcp.Listen(netip.MustParseAddr("127.0.0.1"), UInt16(0), true, "", 0, 32)
+    if (lerr.isSome()) {
+        return (false, false)
+    }
+    let ln = lnOpt.getOrThrow()
+    var port: UInt16 = 0
+    match (ln.Addr()) {
+        case ua: UDPAddr => port = ua.Port
+        case _ => ()
+    }
+    if (port == 0) {
+        ln.Close()
+        return (false, false)
+    }
+    let server = spawn { tlsHostVerifyServerOnce(ln, srvCert, srvKey) }
+    let (opt, derr) = NativeTcp.Dial(netip.MustParseAddr("127.0.0.1"), port, 5000, "", 0)
+    var clientOk = false
+    if (derr.isNone()) {
+        let conn = opt.getOrThrow()
+        conn.SetDeadline(tlsTestDeadline())
+        let cfg = TLSConfig()
+        cfg.InsecureSkipVerify = false
+        cfg.CaPem = caPem
+        cfg.ServerName = serverName
+        cfg.NameCertVerify = nameCertVerify
+        cfg.DisableSessionTickets = true
+        let (cOpt, cerr) = Client(conn, cfg)
+        if (cerr.isNone()) {
+            clientOk = true
+            cOpt.getOrThrow().Close()
+        }
+        conn.Close()
+    }
+    let srvOk = server.get()
+    ln.Close()
+    return (clientOk, srvOk)
+}
+
 @Test
 class TlsIpSanAndEnvCaTests {
     @TestCase
@@ -333,6 +460,30 @@ class TlsIpSanAndEnvCaTests {
         @Assert(extractIpLiteral("") == "")
         @Assert(extractIpLiteral("[127.0.0.1") == "")
         @Assert(extractIpLiteral("  223.5.5.5  ") == "223.5.5.5")
+    }
+
+    @TestCase
+    func hostnameAndWildcardVerifyViaEvpParam() {
+        let cert = tlsHostVerifyCertPem()
+        let key = tlsHostVerifyKeyPem()
+        // 正确精确域名：链 + 主机名均通过。
+        let (okExact, srvExact) = tlsHostVerifyRound(cert, key, cert, "localhost", "")
+        @Assert(okExact && srvExact)
+        // 通配符证书 *.example.com 匹配单级子域。
+        let (okWild, srvWild) = tlsHostVerifyRound(cert, key, cert, "a.example.com", "")
+        @Assert(okWild && srvWild)
+        // 通配符不得跨级匹配。
+        let (okDeep, _) = tlsHostVerifyRound(cert, key, cert, "b.a.example.com", "")
+        @Assert(!okDeep)
+        // 错误域名必须被证书校验拒绝（即使证书链被 CaPem 信任）。
+        let (okWrong, _) = tlsHostVerifyRound(cert, key, cert, "wrong.example.net", "")
+        @Assert(!okWrong)
+        // NameCertVerify 覆盖主机名校验名：ServerName 不匹配但 NameCertVerify 匹配 → 通过。
+        let (okOverride, srvOverride) = tlsHostVerifyRound(cert, key, cert, "wrong-sni.example.net", "localhost")
+        @Assert(okOverride && srvOverride)
+        // NameCertVerify 指定错误域名时同样拒绝。
+        let (okNcWrong, _) = tlsHostVerifyRound(cert, key, cert, "localhost", "bad.example.net")
+        @Assert(!okNcWrong)
     }
 
     @TestCase

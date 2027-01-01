@@ -3,8 +3,13 @@ package mutsumi_core.component.iface
 import std.collection.HashMap
 import std.sync.Mutex
 import mutsumi_base.common.netip
+@When[os == "Windows"]
 import mutsumi_base.win_net
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: HashMap<Int64, Int64>, _: Mutex, _: netip.Addr): Unit {
+}
 @When[os == "Windows"]
 public let FlagUp: UInt32 = 0x1
 @When[os == "Windows"]

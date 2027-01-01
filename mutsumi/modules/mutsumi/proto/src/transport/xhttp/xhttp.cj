@@ -17,7 +17,6 @@ import std.random.Random
 import std.sync.{Condition, Mutex}
 import std.time.DateTime
 
-import mutsumi_base.common.io
 import mutsumi_base.common.net
 import mutsumi_core.component.http2
 

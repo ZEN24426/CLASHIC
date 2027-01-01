@@ -24,8 +24,8 @@ if [ -z "$MAKE_BIN" ] && [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -x "$ANDROID_NDK_RO
 fi
 [ -n "$MAKE_BIN" ] || { echo "ERROR: GNU make not found; pass MAKE=<path-to-make>" >&2; exit 1; }
 
-# Keep deprecated symbols enabled: mutsumi references AES_encrypt/AES_set_encrypt_key and SSL_set1_host.
-NO_OPTS="${OPENSSL_NO_OPTS:-no-legacy no-tests no-apps no-docs no-cms no-ocsp no-ts no-srp no-engine no-dso no-comp no-gost no-aria no-bf no-blake2 no-camellia no-cast no-idea no-md2 no-md4 no-mdc2 no-rc2 no-rc4 no-rc5 no-rmd160 no-seed no-sm2 no-sm3 no-sm4 no-whirlpool no-siphash no-scrypt no-psk no-ssl3 no-tls1 no-tls1_1}"
+# Deprecated APIs are disabled: AES/hostname verification all go through non-deprecated EVP/X509 APIs.
+NO_OPTS="${OPENSSL_NO_OPTS:-no-deprecated no-legacy no-tests no-apps no-docs no-cms no-ocsp no-ts no-srp no-engine no-dso no-comp no-gost no-aria no-bf no-blake2 no-camellia no-cast no-idea no-md2 no-md4 no-mdc2 no-rc2 no-rc4 no-rc5 no-rmd160 no-seed no-sm2 no-sm3 no-sm4 no-whirlpool no-siphash no-scrypt no-psk no-ssl3 no-tls1 no-tls1_1}"
 
 [ -f "$OPENSSL_SRC_DIR/Configure" ] || { echo "ERROR: missing $OPENSSL_SRC_DIR/Configure" >&2; exit 1; }
 OPENSSL_SRC_DIR="$(cd "$OPENSSL_SRC_DIR" && pwd)"

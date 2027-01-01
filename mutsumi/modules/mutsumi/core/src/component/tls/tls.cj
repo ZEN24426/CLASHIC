@@ -6,7 +6,7 @@
 //     ClientHello 为 OpenSSL 默认形态，公网环境可被指纹识别，功能不受影响）。
 //   - transport/vmess/tls.go TLSConfig.ToStdConfig：ServerName/
 //     InsecureSkipVerify/NameCertVerify/NextProtos 对齐（批 106 补
-//     name-cert-verify：SSL_set1_host 指定校验名）；FingerPrint/ClientFingerprint
+//     name-cert-verify：sslSetVerifyHost 指定校验名）；FingerPrint/ClientFingerprint
 //     [-]（无 utls）；Certificate/PrivateKey 仅服务端（测试）路径消费。
 //   - REALITY/ECH/ShadowTLS/Restls/JLS/TLSMirror [-]（依赖 utls/独立协议栈）。
 //
@@ -85,7 +85,6 @@ public class TLSConfig {
     public init() {
     }
 }
-
 
 func tlsSlabCall<R>(n: Int64, body: (CPointer<UInt8>) -> R): R {
     if (n > LargeSlabSize) {
@@ -1357,10 +1356,14 @@ public func Client(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
             }
         } else {
             let host = toCString(config.NameCertVerify)
-            try {
-                let _ = unsafe { SSL_set1_host(ssl, host) }
+            let rc = try {
+                sslSetVerifyHost(ssl, host)
             } finally {
                 freeCString(host)
+            }
+            if (rc != 1) {
+                unsafe { SSL_free(ssl) }
+                return (None, Some(Exception("tls: failed to set NameCertVerify")))
             }
         }
     } else if (config.ServerName != "" && !config.InsecureSkipVerify) {
@@ -1376,10 +1379,14 @@ public func Client(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
             }
         } else {
             let host = toCString(config.ServerName)
-            try {
-                let _ = unsafe { SSL_set1_host(ssl, host) }
+            let rc = try {
+                sslSetVerifyHost(ssl, host)
             } finally {
                 freeCString(host)
+            }
+            if (rc != 1) {
+                unsafe { SSL_free(ssl) }
+                return (None, Some(Exception("tls: failed to set verify host")))
             }
         }
     }
@@ -1427,7 +1434,6 @@ public func Server(conn: net.Conn, config: TLSConfig): (Option<TlsConn>, Option<
 }
 
 // ===== 内部构造 =====
-
 
 // ===== 证书指纹 pin（批 108，对齐 ca.NewFingerprintVerifier）=====
 

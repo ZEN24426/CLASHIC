@@ -2,6 +2,10 @@ package mutsumi_base.common.signal
 
 import std.time.DateTime
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: DateTime): Unit {
+}
 @When[os == "Windows"]
 public let SIGHUP: Int64 = 1
 @When[os == "Windows"]

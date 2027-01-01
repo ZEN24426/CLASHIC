@@ -4,6 +4,13 @@ import std.collection.HashSet
 import std.fs.{exists, remove, rename}
 import std.sync.{AtomicInt64, Mutex}
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: HashSet<Int64>, _: AtomicInt64, _: Mutex): Unit {
+    let _: (String) -> Bool = exists
+    let _: (String, Bool) -> Unit = remove
+    let _: (String, String, Bool) -> Unit = rename
+}
 @When[os == "Windows"]
 @C
 foreign func _open(path: CString, flags: Int32, mode: Int32): Int32

@@ -1,7 +1,5 @@
 package mutsumi_core.component.tun
 
-import mutsumi_base.common.io
-
 @When[os == "Windows"]
 public interface TunIO {
     func Fd(): Int32
