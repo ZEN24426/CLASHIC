@@ -793,37 +793,42 @@ public const ExtendedErrorCodeInvalidQueryType: UInt16 = 30
 
 func buildExtendedErrorCodeToString(): HashMap<UInt16, String> {
     let m = HashMap<UInt16, String>()
-    m.add(ExtendedErrorCodeOther, "Other")
-    m.add(ExtendedErrorCodeUnsupportedDNSKEYAlgorithm, "Unsupported DNSKEY Algorithm")
-    m.add(ExtendedErrorCodeUnsupportedDSDigestType, "Unsupported DS Digest Type")
-    m.add(ExtendedErrorCodeStaleAnswer, "Stale Answer")
-    m.add(ExtendedErrorCodeForgedAnswer, "Forged Answer")
-    m.add(ExtendedErrorCodeDNSSECIndeterminate, "DNSSEC Indeterminate")
-    m.add(ExtendedErrorCodeDNSBogus, "DNSSEC Bogus")
-    m.add(ExtendedErrorCodeSignatureExpired, "Signature Expired")
-    m.add(ExtendedErrorCodeSignatureNotYetValid, "Signature Not Yet Valid")
-    m.add(ExtendedErrorCodeDNSKEYMissing, "DNSKEY Missing")
-    m.add(ExtendedErrorCodeRRSIGsMissing, "RRSIGs Missing")
-    m.add(ExtendedErrorCodeNoZoneKeyBitSet, "No Zone Key Bit Set")
-    m.add(ExtendedErrorCodeNSECMissing, "NSEC Missing")
-    m.add(ExtendedErrorCodeCachedError, "Cached Error")
-    m.add(ExtendedErrorCodeNotReady, "Not Ready")
-    m.add(ExtendedErrorCodeBlocked, "Blocked")
-    m.add(ExtendedErrorCodeCensored, "Censored")
-    m.add(ExtendedErrorCodeFiltered, "Filtered")
-    m.add(ExtendedErrorCodeProhibited, "Prohibited")
-    m.add(ExtendedErrorCodeStaleNXDOMAINAnswer, "Stale NXDOMAIN Answer")
-    m.add(ExtendedErrorCodeNotAuthoritative, "Not Authoritative")
-    m.add(ExtendedErrorCodeNotSupported, "Not Supported")
-    m.add(ExtendedErrorCodeNoReachableAuthority, "No Reachable Authority")
-    m.add(ExtendedErrorCodeNetworkError, "Network Error")
-    m.add(ExtendedErrorCodeInvalidData, "Invalid Data")
-    m.add(ExtendedErrorCodeSignatureExpiredBeforeValid, "Signature Expired Before Valid")
-    m.add(ExtendedErrorCodeTooEarly, "Too Early")
-    m.add(ExtendedErrorCodeUnsupportedNSEC3IterValue, "Unsupported NSEC3 Iterations Value")
-    m.add(ExtendedErrorCodeUnableToConformToPolicy, "Unable To Conform To Policy")
-    m.add(ExtendedErrorCodeSynthesized, "Synthesized")
-    m.add(ExtendedErrorCodeInvalidQueryType, "Invalid Query Type")
+    let entries: Array<(UInt16, String)> = [
+        (ExtendedErrorCodeOther, "Other"),
+        (ExtendedErrorCodeUnsupportedDNSKEYAlgorithm, "Unsupported DNSKEY Algorithm"),
+        (ExtendedErrorCodeUnsupportedDSDigestType, "Unsupported DS Digest Type"),
+        (ExtendedErrorCodeStaleAnswer, "Stale Answer"),
+        (ExtendedErrorCodeForgedAnswer, "Forged Answer"),
+        (ExtendedErrorCodeDNSSECIndeterminate, "DNSSEC Indeterminate"),
+        (ExtendedErrorCodeDNSBogus, "DNSSEC Bogus"),
+        (ExtendedErrorCodeSignatureExpired, "Signature Expired"),
+        (ExtendedErrorCodeSignatureNotYetValid, "Signature Not Yet Valid"),
+        (ExtendedErrorCodeDNSKEYMissing, "DNSKEY Missing"),
+        (ExtendedErrorCodeRRSIGsMissing, "RRSIGs Missing"),
+        (ExtendedErrorCodeNoZoneKeyBitSet, "No Zone Key Bit Set"),
+        (ExtendedErrorCodeNSECMissing, "NSEC Missing"),
+        (ExtendedErrorCodeCachedError, "Cached Error"),
+        (ExtendedErrorCodeNotReady, "Not Ready"),
+        (ExtendedErrorCodeBlocked, "Blocked"),
+        (ExtendedErrorCodeCensored, "Censored"),
+        (ExtendedErrorCodeFiltered, "Filtered"),
+        (ExtendedErrorCodeProhibited, "Prohibited"),
+        (ExtendedErrorCodeStaleNXDOMAINAnswer, "Stale NXDOMAIN Answer"),
+        (ExtendedErrorCodeNotAuthoritative, "Not Authoritative"),
+        (ExtendedErrorCodeNotSupported, "Not Supported"),
+        (ExtendedErrorCodeNoReachableAuthority, "No Reachable Authority"),
+        (ExtendedErrorCodeNetworkError, "Network Error"),
+        (ExtendedErrorCodeInvalidData, "Invalid Data"),
+        (ExtendedErrorCodeSignatureExpiredBeforeValid, "Signature Expired Before Valid"),
+        (ExtendedErrorCodeTooEarly, "Too Early"),
+        (ExtendedErrorCodeUnsupportedNSEC3IterValue, "Unsupported NSEC3 Iterations Value"),
+        (ExtendedErrorCodeUnableToConformToPolicy, "Unable To Conform To Policy"),
+        (ExtendedErrorCodeSynthesized, "Synthesized"),
+        (ExtendedErrorCodeInvalidQueryType, "Invalid Query Type")
+    ]
+    for ((k, v) in entries) {
+        m.add(k, v)
+    }
     return m
 }
 

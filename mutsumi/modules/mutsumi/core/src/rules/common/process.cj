@@ -1,9 +1,9 @@
 package mutsumi_core.rules.common
 
 // 对齐 mihomo rules/common/process.go。
-// 差异：regexp2 替换为 std.regex（PCRE2 后端），IgnoreCase 语义一致。
+// 差异：regexp2 替换为内置线性 Thompson NFA 引擎，IgnoreCase 语义一致。
 
-import std.regex.{Regex, RegexFlag}
+import mutsumi_base.common.regex.NfaRegex
 
 import mutsumi_base.common.utils.{EqualsFold, ToLower}
 import mutsumi_core.component.wildcard
@@ -13,7 +13,7 @@ public class Process <: constant.Rule {
     private let patternV: String
     private let adapterV: String
     private let ruleTypeV: constant.RuleType
-    private let regexp: Option<Regex>
+    private let regexp: Option<NfaRegex>
 
     public init(pattern: String, adapter: String, ruleType: constant.RuleType) {
         this.patternV = pattern
@@ -21,7 +21,7 @@ public class Process <: constant.Rule {
         this.ruleTypeV = ruleType
         match (ruleType) {
             case constant.RuleType.ProcessNameRegex | constant.RuleType.ProcessPathRegex =>
-                this.regexp = Some(Regex(pattern, RegexFlag.IgnoreCase))
+                this.regexp = Some(NfaRegex(pattern, ignoreCase: true))
             case _ =>
                 this.regexp = None
         }

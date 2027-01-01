@@ -17,7 +17,7 @@ package mutsumi_outbound.adapter.provider
 //     "file must have a `proxies` field"。
 
 import std.collection.{ArrayList, HashMap, HashSet}
-import std.regex.Regex
+import mutsumi_base.common.regex.NfaRegex
 import std.sync.Mutex
 import std.time.DateTime
 
@@ -409,8 +409,8 @@ public func NewCompatibleProvider(name: String, proxies: Array<constant.Proxy>, 
 
 // === NewProxiesParser / NewProxiesSpecParsers ===
 
-private func parseOneSpec(spec: ProxySpec, idx: Int64, filterReg: Regex, filter: String,
-        excludeTypeArray: Array<String>, excludeFilterRegs: ArrayList<Regex>, dialerProxy: String,
+private func parseOneSpec(spec: ProxySpec, idx: Int64, filterReg: NfaRegex, filter: String,
+        excludeTypeArray: Array<String>, excludeFilterRegs: ArrayList<NfaRegex>, dialerProxy: String,
         overrideSpec: OverrideSpec, pdName: String, tunnel: Option<constant.Tunnel>,
         proxies: ArrayList<constant.Proxy>, proxiesSet: HashSet<String>): Unit {
     if (excludeTypeArray.size > 0) {
@@ -478,18 +478,18 @@ public func NewProxiesSpecParsers(pdName: String, tunnel: Option<constant.Tunnel
         Array<String>(0, {_ => ""})
     }
 
-    let excludeFilterRegs = ArrayList<Regex>()
+    let excludeFilterRegs = ArrayList<NfaRegex>()
     if (excludeFilter != "") {
         for (ef in excludeFilter.split("`")) {
             try {
-                excludeFilterRegs.add(Regex(ef))
+                excludeFilterRegs.add(NfaRegex(ef))
             } catch (e: Exception) {
                 throw IllegalArgumentException("invalid excludeFilter regex: ${e.message}")
             }
         }
     }
 
-    let filterRegs = ArrayList<Regex>()
+    let filterRegs = ArrayList<NfaRegex>()
     let filterParts: Array<String> = if (filter == "") {
         Array<String>(1, repeat: "")
     } else {
@@ -497,7 +497,7 @@ public func NewProxiesSpecParsers(pdName: String, tunnel: Option<constant.Tunnel
     }
     for (f in filterParts) {
         try {
-            filterRegs.add(Regex(f))
+            filterRegs.add(NfaRegex(f))
         } catch (e: Exception) {
             throw IllegalArgumentException("invalid filter regex: ${e.message}")
         }

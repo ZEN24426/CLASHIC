@@ -1,9 +1,9 @@
 package mutsumi_core.rules.common
 
 // 对齐 mihomo rules/common/domain*.go：Domain/DomainSuffix/DomainKeyword/DomainRegex/DomainWildcard。
-// DomainRegex 的 regexp2（.NET 风格）以 std.regex（PCRE2 后端）等价替代，IgnoreCase 一致。
+// DomainRegex 的 regexp2（.NET 风格）以内置线性 Thompson NFA 引擎等价替代，IgnoreCase 一致。
 
-import std.regex.{Regex, RegexFlag}
+import mutsumi_base.common.regex.NfaRegex
 
 import mutsumi_base.common.utils.ToLower
 import mutsumi_core.component.wildcard
@@ -105,13 +105,13 @@ public class DomainKeyword <: constant.Rule {
 
 public class DomainRegex <: constant.Rule {
     private let patternV: String
-    private let regexV: Regex
+    private let regexV: NfaRegex
     private let adapterV: String
 
     public init(regex: String, adapter: String) {
-        // regexp2.Compile(regex, regexp2.IgnoreCase) → std.regex PCRE2 + ignoreCase（构造失败抛 RegexException）
+        // regexp2.Compile(regex, regexp2.IgnoreCase) → NfaRegex ignoreCase（构造失败抛 IllegalArgumentException）
         this.patternV = regex
-        this.regexV = Regex(regex, RegexFlag.IgnoreCase)
+        this.regexV = NfaRegex(regex, ignoreCase: true)
         this.adapterV = adapter
     }
 

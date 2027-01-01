@@ -2,11 +2,11 @@ package mutsumi_outbound.adapter.outboundgroup
 
 // 对照 mihomo adapter/outboundgroup/parser.go。
 // 差异：Go map[string]any → HashMap<String,Any>；Go error 返回 → throw
-// IllegalArgumentException（消息对齐上游 %w 包装文本）；regexp2 → std.regex
+// IllegalArgumentException（消息对齐上游 %w 包装文本）；regexp2 → NfaRegex
 // （部分匹配语义一致）；[]string AllProxies/AllProviders → Array<String>。
 
 import std.collection.{ArrayList, HashMap}
-import std.regex.Regex
+import mutsumi_base.common.regex.NfaRegex
 
 import mutsumi_outbound.adapter.provider
 import mutsumi_schema.common.json.Tag
@@ -137,9 +137,9 @@ public func ParseProxyGroupSpec(spec: ProxyGroupSpec, proxyMap: HashMap<String, 
     }
     if (groupOption.IncludeAllProxies) {
         if (groupOption.Filter != "") {
-            let filterRegs = ArrayList<Regex>()
+            let filterRegs = ArrayList<NfaRegex>()
             for (filter in groupOption.Filter.split("`")) {
-                filterRegs.add(Regex(filter))
+                filterRegs.add(NfaRegex(filter))
             }
             for (p in allProxies) {
                 for (filterReg in filterRegs) {

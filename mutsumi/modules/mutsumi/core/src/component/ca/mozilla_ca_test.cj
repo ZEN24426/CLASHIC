@@ -1,5 +1,6 @@
 package mutsumi_core.component.ca
 
+import std.collection.{HashSet, ArrayList}
 import std.unittest.*
 import std.unittest.testmacro.*
 
@@ -37,15 +38,38 @@ func countPemMarkers(s: String): Int64 {
 class MozillaCaEmbeddedTests {
     @TestCase
     func embeddedPoolLoadsNonEmptyAndWellFormed() {
-        @Assert(EmbeddedMozillaCACount > 50)
-        @Assert(EmbeddedMozillaCAPem.size == EmbeddedMozillaCACount)
+        let list = EmbeddedMozillaCaPemList()
+        @Assert(EmbeddedMozillaCACount == 113)
+        @Assert(list.size == EmbeddedMozillaCACount)
         var allOk = true
-        for (pem in EmbeddedMozillaCAPem) {
-            if (!pem.contains("-----BEGIN CERTIFICATE-----") || !pem.contains("-----END CERTIFICATE-----")) {
+        for (pem in list) {
+            if (!pem.startsWith("-----BEGIN CERTIFICATE-----\n") || !pem.endsWith("-----END CERTIFICATE-----\n")) {
                 allOk = false
             }
         }
         @Assert(allOk, true)
+    }
+
+    @TestCase
+    func embeddedCertsExactCountAndFingerprintEquivalence() {
+        let list = EmbeddedMozillaCaPemList()
+        let sb = StringBuilder()
+        let fps = HashSet<String>()
+        for (pem in list) {
+            sb.append(pem.trimAscii())
+            sb.append("\n")
+            let bodyLines = ArrayList<String>()
+            for (line in pem.trimAscii().split("\n")) {
+                if (!line.startsWith("-----")) {
+                    bodyLines.add(line)
+                }
+            }
+            let der = decodeBase64Ascii(ArrayListStrJoin(bodyLines))
+            fps.add(sha256HexOfBytes(der))
+        }
+        @Assert(fps.size == 113)
+        let canonHash = sha256HexOfBytes(sb.toString().toArray())
+        @Assert(canonHash == "1013e610f3f1d85f420cf2d90ee0446e368deeb7e1b3aa67f3741ae3e82835fd")
     }
 
     @TestCase
@@ -54,8 +78,51 @@ class MozillaCaEmbeddedTests {
         let b2 = EmbeddedCaBundle()
         @Assert(b1 == b2)
         @Assert(countPemMarkers(b1) == EmbeddedMozillaCACount)
-        @Assert(b1.contains(EmbeddedMozillaCAPem[0].trimAscii()))
-        @Assert(b1.contains(EmbeddedMozillaCAPem[EmbeddedMozillaCACount - 1].trimAscii()))
+        let list = EmbeddedMozillaCaPemList()
+        @Assert(b1.contains(list[0].trimAscii()))
+        @Assert(b1.contains(list[EmbeddedMozillaCACount - 1].trimAscii()))
+    }
+
+    @TestCase
+    func lz4DecoderHandlesOverlapAndRejectsCorrupt() {
+        // token 0x10 (1 literal 'a', match len 4+4=8) off=1 -> 9 个 'a'，再加纯字面尾块结束
+        let comp: Array<Byte> = [0x14, 0x61, 0x01, 0x00, 0x40, 0x61, 0x61, 0x61, 0x61]
+        let dec = lz4DecompressBlock(comp, 13)
+        var allA = true
+        for (b in dec) {
+            if (b != UInt8(97)) {
+                allA = false
+            }
+        }
+        @Assert(allA, true)
+        @Assert(dec.size == 13)
+
+        var badOffset = false
+        try {
+            let bad1: Array<Byte> = [0x00, 0x01, 0x00]
+            let _ = lz4DecompressBlock(bad1, 4)
+        } catch (_: IllegalArgumentException) {
+            badOffset = true
+        }
+        @Assert(badOffset, true)
+
+        var overrun = false
+        try {
+            let bad2: Array<Byte> = [0x50, 0x61, 0x62]
+            let _ = lz4DecompressBlock(bad2, 5)
+        } catch (_: IllegalArgumentException) {
+            overrun = true
+        }
+        @Assert(overrun, true)
+    }
+
+    @TestCase
+    func mobileSystemCaProbeFallbackSemantics() {
+        // Linux 测试宿主机非移动端：MobileExtraRootCaPem 为空，纯内嵌兜底不变；
+        // OHOS/Android 交叉编译时该函数由 @When 移动端分支接管并包含内嵌 113 张兜底。
+        ResetCertificate()
+        let eff = GetEffectiveCaPem()
+        @Assert(eff == EmbeddedCaBundle())
     }
 
     @TestCase
@@ -75,7 +142,6 @@ class MozillaCaEmbeddedTests {
         @Assert(eff.startsWith(user.trimAscii() + "\n"))
         @Assert(countPemMarkers(eff) == EmbeddedMozillaCACount + 1)
 
-        // 同一证书重复追加不报错，合并面允许重复段（桥侧幂等吸收）。
         @Assert(AddCertificatePem(user).isNone())
         let eff2 = GetEffectiveCaPem()
         @Assert(countPemMarkers(eff2) == EmbeddedMozillaCACount + 2)
@@ -96,4 +162,12 @@ class MozillaCaEmbeddedTests {
         @Assert(GetEffectiveCaPem() == withUser)
         ResetCertificate()
     }
+}
+
+func ArrayListStrJoin(parts: ArrayList<String>): String {
+    let sb = StringBuilder()
+    for (p in parts) {
+        sb.append(p)
+    }
+    return sb.toString()
 }

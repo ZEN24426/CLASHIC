@@ -193,6 +193,7 @@ SSL_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -Ec '^lib(ssl|crypto)\.so\
 BRIDGE_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libquictlsbridge\.so$' || true)"
 REFLECT_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-reflect\.so' || true)"
 PROCESS_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -c '^libcangjie-std-process\.so' || true)"
+REGEX_NEEDED_COUNT="$(printf '%s\n' "$DT_NEEDED" | grep -Ec 'libcangjie-std-regex|libpcre2' || true)"
 
 echo "MUTSUMI_CJ_COUNT=$MUTSUMI_CJ_COUNT"
 echo "STD_NEEDED_COUNT=$STD_NEEDED_COUNT"
@@ -200,8 +201,9 @@ echo "SSL_NEEDED_COUNT=$SSL_NEEDED_COUNT"
 echo "BRIDGE_NEEDED_COUNT=$BRIDGE_NEEDED_COUNT"
 echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
 echo "PROCESS_NEEDED_COUNT=$PROCESS_NEEDED_COUNT"
+echo "REGEX_NEEDED_COUNT=$REGEX_NEEDED_COUNT"
 
-if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ] || [ "$PROCESS_NEEDED_COUNT" -ne 0 ]; then
+if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ] || [ "$PROCESS_NEEDED_COUNT" -ne 0 ] || [ "$REGEX_NEEDED_COUNT" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2
     exit 1
 fi

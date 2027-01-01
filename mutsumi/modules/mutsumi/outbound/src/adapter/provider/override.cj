@@ -4,10 +4,10 @@ package mutsumi_outbound.adapter.provider
 // 全量切换至强类型 mutsumi_contract.OverrideSpec + applyOverrideToSpec(spec: ProxySpec)。
 // 差异：
 //   - [-] override-expr（override_expr.go）：ParseProxyProviderSpec 前置拦截抛异常；
-//   - regexp2.Replace($N 组引用) → 手写 regexReplaceAll（std.regex Matcher.replaceAll
+//   - regexp2.Replace($N 组引用) → 手写 regexReplaceAll（原 std 库 Matcher.replaceAll
 //     不支持 $N 替换，展开 $0..$9）。
 
-import std.regex.{MatchData, Regex}
+import mutsumi_base.common.regex.{NfaMatchData, NfaRegex}
 
 import mutsumi_contract.{OverrideSpec, ProxySpec}
 
@@ -65,9 +65,9 @@ public func applyOverrideToSpec(overrideSpec: OverrideSpec, spec: ProxySpec): Un
 // regexReplaceAll：正则替换全部匹配，replacement 支持 $0..$9 组引用。
 // pattern 非法 throw。
 public func regexReplaceAll(pattern: String, name: String, target: String): String {
-    var re: Regex
+    var re: NfaRegex
     try {
-        re = Regex(pattern)
+        re = NfaRegex(pattern)
     } catch (e: Exception) {
         throw IllegalArgumentException("proxy name replace error: ${e.message}")
     }
@@ -89,7 +89,7 @@ public func regexReplaceAll(pattern: String, name: String, target: String): Stri
 }
 
 // expandGroups：展开 replacement 中的 $0..$9 组引用（越界组替换为空串）。
-private func expandGroups(md: MatchData, target: String): String {
+private func expandGroups(md: NfaMatchData, target: String): String {
     let arr = target.toArray()
     let sb = StringBuilder()
     var i: Int64 = 0

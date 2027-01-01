@@ -7,14 +7,14 @@ package mutsumi_outbound.adapter.outboundgroup
 //   - EmptyFallback 为 Option<constant.Proxy>（Go C.Proxy nil 语义）；
 //     GetProxies 空时无 fallback 抛 IllegalStateException（Go 会返回含 nil
 //     的切片，后续必然空指针）；
-//   - regexp2 → std.regex.Regex（部分匹配语义一致）；
+//   - regexp2 → NfaRegex（部分匹配语义一致）；
 //   - Go strings.EqualFold → toAsciiLower 比较（类型名均 ASCII）；
 //   - time.Since(failedTime) → unix ms 差值；atomic.Bool → AtomicBool；
 //   - URLTest 并发收集：proxy.URLTest 吞错返回 0（成功恒 >=1ms，adapter.cj
 //     实证），t != 0 ⟺ Go err == nil。
 
 import std.collection.{ArrayList, HashSet, HashMap}
-import std.regex.Regex
+import mutsumi_base.common.regex.NfaRegex
 import std.sync.{AtomicBool, Mutex}
 import std.time.DateTime
 
@@ -79,8 +79,8 @@ private func groupBaseOptionToBaseOption(opt: GroupBaseOption): outbound.BaseOpt
 public open class GroupBase <: outbound.Base {
     private let hiddenV: Bool
     private let iconV: String
-    private let filterRegs: Array<Regex>
-    private let excludeFilterRegs: Array<Regex>
+    private let filterRegs: Array<NfaRegex>
+    private let excludeFilterRegs: Array<NfaRegex>
     private let excludeTypeArray: Array<String>
     protected let providersV: Array<P.ProxyProvider>
     private let failedTestMu: Mutex
@@ -105,18 +105,18 @@ public open class GroupBase <: outbound.Base {
         }
         this.excludeTypeArray = excludeTypeArray
 
-        let excludeFilterRegs = ArrayList<Regex>()
+        let excludeFilterRegs = ArrayList<NfaRegex>()
         if (opt.ExcludeFilter != "") {
             for (excludeFilter in opt.ExcludeFilter.split("`")) {
-                excludeFilterRegs.add(Regex(excludeFilter))
+                excludeFilterRegs.add(NfaRegex(excludeFilter))
             }
         }
         this.excludeFilterRegs = excludeFilterRegs.toArray()
 
-        let filterRegs = ArrayList<Regex>()
+        let filterRegs = ArrayList<NfaRegex>()
         if (opt.Filter != "") {
             for (f in opt.Filter.split("`")) {
-                filterRegs.add(Regex(f))
+                filterRegs.add(NfaRegex(f))
             }
         }
         this.filterRegs = filterRegs.toArray()
