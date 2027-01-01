@@ -4,11 +4,9 @@ package mutsumi_core.dns
 import mutsumi_base.common.context
 import mutsumi_base.common.dnsmsg
 import mutsumi_base.common.net
-import mutsumi_base.common.netip
 import mutsumi_core.component.resolver
 import mutsumi_log.log
 import std.collection.{ArrayList, HashMap}
-import std.fs
 import std.sync.Mutex
 
 public const SystemDnsFlushTime: Int64 = 5 * 60 * 1000 // 5 分钟（毫秒）

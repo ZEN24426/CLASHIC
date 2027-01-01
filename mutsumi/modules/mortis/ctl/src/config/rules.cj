@@ -13,33 +13,11 @@ package mortis_ctl.config
 //    转为 (Option<Config>, Option<Exception>)。
 // 6. AuthUser 内聚于本包（上游 component/auth 未移植，仅 hub 需要）。
 
-import std.collection.{ArrayList, HashMap, HashSet}
-import std.sort.sort
-import std.time.DateTime
+import std.collection.{ArrayList, HashMap}
 
-import mutsumi_outbound.adapter.{NewProxy, ProxyOption}
-import mutsumi_outbound.adapter.outbound
-import mutsumi_outbound.adapter.outboundgroup
-import mutsumi_outbound.adapter.provider
-import mutsumi_base.common.net
-import mutsumi_base.common.netip
-import mutsumi_base.common.orderedmap.OrderedMap
-import mutsumi_base.common.url
-import mutsumi_base.common.utils
-import mutsumi_core.component.cidr
-import mutsumi_core.component.fakeip
-import mutsumi_core.component.geodata
-import mutsumi_core.component.process
-import mutsumi_core.component.resolver
-import mutsumi_core.component.sniffer
-import mutsumi_core.component.trie
 import mutsumi_contract.constant
 import mutsumi_contract.constant.provider as P
-import mutsumi_contract.constant.sniffer as snifferTypes
-import mutsumi_core.dns
-import mutsumi_inbound.listener.config as LC
 import mutsumi_inbound.listener.inbound as IN
-import mutsumi_log.log
 import raana_clash
 import mutsumi_core.rules as R
 import mutsumi_core.rules.common as RC

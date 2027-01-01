@@ -3,6 +3,10 @@ package mutsumi_base.win_net
 import std.collection.{ArrayList, HashSet}
 import mutsumi_base.common.netip
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: ArrayList<Int64>, _: HashSet<Int64>, _: netip.Addr): Unit {
+}
 @When[os == "Windows"]
 @C
 foreign func GetAdaptersAddresses(family: UInt32, flags: UInt32, reserved: CPointer<Unit>,

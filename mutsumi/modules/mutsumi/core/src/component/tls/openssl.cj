@@ -127,9 +127,6 @@ foreign func SSL_set_bio(ssl: CPointer<Unit>, rbio: CPointer<Unit>, wbio: CPoint
 foreign func SSL_ctrl(ssl: CPointer<Unit>, cmd: Int32, larg: IntNative, parg: CString): IntNative
 
 @C
-foreign func SSL_set1_host(ssl: CPointer<Unit>, host: CString): Int32
-
-@C
 foreign func SSL_connect(ssl: CPointer<Unit>): Int32
 
 @C
@@ -238,6 +235,9 @@ foreign func X509_STORE_CTX_get0_param(ctx: CPointer<Unit>): CPointer<Unit>
 foreign func X509_VERIFY_PARAM_set1_host(param: CPointer<Unit>, name: CString, namelen: IntNative): Int32
 
 @C
+foreign func X509_VERIFY_PARAM_set1_ip(param: CPointer<Unit>, ip: CPointer<UInt8>, ipsize: IntNative): Int32
+
+@C
 foreign func OPENSSL_sk_new_null(): CPointer<Unit>
 
 @C
@@ -245,7 +245,6 @@ foreign func OPENSSL_sk_push(sk: CPointer<Unit>, p: CPointer<Unit>): Int32
 
 @C
 foreign func OPENSSL_sk_free(sk: CPointer<Unit>): Unit
-
 
 // ===== 常量（openssl 头文件语义对齐）=====
 
@@ -298,7 +297,7 @@ let TLS1_2_VERSION_HEX: IntNative = 0x0303
 
 // ===== 底层辅助 =====
 
-// String → C 字符串（NUL 结尾；LibC.mallocCString 分配，交给 SSL_ctrl/SSL_set1_host
+// String → C 字符串（NUL 结尾；LibC.mallocCString 分配，交给 SSL_ctrl/X509_VERIFY_PARAM
 // 内部复制后由调用方在 finally 中 freeCString 释放）。
 func toCString(s: String): CString {
     return unsafe { LibC.mallocCString(s) }
@@ -308,6 +307,29 @@ func freeCString(p: CString): Unit {
     if (!p.isNull()) {
         unsafe { free(p) }
     }
+}
+
+// sslSetVerifyHost：非弃用接口等价实现 OpenSSL 4.0 的 SSL_set1_host（ssl/ssl_lib.c）：
+// 先清空已有 host 与 IP 参数；host 非空时先试 IP 字面量（X509_VERIFY_PARAM_set1_ip_asc），
+// 否则按 DNS 名 X509_VERIFY_PARAM_set1_host（namelen=0 走 strlen 与通配符规则）。返回 1 成功。
+func sslSetVerifyHost(ssl: CPointer<Unit>, host: CString): Int32 {
+    let param = unsafe { SSL_get0_param(ssl) }
+    if (param.isNull()) {
+        return 0
+    }
+    let nullStr = unsafe { CString(CPointer<UInt8>()) }
+    unsafe {
+        let _ = X509_VERIFY_PARAM_set1_host(param, nullStr, 0)
+        let _ = X509_VERIFY_PARAM_set1_ip(param, CPointer<UInt8>(), 0)
+    }
+    if (host.isNull()) {
+        return 1
+    }
+    let ipRc = unsafe { X509_VERIFY_PARAM_set1_ip_asc(param, host) }
+    if (ipRc != 0) {
+        return ipRc
+    }
+    return unsafe { X509_VERIFY_PARAM_set1_host(param, host, 0) }
 }
 
 // CPointer<UInt8> 前 n 字节 → String（ALPN 等短串）

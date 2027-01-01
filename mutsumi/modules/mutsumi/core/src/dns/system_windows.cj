@@ -1,5 +1,6 @@
 package mutsumi_core.dns
 
+@When[os == "Windows"]
 import mutsumi_base.win_net
 
 @When[os == "Windows"]

@@ -6,6 +6,12 @@ import std.time.DateTime
 import mutsumi_base.common.netip
 import mutsumi_base.common.pool.{CopyArrayToRaw, CopyRawToArray, RawSlab}
 
+// 仅在非 Windows 目标引用 Windows 专用导入，避免未用导入告警且不影响包依赖扫描。
+@When[os != "Windows"]
+public func _winOnlyImportAnchor(_: IPAddress, _: IPSocketAddress, _: SocketAddress, _: SocketTimeoutException, _: TcpServerSocket, _: TcpSocket, _: Mutex, _: DateTime, _: netip.Addr, _: RawSlab): Unit {
+    let _: (Array<Byte>, Int64, CPointer<UInt8>, Int64) -> Unit = CopyArrayToRaw
+    let _: (CPointer<UInt8>, Array<Byte>, Int64, Int64) -> Unit = CopyRawToArray
+}
 @When[os == "Windows"]
 public let NtcSolIp: Int32 = 0
 @When[os == "Windows"]
