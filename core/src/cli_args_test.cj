@@ -44,7 +44,7 @@ import std.unittest.testmacro.*
     }
 
     @TestCase func testVersionStringMatchesCoreVersion() {
-        @Assert(CLASHIC_CORE_VERSION, "2.1.1")
+        @Assert(CLASHIC_CORE_VERSION, "2.2.0")
     }
 
     @TestCase func testMcpSubcommand() {
