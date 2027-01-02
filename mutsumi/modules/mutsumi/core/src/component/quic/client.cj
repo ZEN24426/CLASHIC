@@ -24,7 +24,7 @@ let PollQuicDrain: Int64 = 512
 // 以及 WriteStream 单帧的切分粒度。旧形态没有这两个上限：整块用户数据编码成一个帧、
 // 所有待发帧再拼成一个包，拼出来的"包"实测到 16KB~200KB。
 let QuicMaxPacketBytes: Int64 = 1200
-let QuicMaxFrameBytes: Int64 = 1150
+public let QuicMaxFrameBytes: Int64 = 1150
 // PTO（RFC 9002 §6.2）：单次探测最多重发 2 个包，退避指数封顶 8（×256）。
 let MaxPtoProbes: Int64 = 2
 let MaxPtoBackoff: Int64 = 8

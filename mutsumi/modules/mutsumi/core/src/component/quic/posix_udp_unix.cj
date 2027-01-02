@@ -753,7 +753,7 @@ public class PosixUdp {
 
     // 仅测试用：强制把 GSO 标成不可用，走 sendmmsg 逐条降级路径。
     @When[os == "Linux" && (env == "gnu" || env == "android")]
-    func ForceDisableGso(): Unit {
+    public func ForceDisableGso(): Unit {
         gsoOff = true
     }
 
