@@ -3,7 +3,7 @@ package mutsumi_core.component.geodata
 // 对齐 mihomo component/geodata/utils.go：geoMode/geoLoaderName/geoSiteMatcher
 // 全局态、Verify、LoadGeoSiteMatcher/LoadGeoIPMatcher（双层 singleflight）与缓存清理。
 
-import std.sync.{Mutex, AtomicBool, AtomicInt64}
+import std.sync.{Mutex, AtomicBool}
 
 import mutsumi_base.common.singleflight.Group
 import mutsumi_base.common.utils.{ToLower, TrimSpace}
@@ -15,19 +15,17 @@ private let geoMode: AtomicBool = AtomicBool(false)
 private let geoParamMutex: Mutex = Mutex()
 private var geoLoaderName: String = "memconservative"
 private var geoSiteMatcher: String = "succinct"
-private let geoSiteGeneration: AtomicInt64 = AtomicInt64(0)
-private let geoIPGeneration: AtomicInt64 = AtomicInt64(0)
 
 public func GeodataMode(): Bool {
     return geoMode.load()
 }
 
 public func GeoSiteGeneration(): Int64 {
-    return geoSiteGeneration.load()
+    return constant.GeoSiteGeneration()
 }
 
 public func GeoIPGeneration(): Int64 {
-    return geoIPGeneration.load()
+    return constant.GeoIPGeneration()
 }
 
 public func LoaderName(): String {
@@ -265,11 +263,11 @@ public func LoadGeoIPMatcher(country: String): (Option<router.IPMatcher>, Option
 public func ClearGeoSiteCache(): Unit {
     loadGeoSiteMatcherListSF.Reset()
     loadGeoSiteMatcherSF.Reset()
-    geoSiteGeneration.fetchAdd(1)
+    constant.BumpGeoSiteGeneration()
 }
 
 // ClearGeoIPCache 对齐 utils.go ClearGeoIPCache。
 public func ClearGeoIPCache(): Unit {
     loadGeoIPMatcherSF.Reset()
-    geoIPGeneration.fetchAdd(1)
+    constant.BumpGeoIPGeneration()
 }

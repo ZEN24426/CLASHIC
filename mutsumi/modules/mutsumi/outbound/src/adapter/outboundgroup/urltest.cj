@@ -73,12 +73,17 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
     public override func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
         let proxy = fast(true)
         var c: constant.Conn
+        let t0 = nowMs()
         try {
             c = proxy.DialContext(ctx, metadata)
         } catch (e: Exception) {
+            if (noteDialFailure(proxy.Name())) {
+                fastSingle.Reset()
+            }
             onDialFailed(proxy.Type(), e, { => healthCheck() })
             throw e
         }
+        noteDialSuccess(proxy.Name(), nowMs() - t0)
         c.AppendToChains(this)
 
         if (net.NeedHandshake(c)) {
@@ -86,6 +91,9 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
                 if (err.isNone()) {
                     onDialSuccess()
                 } else {
+                    if (noteDialFailure(proxy.Name())) {
+                        fastSingle.Reset()
+                    }
                     onDialFailed(proxy.Type(), err.getOrThrow(), { => healthCheck() })
                 }
             })
@@ -98,12 +106,17 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
     public override func ListenPacketContext(ctx: context.Context, metadata: constant.Metadata): constant.PacketConn {
         let proxy = fast(true)
         let pc: constant.PacketConn
+        let t0 = nowMs()
         try {
             pc = proxy.ListenPacketContext(ctx, metadata)
         } catch (e: Exception) {
+            if (noteDialFailure(proxy.Name())) {
+                fastSingle.Reset()
+            }
             onDialFailed(proxy.Type(), e, { => healthCheck() })
             throw e
         }
+        noteDialSuccess(proxy.Name(), nowMs() - t0)
         pc.AppendToChains(this)
 
         return pc
@@ -121,9 +134,20 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
         fastSingle.Reset()
     }
 
+    // effScore：EWMA 延迟 + 抖动综合分；被动健康档尚无样本时回落到 provider 延迟。
+    private func effScore(p: constant.Proxy): Float64 {
+        let s = healthV.score(p.Name())
+        if (s.isSome()) {
+            return s.getOrThrow()
+        }
+        return Float64(p.LastDelayForTestUrl(testUrlV))
+    }
+
     func fast(touch: Bool): constant.Proxy {
         let (elmOpt, _, shared) = fastSingle.Do({ =>
-            let proxies = GetProxies(touch)
+            let all = GetProxies(touch)
+            // 熔断中的节点此刻不参与选路；全部熔断时退化为最早到期者（tracker 保证非空）。
+            let proxies = breakerFilter(all, nowMs())
             if (selectedV != "") {
                 for (proxy in proxies) {
                     if (!proxy.AliveForTestUrl(testUrlV)) {
@@ -137,7 +161,7 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
             }
 
             var fastP = proxies[0]
-            var minDelay = fastP.LastDelayForTestUrl(testUrlV)
+            var minScore = effScore(fastP)
             var fastNotExist = true
 
             for (proxy in proxies[1..proxies.size]) {
@@ -149,13 +173,13 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
                     continue
                 }
 
-                let delay = proxy.LastDelayForTestUrl(testUrlV)
-                if (delay < minDelay) {
+                let s = effScore(proxy)
+                if (s < minScore) {
                     fastP = proxy
-                    minDelay = delay
+                    minScore = s
                 }
             }
-            // tolerance（UInt32 域比较避免 UInt16 + 溢出）
+            // tolerance（综合分域比较；UInt16 相加会溢出，故不落回 UInt16 域）
             var keepFastNode = true
             if (fastNodeV.isNone()) {
                 keepFastNode = false
@@ -167,8 +191,7 @@ public class URLTest <: GroupBase & ProxyGroup & SelectAble {
                 keepFastNode = false
             }
             if (fastNodeV.isSome() &&
-                UInt32(fastNodeV.getOrThrow().LastDelayForTestUrl(testUrlV)) >
-                UInt32(fastP.LastDelayForTestUrl(testUrlV)) + UInt32(toleranceV)) {
+                effScore(fastNodeV.getOrThrow()) > minScore + Float64(toleranceV)) {
                 keepFastNode = false
             }
             if (keepFastNode) {
