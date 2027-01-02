@@ -218,6 +218,10 @@ public class NativeTcpConn <: Conn & WriteCloser & SlabConn {
         return (0, None, false)
     }
 
+    public func SpliceN(_: NativeTcpConn, _: Int64): (Int64, Option<Exception>, Bool) {
+        return (0, None, false)
+    }
+
     public func NativePeer(): Option<NativeTcpConn> { return Some(this) }
 
     public func PendingSlab(_: RawSlab): (Int64, Option<Exception>) { return (0, None) }

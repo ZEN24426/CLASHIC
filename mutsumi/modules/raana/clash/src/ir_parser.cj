@@ -718,10 +718,18 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
         cleanedSb.append("\n")
     }
     let text = cleanedSb.toString()
+    // FastExtractRules：顶层 rules 块序列单次流式收集（跳过逐行 YLine/Any 装箱与二遍拷贝）；
+    // 结构复杂时返回 None，无缝回退通用 YAML 解析器。
+    var parseText = text
+    var fastRules: Option<ArrayList<String>> = None
+    if (let Some((ft, fr)) <- yaml.FastExtractRules(text)) {
+        parseText = ft
+        fastRules = Some(fr)
+    }
 
     let rootAny: Any
     try {
-        rootAny = yaml.Unmarshal(text)
+        rootAny = yaml.Unmarshal(parseText)
     } catch (e: Exception) {
         let errLine = extractLineNumber(e.message)
         let origLine = if (errLine > 0) { errLine + directiveLines } else { 0 }
@@ -739,6 +747,11 @@ public func parseClashIR(buf: Array<Byte>): (Option<ClashIR>, Option<Exception>)
 
     let ir = ClashIR()
     var proxyIdx: Int64 = 0
+    if (let Some(fr) <- fastRules) {
+        for (r in fr) {
+            ir.rules.add(r)
+        }
+    }
 
     for ((rawKey, val) in root) {
         var onlyColons = (rawKey.size > 0)

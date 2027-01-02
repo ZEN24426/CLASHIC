@@ -177,9 +177,21 @@ foreign func free(p: CPointer<UInt8>): Unit
 @C
 foreign func sigaction(sig: Int32, act: CPointer<UInt8>, oldAct: CPointer<UInt8>): Int32
 
-@When[os == "Linux" && arch == "x86_64"]
+@When[os == "Linux"]
 @C
-foreign func syscall(num: Int64, a1: Int64): Int64
+foreign func pipe2(fds: CPointer<Int32>, flags: Int32): Int32
+
+@When[os == "Linux"]
+@C
+foreign func poll(fds: CPointer<UInt8>, nfds: UIntNative, timeout: Int32): Int32
+
+@When[os == "Linux"]
+@C
+foreign func read(fd: Int32, buf: CPointer<UInt8>, count: UIntNative): IntNative
+
+@When[os == "Linux"]
+@C
+foreign func write(fd: Int32, buf: CPointer<UInt8>, count: UIntNative): IntNative
 
 // Linux x86_64 signal handlers are two tiny machine-code stubs (SIGINT at +0, SIGTERM at +64) doing
 // "movabs rax, flagAddr; mov [rax], edi; ret". Code lives in an RX-only page (written RW, then
@@ -190,10 +202,16 @@ class StopSignalSource {
     var page: CPointer<UInt8> = CPointer<UInt8>()
     var flagPage: CPointer<UInt8> = CPointer<UInt8>()
     var sigSet: Option<signal.SignalSet> = None
+    // Linux self-pipe: raw signal stubs write one byte so the main task can block in poll(-1)
+    // instead of sleeping 5ms per iteration. -1 means the SignalSet fallback is in use.
+    var pipeR: Int32 = -1
+    var pipeW: Int32 = -1
 }
 
 @When[os == "Linux" && arch == "x86_64"]
-func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagAddr: UInt64): Bool {
+func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagAddr: UInt64, writeFd: Int32): Bool {
+    // movabs rax, flagAddr ; mov [rax], edi ; mov rsi, rax ; mov edi, writeFd
+    // mov edx, 1 ; mov eax, 1 ; syscall ; ret  — records the signal and wakes poll via self-pipe.
     unsafe {
         (page + stubOffset).write(UInt8(0x48))
         (page + stubOffset + 1).write(UInt8(0xB8))
@@ -204,7 +222,28 @@ func writeRawStopStub(page: CPointer<UInt8>, stubOffset: Int64, flagAddr: UInt64
         }
         (page + stubOffset + 10).write(UInt8(0x89))
         (page + stubOffset + 11).write(UInt8(0x38))
-        (page + stubOffset + 12).write(UInt8(0xC3))
+        (page + stubOffset + 12).write(UInt8(0x48))
+        (page + stubOffset + 13).write(UInt8(0x89))
+        (page + stubOffset + 14).write(UInt8(0xC6))
+        (page + stubOffset + 15).write(UInt8(0xBF))
+        var fdv = UInt32(writeFd)
+        for (i in 0..4) {
+            (page + stubOffset + 16 + i).write(UInt8(fdv & UInt32(0xff)))
+            fdv = fdv >> 8
+        }
+        (page + stubOffset + 20).write(UInt8(0xBA))
+        (page + stubOffset + 21).write(UInt8(1))
+        for (i in 22..25) {
+            (page + stubOffset + i).write(UInt8(0))
+        }
+        (page + stubOffset + 25).write(UInt8(0xB8))
+        (page + stubOffset + 26).write(UInt8(1))
+        for (i in 27..30) {
+            (page + stubOffset + i).write(UInt8(0))
+        }
+        (page + stubOffset + 30).write(UInt8(0x0F))
+        (page + stubOffset + 31).write(UInt8(0x05))
+        (page + stubOffset + 32).write(UInt8(0xC3))
     }
     true
 }
@@ -253,13 +292,41 @@ func createStopSignalSource(): StopSignalSource {
         unsafe { munmap(flagPage, UIntNative(4096)) }
         return armSignalSetStopSource(s)
     }
+    let pipeMem = unsafe { malloc(UIntNative(8)) }
+    if (unsafe { pipeMem.isNull() }) {
+        unsafe {
+            munmap(codePage, UIntNative(4096))
+            munmap(flagPage, UIntNative(4096))
+        }
+        return armSignalSetStopSource(s)
+    }
+    let fds = unsafe { CPointer<Int32>(pipeMem) }
+    let pipeOk = unsafe { pipe2(fds, 2048 | 524288) } == 0 // O_NONBLOCK | O_CLOEXEC
+    var pipeR: Int32 = -1
+    var pipeW: Int32 = -1
+    if (pipeOk) {
+        pipeR = unsafe { fds.read() }
+        pipeW = unsafe { (fds + 1).read() }
+    }
+    unsafe { free(pipeMem) }
+    if (!pipeOk) {
+        unsafe {
+            munmap(codePage, UIntNative(4096))
+            munmap(flagPage, UIntNative(4096))
+        }
+        return armSignalSetStopSource(s)
+    }
+    // Dedicated non-zero wake byte for startup-failure notification (flag words stay clean).
+    unsafe { (flagPage + 16).write(UInt8(1)) }
     let flagBase = UInt64(flagPage.toUIntNative())
     let base = UInt64(codePage.toUIntNative())
-    let written = writeRawStopStub(codePage, 0, flagBase) && writeRawStopStub(codePage, 64, flagBase + 4)
+    let written = writeRawStopStub(codePage, 0, flagBase, pipeW) && writeRawStopStub(codePage, 64, flagBase + 4, pipeW)
     let executable = written && unsafe { mprotect(codePage, UIntNative(4096), 5) } == 0
     if (executable && registerRawStopHandler(2, base) && registerRawStopHandler(15, base + 64)) {
         s.page = codePage
         s.flagPage = flagPage
+        s.pipeR = pipeR
+        s.pipeW = pipeW
         return s
     }
     registerRawStopHandler(2, 0)
@@ -294,32 +361,62 @@ func pollSignalSetStopSource(s: StopSignalSource): Int64 {
     0
 }
 
-@When[os == "Linux" && arch == "x86_64"]
+@When[os == "Linux"]
+func wakeStopSignal(s: StopSignalSource): Unit {
+    if (s.pipeW >= 0 && !s.flagPage.isNull()) {
+        // Non-blocking write; a full pipe already guarantees a pending wakeup.
+        let _ = unsafe { write(s.pipeW, s.flagPage + 16, UIntNative(1)) }
+    }
+}
+
+@When[os != "Linux"]
+func wakeStopSignal(s: StopSignalSource): Unit {
+    let _ = s
+}
+
+@When[os == "Linux"]
 func pollStopSignal(s: StopSignalSource): Int64 {
-    if (!s.flagPage.isNull()) {
-        let flags = CPointer<Int32>(s.flagPage)
-        let sigTermHit = unsafe { (flags + 1).read() } != 0
-        let sigIntHit = unsafe { flags.read() } != 0
-        // Opaque external libc syscall prevents LTO from hoisting the flag loads out of the poll loop.
-        let _ = unsafe { syscall(39, 0) }
-        if (sigTermHit) {
-            return 15
+    if (s.pipeR >= 0 && !s.flagPage.isNull()) {
+        let pfd = unsafe { malloc(UIntNative(8)) }
+        if (!unsafe { pfd.isNull() }) {
+            // struct pollfd { int fd; short events; short revents; }
+            unsafe {
+                CPointer<Int32>(pfd).write(s.pipeR)
+                CPointer<Int16>(pfd + 4).write(Int16(1)) // POLLIN
+                CPointer<Int16>(pfd + 6).write(Int16(0))
+            }
+            while (true) {
+                let rc = unsafe { poll(pfd, UIntNative(1), -1) }
+                if (rc < 0) {
+                    continue
+                }
+                let revents = unsafe { CPointer<Int16>(pfd + 6).read() }
+                if ((revents & Int16(1)) != 0) {
+                    let drain = unsafe { malloc(UIntNative(16)) }
+                    if (!unsafe { drain.isNull() }) {
+                        let _ = unsafe { read(s.pipeR, drain, UIntNative(16)) }
+                        unsafe { free(drain) }
+                    }
+                    let flags = CPointer<Int32>(s.flagPage)
+                    let sigTermHit = unsafe { (flags + 1).read() } != 0
+                    let sigIntHit = unsafe { flags.read() } != 0
+                    unsafe { free(pfd) }
+                    if (sigTermHit) {
+                        return 15
+                    }
+                    if (sigIntHit) {
+                        return 2
+                    }
+                    // Wake byte without a signal (e.g. startup failure): let caller re-check flags.
+                    return 0
+                }
+            }
         }
-        if (sigIntHit) {
-            return 2
-        }
-        sleep(Duration.millisecond * 5)
-        return 0
     }
     pollSignalSetStopSource(s)
 }
 
 @When[os != "Linux"]
-func pollStopSignal(s: StopSignalSource): Int64 {
-    pollSignalSetStopSource(s)
-}
-
-@When[os == "Linux" && arch != "x86_64"]
 func pollStopSignal(s: StopSignalSource): Int64 {
     pollSignalSetStopSource(s)
 }
@@ -416,6 +513,9 @@ func runStandalone(configPath: String): Unit {
             stBox.mux.lock()
             stBox.startupDone = true
             stBox.mux.unlock()
+            if (stFailed.load()) {
+                wakeStopSignal(stopSrc)
+            }
         }
     }
     var shutdown = false

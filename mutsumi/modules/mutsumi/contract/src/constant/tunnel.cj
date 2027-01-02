@@ -50,3 +50,9 @@ public interface Tunnel {
     func HandleUDPPacket(packet: UDPPacket, metadata: Metadata): Unit
     func NatTable(): NatTableT
 }
+
+// PlainHTTPDialer：明文 HTTP 直连拨号扩展。实现方需完成完整规则匹配、
+// Anti-Loop 检查、节点路由拨号与 statistic 统计包装，返回包装后的远端连接。
+public interface PlainHTTPDialer {
+    func DialPlainHTTP(srcConn: net.Conn, metadata: Metadata): (Option<net.Conn>, Option<Exception>)
+}

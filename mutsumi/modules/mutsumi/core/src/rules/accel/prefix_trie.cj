@@ -21,7 +21,9 @@ public class PrefixTrieNode {
     public var bitLen: Int64
     public var left: Int64
     public var right: Int64
-    public let values: ArrayList<Int64>
+    // 稀疏布局：首值内联、多值才懒建 ArrayList，避免每节点无条件分配一个列表。
+    public var firstVal: Int64 = -1
+    public var moreVals: Option<ArrayList<Int64>> = None
 
     public init(hi: UInt64, lo: UInt64, bitLen: Int64) {
         this.hi = hi
@@ -29,7 +31,6 @@ public class PrefixTrieNode {
         this.bitLen = bitLen
         this.left = -1
         this.right = -1
-        this.values = ArrayList<Int64>()
     }
 }
 
@@ -70,21 +71,21 @@ public class PrefixTrie {
                 let mid = newNode(ih, il, lcp)
                 linkChild(mid, bitAt(n.hi, n.lo, lcp), cur)
                 let leaf = newNode(mh, ml, bits)
-                nodes[leaf].values.add(ruleIdx)
+                addValue(leaf, ruleIdx)
                 linkChild(mid, bitAt(mh, ml, lcp), leaf)
                 linkFromParent(parent, parentSide, mid)
                 inserted += 1
                 return
             }
             if (n.bitLen == bits) {
-                nodes[cur].values.add(ruleIdx)
+                addValue(cur, ruleIdx)
                 inserted += 1
                 return
             }
             if (n.bitLen > bits) {
                 // 目标前缀是 cur 的严格前缀 → 在 bits 处分裂，值落在中间节点
                 let mid = newNode(mh, ml, bits)
-                nodes[mid].values.add(ruleIdx)
+                addValue(mid, ruleIdx)
                 linkChild(mid, bitAt(n.hi, n.lo, bits), cur)
                 linkFromParent(parent, parentSide, mid)
                 inserted += 1
@@ -96,7 +97,7 @@ public class PrefixTrie {
             let child = if (b == 0) { n.left } else { n.right }
             if (child < 0) {
                 let leaf = newNode(mh, ml, bits)
-                nodes[leaf].values.add(ruleIdx)
+                addValue(leaf, ruleIdx)
                 linkChild(cur, b, leaf)
                 inserted += 1
                 return
@@ -115,14 +116,33 @@ public class PrefixTrie {
             if (lcp < lim) {
                 return
             }
-            for (v in n.values) {
-                out.add(v)
+            if (n.firstVal >= 0) {
+                out.add(n.firstVal)
+            }
+            if (let Some(a) <- n.moreVals) {
+                for (v in a) {
+                    out.add(v)
+                }
             }
             if (n.bitLen >= maxBits) {
                 return
             }
             let b = bitAt(qHi, qLo, n.bitLen)
             cur = if (b == 0) { n.left } else { n.right }
+        }
+    }
+
+    private func addValue(nodeIdx: Int64, ruleIdx: Int64): Unit {
+        let n = nodes[nodeIdx]
+        if (n.firstVal < 0) {
+            n.firstVal = ruleIdx
+        } else if (let Some(a) <- n.moreVals) {
+            a.add(ruleIdx)
+        } else {
+            let a = ArrayList<Int64>()
+            a.add(n.firstVal)
+            a.add(ruleIdx)
+            n.moreVals = Some(a)
         }
     }
 

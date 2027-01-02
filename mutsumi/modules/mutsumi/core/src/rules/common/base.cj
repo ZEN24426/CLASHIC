@@ -34,14 +34,8 @@ func containsStr(arr: Array<String>, s: String): Bool {
     return false
 }
 
-func trimArr(arr: Array<String>): ArrayList<String> {
-    let r = ArrayList<String>()
-    for (e in arr) {
-        r.add(trimSpaces(e))
-    }
-    return r
-}
-
+// splitTrimComma：按 ASCII 逗号切分并去掉每段两端 ASCII 空格；直接走字节切片，
+// 不分配中间 Array<Rune>（逗号/空格均为 ASCII，UTF-8 多字节段边界不受影响）。
 func trimSpaces(s: String): String {
     let a = s.toRuneArray()
     var start: Int64 = 0
@@ -64,6 +58,33 @@ func trimSpaces(s: String): String {
     return String(out)
 }
 
+func splitTrimComma(s: String): ArrayList<String> {
+    let b = s.toArray()
+    let n = b.size
+    let out = ArrayList<String>()
+    var i: Int64 = 0
+    while (true) {
+        var start = i
+        while (i < n && b[i] != 0x2C) {
+            i += 1
+        }
+        var end = i
+        while (start < end && b[start] == 0x20) {
+            start += 1
+        }
+        while (end > start && b[end - 1] == 0x20) {
+            end -= 1
+        }
+        out.add(String.fromUtf8(b[start..end]))
+        if (i < n) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return out
+}
+
 public class ParsedRulePayload {
     public let tp: String
     public let payload: String
@@ -81,7 +102,7 @@ public class ParsedRulePayload {
 // ParseRulePayload 拆解规则串；needTarget 控制是否包含 target 段。
 // `tp,payload,target(,params...)` 或 `tp,payload(,params...)`。
 public func ParseRulePayload(ruleRaw: String, needTarget: Bool): ParsedRulePayload {
-    let item = trimArr(ruleRaw.split(","))
+    let item = splitTrimComma(ruleRaw)
     var tp = ""
     var payload = ""
     var target = ""
