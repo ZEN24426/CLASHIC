@@ -7,7 +7,7 @@ import mutsumi_contract.constant
 
 // === IPCIDR / SrcIPCIDR ===
 
-public class IPCIDR <: constant.Rule {
+public class IPCIDR <: constant.Rule & constant.CidrRuleInfo {
     private let ipnet: netip.Prefix
     private let adapterV: String
     private let isSourceIP: Bool
@@ -29,6 +29,19 @@ public class IPCIDR <: constant.Rule {
             return constant.RuleType.SrcIPCIDR
         }
         return constant.RuleType.IPCIDR
+    }
+
+    // CidrRuleInfo：供 rules/accel 折叠连续 CIDR 段时取前缀与属性（不改变匹配语义）。
+    public func CidrPrefix(): netip.Prefix {
+        return ipnet
+    }
+
+    public func CidrIsSource(): Bool {
+        return isSourceIP
+    }
+
+    public func CidrNoResolve(): Bool {
+        return noResolveIP
     }
 
     public func Match(metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Bool, String) {

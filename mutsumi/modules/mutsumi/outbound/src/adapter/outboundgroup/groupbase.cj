@@ -91,6 +91,9 @@ public open class GroupBase <: outbound.Base {
     private let maxFailedTimesV: Int64
     private let emptyFallbackV: Option<constant.Proxy>
 
+    // 被动健康档（熔断 + EWMA 打分）；零后台协程，全部按传入时刻惰性求值。
+    protected let healthV: PassiveHealthTracker
+
     // for GetProxies
     private let getProxiesMutex: Mutex
     private var providerVersions: Array<UInt32>
@@ -140,6 +143,7 @@ public open class GroupBase <: outbound.Base {
         this.testTimeoutV = testTimeout
         this.maxFailedTimesV = maxFailedTimes
         this.emptyFallbackV = opt.EmptyFallback
+        this.healthV = PassiveHealthTracker()
 
         this.getProxiesMutex = Mutex()
         this.providerVersions = Array<UInt32>(0, repeat: UInt32(0))
@@ -395,5 +399,45 @@ public open class GroupBase <: outbound.Base {
         if (!failedTesting.load()) {
             failedTimes = 0
         }
+    }
+
+    // Close：清空被动健康档（熔断与 EWMA 样本随分组生命周期结束而作废）。
+    public override func Close(): Unit {
+        healthV.clear()
+        super.Close()
+    }
+
+    // noteDialSuccess：把一次成功往返写进被动健康档。
+    protected func noteDialSuccess(name: String, rttMs: Int64): Unit {
+        healthV.recordSuccess(name, rttMs)
+    }
+
+    // noteDialFailure：把一次失败/超时写进被动健康档；返回该节点此刻是否已开闸，
+    // 调用方据此立刻失效自身的选路缓存（否则要等 singledo 窗口到期才切换）。
+    protected func noteDialFailure(name: String): Bool {
+        let at = nowMs()
+        healthV.recordFailure(name, at)
+        return healthV.isOpen(name, at)
+    }
+
+    // breakerFilter：剔除此刻熔断中的节点；全部熔断时退化为开闸最早到期者
+    // （由 tracker 保证非空），绝不返回空数组。
+    protected func breakerFilter(proxies: Array<constant.Proxy>, at: Int64): Array<constant.Proxy> {
+        let names = Array<String>(proxies.size, { i: Int64 => proxies[i].Name() })
+        let keep = healthV.filterAvailable(names, at)
+        if (keep.size == proxies.size) {
+            return proxies
+        }
+        let out = ArrayList<constant.Proxy>()
+        var j: Int64 = 0
+        var i: Int64 = 0
+        while (i < proxies.size) {
+            if (j < keep.size && keep[j] == names[i]) {
+                out.add(proxies[i])
+                j += 1
+            }
+            i += 1
+        }
+        return out.toArray()
     }
 }

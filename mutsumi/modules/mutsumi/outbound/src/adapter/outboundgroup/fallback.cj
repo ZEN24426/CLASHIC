@@ -42,12 +42,15 @@ public class Fallback <: GroupBase & ProxyGroup & SelectAble {
     public override func DialContext(ctx: context.Context, metadata: constant.Metadata): constant.Conn {
         let proxy = findAliveProxy(true)
         var c: constant.Conn
+        let t0 = nowMs()
         try {
             c = proxy.DialContext(ctx, metadata)
         } catch (e: Exception) {
+            noteDialFailure(proxy.Name())
             onDialFailed(proxy.Type(), e, { => healthCheck() })
             throw e
         }
+        noteDialSuccess(proxy.Name(), nowMs() - t0)
         c.AppendToChains(this)
 
         if (net.NeedHandshake(c)) {
@@ -55,6 +58,7 @@ public class Fallback <: GroupBase & ProxyGroup & SelectAble {
                 if (err.isNone()) {
                     onDialSuccess()
                 } else {
+                    noteDialFailure(proxy.Name())
                     onDialFailed(proxy.Type(), err.getOrThrow(), { => healthCheck() })
                 }
             })
@@ -67,12 +71,15 @@ public class Fallback <: GroupBase & ProxyGroup & SelectAble {
     public override func ListenPacketContext(ctx: context.Context, metadata: constant.Metadata): constant.PacketConn {
         let proxy = findAliveProxy(true)
         let pc: constant.PacketConn
+        let t0 = nowMs()
         try {
             pc = proxy.ListenPacketContext(ctx, metadata)
         } catch (e: Exception) {
+            noteDialFailure(proxy.Name())
             onDialFailed(proxy.Type(), e, { => healthCheck() })
             throw e
         }
+        noteDialSuccess(proxy.Name(), nowMs() - t0)
         pc.AppendToChains(this)
 
         return pc
@@ -116,7 +123,9 @@ public class Fallback <: GroupBase & ProxyGroup & SelectAble {
     }
 
     func findAliveProxy(touch: Bool): constant.Proxy {
-        let proxies = GetProxies(touch)
+        let all = GetProxies(touch)
+        // 熔断中的节点此刻不参与选路；全部熔断时退化为最早到期者（tracker 保证非空）。
+        let proxies = breakerFilter(all, nowMs())
         for (proxy in proxies) {
             if (selectedV.size == 0) {
                 if (proxy.AliveForTestUrl(testUrlV)) {

@@ -20,7 +20,7 @@ package mutsumi_core.tunnel
 //     空值将空指针；MiaoMeng 显式报错防 None 解包）。
 
 import std.collection.{ArrayList, HashMap, ReadOnlyList, ReadOnlyMap}
-import std.sync.{Mutex, AtomicReference, Condition}
+import std.sync.{Mutex, AtomicReference, AtomicInt64, Condition}
 
 import mutsumi_base.common.atomic
 import mutsumi_base.common.context
@@ -35,6 +35,7 @@ import mutsumi_core.component.proxydialer
 import mutsumi_core.component.resolver
 import mutsumi_core.component.slowdown
 import mutsumi_core.component.sniffer
+import mutsumi_core.rules.accel
 import mutsumi_contract.constant
 import mutsumi_contract.constant.features
 import mutsumi_contract.constant.provider as P
@@ -59,6 +60,13 @@ internal class tunnelState {
 
     var snifferDispatcher: Option<sniffer.Dispatcher> = None
     var sniffingEnable: Bool = false
+
+    // 规则压缩计划：随规则表一起换代（UpdateRules 重建，其余写侧沿用）。
+    var accelPlans: Option<accel.RuleAccelPlans> = None
+
+    // 规则表代际：与快照同代存放（锁内递增），保证"用哪张表扫"与"用哪代号入键"
+    // 不会被并发写侧撕裂——只把代号放全局原子量会让"读旧表却盖新代号"的条目可达。
+    var gen: Int64 = 0
 }
 
 let state = tunnelState()
@@ -67,6 +75,27 @@ let natTable = nat.New()
 let statusEnum = atomic.NewInt32Enum<TunnelStatus>(TunnelStatus.Suspend)
 let findProcessModeEnum = atomic.NewInt32Enum<process.FindProcessMode>(process.FindProcessMode.FindProcessStrict)
 let ruleUpdateCallback = utils.Callback<P.RuleProvider>()
+
+// providerGen：规则 provider（rule-set）换表代际。provider 是先落数据再 Emit 通知，
+// 故"读到新代号"蕴含"数据已换"，与快照代际一起进缓存键即无陈旧路由。
+let providerGenAtomic = AtomicInt64(0)
+let matchCache = MatchCache(2048)
+
+// RuleGeneration：当前规则表代际（控制面/单测核验失效用）。
+public func RuleGeneration(): Int64 {
+    return currentSnapshot().generation()
+}
+
+// ProviderGeneration：规则 provider 换表代际。
+public func ProviderGeneration(): Int64 {
+    return providerGenAtomic.load()
+}
+
+// 规则 provider（rule-set）换表会改变规则匹配结果，必须与 UpdateRules 同等失效。
+let _ruleProviderWatchdog: () -> Unit = ruleUpdateCallback.Register({ _: P.RuleProvider =>
+    providerGenAtomic.fetchAdd(1)
+    matchCache.clear()
+})
 let udpTimeoutMs: Int64 = 60 * 1000 // default timeout for UDP session（对照 Go 60s）
 
 let udpInitMutex = Mutex()
@@ -94,12 +123,15 @@ public class RuntimeSnapshot {
     private let snapMode: constant.TunnelMode
     private let snapDispatcher: Option<sniffer.Dispatcher>
     private let snapSniffing: Bool
+    private let snapAccel: Option<accel.RuleAccelPlans>
+    private let snapGen: Int64
 
     init(rules!: ReadOnlyList<constant.Rule>, subRules!: ReadOnlyMap<String, Array<constant.Rule>>,
         proxies!: ReadOnlyMap<String, constant.Proxy>, providers!: ReadOnlyMap<String, P.ProxyProvider>,
         ruleProviders!: ReadOnlyMap<String, P.RuleProvider>,
         listeners!: ReadOnlyMap<String, constant.InboundListener>, mode!: constant.TunnelMode,
-        dispatcher!: Option<sniffer.Dispatcher>, sniffing!: Bool) {
+        dispatcher!: Option<sniffer.Dispatcher>, sniffing!: Bool,
+        accelPlans!: Option<accel.RuleAccelPlans>, gen!: Int64) {
         this.snapRules = rules
         this.snapSubRules = subRules
         this.snapProxies = proxies
@@ -109,6 +141,8 @@ public class RuntimeSnapshot {
         this.snapMode = mode
         this.snapDispatcher = dispatcher
         this.snapSniffing = sniffing
+        this.snapAccel = accelPlans
+        this.snapGen = gen
     }
 
     public static func empty(): RuntimeSnapshot {
@@ -118,7 +152,22 @@ public class RuntimeSnapshot {
             providers: HashMap<String, P.ProxyProvider>(),
             ruleProviders: HashMap<String, P.RuleProvider>(),
             listeners: HashMap<String, constant.InboundListener>(),
-            mode: constant.TunnelMode.Rule, dispatcher: None, sniffing: false)
+            mode: constant.TunnelMode.Rule, dispatcher: None, sniffing: false,
+            accelPlans: Some(accel.BuildRuleAccelPlans(Array<constant.Rule>(),
+                HashMap<String, Array<constant.Rule>>())),
+            gen: 0)
+    }
+
+    public func generation(): Int64 {
+        return snapGen
+    }
+
+    // accelPlan：按子表名取本代规则表的压缩计划。
+    public func accelPlan(name: String): accel.RuleAccelPlan {
+        match (snapAccel) {
+            case Some(plans) => return plans.forTable(name)
+            case None => return accel.BuildRuleAccelPlan(Array<constant.Rule>())
+        }
     }
 
     // 热路径读侧：只有查找与计数，交出的是 Option 引用，不给裸容器。
@@ -332,7 +381,7 @@ func snapNowLocked(st: tunnelState): RuntimeSnapshot {
     return RuntimeSnapshot(rules: ArrayList<constant.Rule>(st.rules), subRules: st.subRules,
         proxies: st.proxies, providers: st.providers, ruleProviders: st.ruleProviders,
         listeners: st.listeners, mode: st.mode, dispatcher: st.snifferDispatcher,
-        sniffing: st.sniffingEnable)
+        sniffing: st.sniffingEnable, accelPlans: st.accelPlans, gen: st.gen)
 }
 
 // ---- Tunnel 实例 ----
@@ -440,22 +489,29 @@ public func Listeners(): HashMap<String, constant.InboundListener> {
 // UpdateRules handle update rules
 public func UpdateRules(newRules: Array<constant.Rule>, newSubRule: HashMap<String, Array<constant.Rule>>,
     rp: HashMap<String, P.RuleProvider>): Unit {
+    // 压缩计划在锁外建（只读入参表，不跨代撕裂），换代与清缓存在锁内与快照同批。
+    let plans = accel.BuildRuleAccelPlans(newRules, newSubRule)
     configMux.lock()
     state.rules = newRules
     state.ruleProviders = rp
     state.subRules = newSubRule
+    state.accelPlans = Some(plans)
+    state.gen += 1
     let snap = snapNowLocked(state)
     configMux.unlock()
     publishSnapshot(snap)
+    matchCache.clear()
 }
 
 // ClearRuleProviders 仅清空规则 provider 表（停止路径用，不重置规则/其它 globals）。
 public func ClearRuleProviders(): Unit {
     configMux.lock()
     state.ruleProviders = HashMap<String, P.RuleProvider>()
+    state.gen += 1
     let snap = snapNowLocked(state)
     configMux.unlock()
     publishSnapshot(snap)
+    matchCache.clear()
 }
 
 func ProxiesFn(): HashMap<String, constant.Proxy> {
@@ -850,13 +906,35 @@ enum ScanOutcome {
 // 这一代快照（每操作只在 ResolveMetadata 入口 load 一次），所以 Rematch 重扫的轮数
 // 不再乘上取锁次数；带出快照的是 Proxy/Rule 的对象引用，reload 只整体换表不改这些对象。
 public func matchRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
+    // 代际热缓存：命中即整表扫描归零；未命中才走下面的扫描链，且只在"首轮即定案"
+    // （无 Rematch 改写 metadata）时回填。
+    let key = buildMatchCacheKey(metadata, snap.generation(), providerGenAtomic.load(),
+        constant.GeoSiteGeneration(), constant.GeoIPGeneration())
+    match (matchCache.get(key)) {
+        case Some(e) =>
+            if (replaySideEffects(e, metadata, helper) && e.sameLanding(metadata)) {
+                match (replayOutcome(snap, e, metadata)) {
+                    case Some(ret) => return ret
+                    case None => () // 代理表/展开链与入缓存时不同 → 整表重扫
+                }
+            }
+        case None => ()
+    }
+
+    let counter = CallCounter()
+    let tracked = trackHelper(helper, counter)
     let rematchChain = ArrayList<String>() // 本轮调用的本地态，不跨线程，无须入锁
+    var firstPass = true
     while (true) {
-        let step = scanOnce(snap, metadata, helper, rematchChain)
+        let step = scanOnce(snap, metadata, tracked, rematchChain)
         match (step) {
             case MatchStep.Done(ret) =>
+                if (firstPass) {
+                    storeMatchCache(key, ret, counter, metadata)
+                }
                 return ret
             case MatchStep.MetaUpdate(rematchProxy, rematchRule) =>
+                firstPass = false
                 var connOpt: Option<constant.Conn> = None
                 var dialErr: Option<Exception> = None
                 try {
@@ -877,6 +955,108 @@ public func matchRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helpe
         }
     }
     return (None, None, None) // 不可达
+}
+
+// CallCounter：扫描期副作用计数（ResolveIP / FindProcess 各被触发几次）。
+class CallCounter {
+    var resolve: Int64 = 0
+    var process: Int64 = 0
+}
+
+// trackHelper：包一层计数，供回填缓存时记录"这次扫描动过哪些 metadata 副作用"。
+func trackHelper(helper: constant.RuleMatchHelper, cnt: CallCounter): constant.RuleMatchHelper {
+    var resolveOpt: Option<() -> Unit> = None
+    match (helper.ResolveIP) {
+        case Some(f) =>
+            resolveOpt = Some({ =>
+                cnt.resolve += 1
+                f()
+            })
+        case None => ()
+    }
+    var processOpt: Option<() -> Unit> = None
+    match (helper.FindProcess) {
+        case Some(f) =>
+            processOpt = Some({ =>
+                cnt.process += 1
+                f()
+            })
+        case None => ()
+    }
+    return constant.RuleMatchHelper(resolveOpt, processOpt, helper.CheckPassRule)
+}
+
+// replaySideEffects：命中缓存时把扫描期发生过的副作用重放一遍，metadata 落点随之对齐。
+func replaySideEffects(e: MatchCacheEntry, _: constant.Metadata,
+    helper: constant.RuleMatchHelper): Bool {
+    if (e.didResolve) {
+        match (helper.ResolveIP) {
+            case Some(f) => f()
+            case None => return false
+        }
+    }
+    if (e.didFindProcess) {
+        match (helper.FindProcess) {
+            case Some(f) => f()
+            case None => return false
+        }
+    }
+    return true
+}
+
+// replayOutcome：按当前快照重跑"查代理 + Pass/Rematch 展开 + UDP 支持"，任何一项与
+// 入缓存时不同即返回 None，交回整表重扫。
+func replayOutcome(snap: RuntimeSnapshot, e: MatchCacheEntry, metadata: constant.Metadata): Option<(Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>)> {
+    if (e.miss) {
+        return Some(directOrError(snap))
+    }
+    let ruleOpt = e.rule
+    if (ruleOpt.isNone()) {
+        return None
+    }
+    let adapterOpt = snap.lookupProxy(e.adapterName)
+    if (adapterOpt.isNone()) {
+        return None
+    }
+    let adapter = adapterOpt.getOrThrow()
+    if (adapter.Name() != e.adapterName) {
+        return None
+    }
+    var passHit = false
+    var rematchHit: Option<constant.Proxy> = None
+    var aOpt: Option<constant.Proxy> = Some(adapter)
+    while (aOpt.isSome() && !passHit && rematchHit.isNone()) {
+        let a = aOpt.getOrThrow()
+        if (a.Type() == constant.AdapterType.Pass) {
+            passHit = true
+        } else if (a.Type() == constant.AdapterType.Rematch) {
+            rematchHit = Some(a)
+        } else {
+            aOpt = a.Unwrap(metadata, false)
+        }
+    }
+    if (passHit || rematchHit.isSome()) {
+        return None
+    }
+    if (metadata.NetWork == constant.NetWork.UDP && !adapter.SupportUDP()) {
+        return None
+    }
+    return Some((Some(adapter), Some(ruleOpt.getOrThrow()), None))
+}
+
+func storeMatchCache(key: String, ret: (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>),
+    cnt: CallCounter, metadata: constant.Metadata): Unit {
+    let (proxyOpt, ruleOpt, _) = ret
+    if (proxyOpt.isNone()) {
+        return // DIRECT 兜底缺失属异常态，不入缓存
+    }
+    let miss = ruleOpt.isNone()
+    var adapterName = ""
+    if (!miss) {
+        adapterName = proxyOpt.getOrThrow().Name()
+    }
+    matchCache.put(key, MatchCacheEntry(miss, ruleOpt, adapterName, cnt.resolve > 0, cnt.process > 0,
+        metadata.DstIP, metadata.Process, metadata.ProcessPath, metadata.Uid))
 }
 
 // MatchStep：scanOnce 一轮扫描的产出。Done 表示结果已定（含 miss 的 DIRECT 兜底）；
@@ -921,6 +1101,10 @@ func directOrError(snap: RuntimeSnapshot): (Option<constant.Proxy>, Option<const
 // （Go continue GetRules）；Rematch 元素 → 上抛 Rematch；UDP 且原始 adapter 不支持 →
 // 下一规则。规则表来源与旧 getRulesLocked 同判据：SpecialRules 命中子表即用子表，
 // 否则用默认表；两张表都是快照里的只读载体，取值走索引以免逐元素查哈希。
+//
+// 遍历次序改由 accel.planScan 给出：线性段原样逐条走，折叠段（域名基数树 / CIDR
+// 前缀树）只走**升序候选**——候选集是真实命中集的超集，逐条仍用原 rule.Match()
+// 复核，故"自顶向下取第一条命中"的优先级与逐条线性扫描逐字等价。
 func scanRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helper: constant.RuleMatchHelper): ScanOutcome {
     let sub = snap.subRuleList(metadata.SpecialRules)
     match (sub) {
@@ -929,22 +1113,19 @@ func scanRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helper: const
         case None =>
             Debugln("[Rule] use default rules")
     }
-    let total = match (sub) {
-        case Some(v) => v.size
-        case None => snap.ruleCount()
-    }
-    for (i in 0..total) {
+    let plan = snap.accelPlan(metadata.SpecialRules)
+    let outcome = accel.planScan<ScanOutcome>(plan, metadata, helper, { i: Int64 =>
         let rule = match (sub) {
             case Some(v) => v[i]
             case None => snap.ruleAt(i).getOrThrow()
         }
         let (matched, ada) = rule.Match(metadata, helper)
         if (!matched) {
-            continue
+            return None
         }
         let adapterOpt = snap.lookupProxy(ada)
         if (adapterOpt.isNone()) {
-            continue
+            return None
         }
         let adapter = adapterOpt.getOrThrow()
 
@@ -965,20 +1146,23 @@ func scanRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helper: const
             }
         }
         if (passHit) {
-            continue // Go: continue GetRules
+            return None // Go: continue GetRules
         }
         if (rematchHit.isSome()) {
-            return ScanOutcome.Rematch(rematchHit.getOrThrow(), rule)
+            return Some(ScanOutcome.Rematch(rematchHit.getOrThrow(), rule))
         }
 
         if (metadata.NetWork == constant.NetWork.UDP && !adapter.SupportUDP()) {
             Debugln("${adapter.Name()} UDP is not supported")
-            continue
+            return None
         }
 
-        return ScanOutcome.Hit(adapter, rule)
+        return Some(ScanOutcome.Hit(adapter, rule))
+    })
+    match (outcome) {
+        case Some(o) => return o
+        case None => return ScanOutcome.Miss
     }
-    return ScanOutcome.Miss
 }
 
 // ---- retry ----
