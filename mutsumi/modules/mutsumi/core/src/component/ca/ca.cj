@@ -7,6 +7,7 @@ import std.fs.Directory
 import std.sync.Mutex
 
 import mutsumi_base.common.crypto.SHA256
+import mutsumi_core.engine.EngineInstance
 
 // 全局自定义 CA 内存 PEM 池硬上限（4 MiB，防 OOM）。
 public let MAX_GLOBAL_CA_PEM_BYTES: Int64 = 4 * 1024 * 1024
@@ -17,18 +18,8 @@ private let PEM_CERT_END: String = "-----END CERTIFICATE-----"
 @When[env == "ohos" || env == "android"]
 private let MAX_MOBILE_CA_BYTES: Int64 = 4 * 1024 * 1024
 
-private let poolMutex = Mutex()
-private var poolPem: String = ""
-private var poolBytes: Int64 = 0
-private var poolGeneration: Int64 = 0
-
 public func CaPoolGeneration(): Int64 {
-    poolMutex.lock()
-    try {
-        return poolGeneration
-    } finally {
-        poolMutex.unlock()
-    }
+    return EngineInstance.Default().CaPool().Generation()
 }
 
 func normalizePemEnding(pem: String): String {
@@ -40,14 +31,7 @@ func normalizePemEnding(pem: String): String {
 
 // ResetCertificate 清空全局内存 CA PEM 池。
 public func ResetCertificate(): Unit {
-    poolMutex.lock()
-    try {
-        poolPem = ""
-        poolBytes = 0
-        poolGeneration += 1
-    } finally {
-        poolMutex.unlock()
-    }
+    EngineInstance.Default().CaPool().Reset()
 }
 
 // AddCertificatePem 直接将内存中的 PEM 证书（支持多证书 Bundle）追加到全局 CA 池。
@@ -64,18 +48,7 @@ public func AddCertificatePem(pem: String): Option<Exception> {
     if (addLen > MAX_GLOBAL_CA_PEM_BYTES) {
         return Some(Exception("ca: certificate PEM exceeds limit (${addLen} > ${MAX_GLOBAL_CA_PEM_BYTES})"))
     }
-    poolMutex.lock()
-    try {
-        if (poolBytes + addLen > MAX_GLOBAL_CA_PEM_BYTES) {
-            return Some(Exception("ca: global CA PEM pool exceeds limit (${poolBytes + addLen} > ${MAX_GLOBAL_CA_PEM_BYTES})"))
-        }
-        poolPem += normalized
-        poolBytes += addLen
-        poolGeneration += 1
-    } finally {
-        poolMutex.unlock()
-    }
-    return None
+    return EngineInstance.Default().CaPool().AddPem(normalized, MAX_GLOBAL_CA_PEM_BYTES)
 }
 
 // AddCertificate 向全局内存 CA 池添加证书（向后兼容文件路径与内联 PEM 两种入参）：
@@ -106,12 +79,7 @@ public func AddCertificate(certPathOrPem: String): Option<Exception> {
 
 // GetGlobalCaPem 返回合并后的全局内存 CA PEM bundle（空池返回 ""）。
 public func GetGlobalCaPem(): String {
-    poolMutex.lock()
-    try {
-        return poolPem
-    } finally {
-        poolMutex.unlock()
-    }
+    return EngineInstance.Default().CaPool().Pem()
 }
 
 private let BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

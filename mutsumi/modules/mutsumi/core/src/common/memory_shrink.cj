@@ -20,14 +20,13 @@ package mutsumi_core.common
 //   getUsedHeapSize() / getMaxHeapSize() / getAllocatedHeapSize() /
 //   getThreadCount() / getProcessorCount()
 
-import std.collection.{ArrayList, HashMap}
 import std.runtime.gc
 import std.runtime.getGCCount
 import std.runtime.getUsedHeapSize
-import std.sync.Mutex
 
 import mutsumi_base.common.pool
 import mutsumi_core.component.tls
+import mutsumi_core.engine.EngineInstance
 
 // ShrinkReport：一次收缩的实测结果（构造后零写入，值类型即可）。
 public struct ShrinkReport {
@@ -54,59 +53,18 @@ public struct ShrinkReport {
 // 非激进收缩时每档保留的热水位块数（保证退后台回来第一波不重新分配）。
 let WarmRetainPerBucket: Int64 = 2
 
-class ShrinkHookTable {
-    private let mu: Mutex = Mutex()
-    private let hooks: HashMap<String, (Bool) -> Int64> = HashMap<String, (Bool) -> Int64>()
-
-    func put(name: String, hook: (Bool) -> Int64): Unit {
-        mu.lock()
-        hooks.add(name, hook)
-        mu.unlock()
-    }
-
-    func remove(name: String): Bool {
-        mu.lock()
-        let hit = hooks.contains(name)
-        if (hit) {
-            hooks.remove(name)
-        }
-        mu.unlock()
-        return hit
-    }
-
-    func size(): Int64 {
-        mu.lock()
-        let n = hooks.size
-        mu.unlock()
-        return n
-    }
-
-    // snapshot：锁内只拍列表，钩子一律在锁外跑（钩子可能自行取锁，锁内回调易死锁）。
-    func snapshot(): ArrayList<(Bool) -> Int64> {
-        let out = ArrayList<(Bool) -> Int64>()
-        mu.lock()
-        for ((_, h) in hooks) {
-            out.add(h)
-        }
-        mu.unlock()
-        return out
-    }
-}
-
-let shrinkHooks: ShrinkHookTable = ShrinkHookTable()
-
 // RegisterShrinkHook：按名注册（同名覆盖 ⇒ 热重载重建不会堆钩子）。
 public func RegisterShrinkHook(name: String, hook: (Bool) -> Int64): Unit {
-    shrinkHooks.put(name, hook)
+    EngineInstance.Default().RegisterShrinkHook(name, hook)
 }
 
 // UnregisterShrinkHook：按名注销（池关闭时调用，避免句柄随闭包泄漏）。
 public func UnregisterShrinkHook(name: String): Bool {
-    return shrinkHooks.remove(name)
+    return EngineInstance.Default().UnregisterShrinkHook(name)
 }
 
 public func ShrinkHookCount(): Int64 {
-    return shrinkHooks.size()
+    return EngineInstance.Default().ShrinkHookCount()
 }
 
 // ShrinkMemory：幂等、线程安全的退后台收缩。
@@ -119,10 +77,7 @@ public func ShrinkMemory(aggressive: Bool): ShrinkReport {
     let retain = if (aggressive) { 0 } else { WarmRetainPerBucket }
     let slabFreed = pool.DefaultSlabPool.Trim(retain)
 
-    var dropped: Int64 = 0
-    for (h in shrinkHooks.snapshot()) {
-        dropped += h(aggressive)
-    }
+    let dropped: Int64 = EngineInstance.Default().ShrinkMemoryHooks(aggressive)
 
     let purged = if (aggressive) { tls.PurgeExpiredTlsSessions() } else { 0 }
 

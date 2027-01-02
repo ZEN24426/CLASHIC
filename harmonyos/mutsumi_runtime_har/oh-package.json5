@@ -1,0 +1,9 @@
+{
+  "name": "mutsumi_runtime_har",
+  "version": "1.0.0",
+  "description": "Clashic mutsumi runtime HAR (11-symbol C ABI bridge, flat JSON quick-start, lifecycle, background shrink)",
+  "main": "Index.ets",
+  "author": "CLASHIC",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

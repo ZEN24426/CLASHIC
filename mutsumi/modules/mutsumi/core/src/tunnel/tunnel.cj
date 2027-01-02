@@ -37,6 +37,7 @@ import mutsumi_core.component.slowdown
 import mutsumi_core.component.sniffer
 import mutsumi_core.rules.accel
 import mutsumi_contract.constant
+import mutsumi_core.engine.EngineInstance
 import mutsumi_contract.constant.features
 import mutsumi_contract.constant.provider as P
 import mutsumi_contract.context.ConnContext
@@ -81,19 +82,20 @@ let ruleUpdateCallback = utils.Callback<P.RuleProvider>()
 let providerGenAtomic = AtomicInt64(0)
 let matchCache = MatchCache(2048)
 
-// RuleGeneration：当前规则表代际（控制面/单测核验失效用）。
+// RuleGeneration：当前规则表代际（控制面/单测核验失效用，关联默认实例代际账）。
 public func RuleGeneration(): Int64 {
-    return currentSnapshot().generation()
+    return EngineInstance.Default().GeoState().RuleGeneration()
 }
 
-// ProviderGeneration：规则 provider 换表代际。
+// ProviderGeneration：规则 provider 换表代际（关联默认实例代际账）。
 public func ProviderGeneration(): Int64 {
-    return providerGenAtomic.load()
+    return EngineInstance.Default().GeoState().ProviderGeneration()
 }
 
 // 规则 provider（rule-set）换表会改变规则匹配结果，必须与 UpdateRules 同等失效。
 let _ruleProviderWatchdog: () -> Unit = ruleUpdateCallback.Register({ _: P.RuleProvider =>
     providerGenAtomic.fetchAdd(1)
+    EngineInstance.Default().GeoState().BumpProviderGeneration()
     matchCache.clear()
 })
 let udpTimeoutMs: Int64 = 60 * 1000 // default timeout for UDP session（对照 Go 60s）
@@ -497,6 +499,7 @@ public func UpdateRules(newRules: Array<constant.Rule>, newSubRule: HashMap<Stri
     state.subRules = newSubRule
     state.accelPlans = Some(plans)
     state.gen += 1
+    EngineInstance.Default().GeoState().BumpRuleGeneration()
     let snap = snapNowLocked(state)
     configMux.unlock()
     publishSnapshot(snap)
@@ -508,6 +511,7 @@ public func ClearRuleProviders(): Unit {
     configMux.lock()
     state.ruleProviders = HashMap<String, P.RuleProvider>()
     state.gen += 1
+    EngineInstance.Default().GeoState().BumpRuleGeneration()
     let snap = snapNowLocked(state)
     configMux.unlock()
     publishSnapshot(snap)
@@ -924,8 +928,9 @@ public func matchRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helpe
     }
     // 代际热缓存：命中即整表扫描归零；未命中才走下面的扫描链，且只在"首轮即定案"
     // （无 Rematch 改写 metadata）时回填。
+    let geoState = EngineInstance.Default().GeoState()
     let key = buildMatchCacheKey(metadata, snap.generation(), providerGenAtomic.load(),
-        constant.GeoSiteGeneration(), constant.GeoIPGeneration())
+        geoState.GeoSiteGeneration(), geoState.GeoIPGeneration())
     match (matchCache.get(key)) {
         case Some(e) =>
             if (replaySideEffects(e, metadata, helper) && e.sameLanding(metadata)) {

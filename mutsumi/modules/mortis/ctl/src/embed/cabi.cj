@@ -1,6 +1,7 @@
 package mortis_ctl.embed
 
 import raana_pal as raana
+import mutsumi_core.engine.EngineInstance
 
 // Exact 64-bit C ABI layout matching CLASHIC/app/entry/src/main/cpp/include/mutsumi_embed.h
 @C
@@ -142,13 +143,17 @@ public func mutsumi_cj_free_str(ptr: CString): Unit {
 public func mutsumi_cj_set_dns_servers(csv: CString): Int32 {
     if (csv.isNull()) {
         raana.clearSystemDnsServers()
+        EngineInstance.Default().DnsState().ClearServers()
         return 0
     }
     let text = csv.toString().trimAscii()
     if (text.size == 0) {
         raana.clearSystemDnsServers()
+        EngineInstance.Default().DnsState().ClearServers()
         return 0
     }
-    raana.setSystemDnsServers(text.split(","))
+    let trimmed = text.split(",")
+    raana.setSystemDnsServers(trimmed)
+    EngineInstance.Default().DnsState().SetServers(trimmed)
     return 0
 }
