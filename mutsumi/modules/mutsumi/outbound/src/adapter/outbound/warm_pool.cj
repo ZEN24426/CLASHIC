@@ -1,10 +1,11 @@
 package mutsumi_outbound.adapter.outbound
 
-import std.collection.ArrayList
+import std.collection.{ArrayList, HashMap}
 import std.sync.Mutex
 import std.time.DateTime
 
 import mutsumi_base.common.net
+import mutsumi_core.common
 
 private class WarmPoolEntry {
     let conn: net.Conn
@@ -29,6 +30,52 @@ func isWarmIdleConnAlive(c: net.Conn): Bool {
     }
 }
 
+// —— 退后台收缩接线 ——
+// 池实例在 init 自注册、closePool 自注销；收缩钩子全局只装一份，钩子体只读注册表，
+// 注册表为空时返回 0 ⇒ 不持有任何池句柄，也不需要按实例反注册钩子。
+private let warmRegistryMu: Mutex = Mutex()
+private let warmRegistry: HashMap<Int64, WarmConnPool> = HashMap<Int64, WarmConnPool>()
+private var warmPoolSeq: Int64 = 0
+private var warmHookInstalled: Bool = false
+
+private func warmRegistryAdd(p: WarmConnPool): Int64 {
+    var needInstall = false
+    warmRegistryMu.lock()
+    warmPoolSeq += 1
+    let id = warmPoolSeq
+    warmRegistry.add(id, p)
+    if (!warmHookInstalled) {
+        warmHookInstalled = true
+        needInstall = true
+    }
+    warmRegistryMu.unlock()
+    if (needInstall) {
+        common.RegisterShrinkHook("warm-pool", { _: Bool => warmRegistryDrainIdle() })
+    }
+    return id
+}
+
+private func warmRegistryRemove(id: Int64): Unit {
+    warmRegistryMu.lock()
+    warmRegistry.remove(id)
+    warmRegistryMu.unlock()
+}
+
+// warmRegistryDrainIdle：锁内只拍快照，Close 一律在锁外（连接 Close 可能阻塞）。
+private func warmRegistryDrainIdle(): Int64 {
+    let snapshot = ArrayList<WarmConnPool>()
+    warmRegistryMu.lock()
+    for ((_, p) in warmRegistry) {
+        snapshot.add(p)
+    }
+    warmRegistryMu.unlock()
+    var dropped: Int64 = 0
+    for (p in snapshot) {
+        dropped += p.drainIdleForShrink()
+    }
+    return dropped
+}
+
 // WarmConnPool：主力 TCP+TLS 出站“已完成 TCP+TLS 握手、未写任何协议目标头”的干净底层连接池。
 // 契约：
 //   - 每节点 maxIdle（默认 2）上限、idleTtlMs（默认 20s）短 TTL；
@@ -41,6 +88,7 @@ public class WarmConnPool {
     private let mu: Mutex = Mutex()
     private var items: ArrayList<WarmPoolEntry> = ArrayList<WarmPoolEntry>()
     private var closed: Bool = false
+    private var regId: Int64 = -1
 
     public init(maxIdle!: Int64 = 2, idleTtlMs!: Int64 = 20000) {
         this.maxIdle = if (maxIdle > 0) { maxIdle } else { 1 }
@@ -67,6 +115,10 @@ public class WarmConnPool {
         if (closed) {
             reject = true
         } else {
+            // 首次入池才注册收缩钩子（未入过池的实例不进注册表，测试/临时池零驻留）。
+            if (regId < 0) {
+                regId = warmRegistryAdd(this)
+            }
             drainExpiredLocked(warmPoolNowMs(), toClose)
             if (items.size >= maxIdle) {
                 toClose.add(items[0].conn)
@@ -140,11 +192,12 @@ public class WarmConnPool {
         }
     }
 
-    // 永久关闭池（节点 Close 语义）：幂等，后续 put 直接拒绝并关闭。
-    public func closePool(): Unit {
+    // drainIdleForShrink：退后台收缩用——关闭并丢弃全部空闲预热连接，返回丢弃条数。
+    // 池本身保持可用（等价 clear 语义），已在飞的业务连接不在池内、不受影响。
+    public func drainIdleForShrink(): Int64 {
         let old = ArrayList<net.Conn>()
         mu.lock()
-        closed = true
+        let n = items.size
         for (e in items) {
             old.add(e.conn)
         }
@@ -152,6 +205,28 @@ public class WarmConnPool {
         mu.unlock()
         for (c in old) {
             c.Close()
+        }
+        return n
+    }
+
+    // 永久关闭池（节点 Close 语义）：幂等，后续 put 直接拒绝并关闭。
+    public func closePool(): Unit {
+        let old = ArrayList<net.Conn>()
+        var id: Int64 = -1
+        mu.lock()
+        closed = true
+        for (e in items) {
+            old.add(e.conn)
+        }
+        items.clear()
+        id = regId
+        regId = -1
+        mu.unlock()
+        for (c in old) {
+            c.Close()
+        }
+        if (id >= 0) {
+            warmRegistryRemove(id)
         }
     }
 

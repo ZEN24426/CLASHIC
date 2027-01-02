@@ -8,6 +8,7 @@ import std.sync.Mutex
 
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
+import mutsumi_base.common.pool
 
 public type TunUdpDialer = (Array<Byte>, Int64) -> (Option<net.PacketConn>, Option<Exception>)
 
@@ -119,23 +120,28 @@ class UdpFlow {
     }
 
     func readLoop(c: net.PacketConn): Unit {
-        let buf = Array<Byte>(65535, repeat: 0)
-        while (true) {
-            let (n, _, re) = c.ReadFrom(buf, 0, buf.size)
-            if (n > 0) {
-                this.lastMs = nowMs()
-                // 切片视图直传 BuildIPv*Udp（内部一次性块拷贝进新包），省 1 次临时分配+拷贝。
-                let payload = buf[0..n]
-                let pkt = if (this.version == 4) {
-                    BuildIPv4Udp(this.dstIP, this.srcIP, this.dstPort, this.srcPort, payload)
-                } else {
-                    BuildIPv6Udp(this.dstIP, this.srcIP, this.dstPort, this.srcPort, payload)
+        // 读缓冲走分级 SlabPool（65535 精确档）；payload 视图只在本轮 BuildIPv*Udp 内拷入新包。
+        let buf = pool.AcquireSlab(65535)
+        try {
+            while (true) {
+                let (n, _, re) = c.ReadFrom(buf, 0, buf.size)
+                if (n > 0) {
+                    this.lastMs = nowMs()
+                    // 切片视图直传 BuildIPv*Udp（内部一次性块拷贝进新包），省 1 次临时分配+拷贝。
+                    let payload = buf[0..n]
+                    let pkt = if (this.version == 4) {
+                        BuildIPv4Udp(this.dstIP, this.srcIP, this.dstPort, this.srcPort, payload)
+                    } else {
+                        BuildIPv6Udp(this.dstIP, this.srcIP, this.dstPort, this.srcPort, payload)
+                    }
+                    this.proxy.write(pkt)
                 }
-                this.proxy.write(pkt)
+                if (re.isSome()) {
+                    break
+                }
             }
-            if (re.isSome()) {
-                break
-            }
+        } finally {
+            pool.ReleaseSlab(buf)
         }
         this.closeFlow()
     }

@@ -121,9 +121,14 @@ func closeConnQuietly(c: net.Conn): Unit {
 }
 
 func writeAllBytes(conn: net.Conn, buf: Array<Byte>): Option<Exception> {
+    return writeAllBytesN(conn, buf, buf.size)
+}
+
+// writeAllBytesN：只写前 length 字节（池化缓冲长度大于有效长度时必须走这条）。
+func writeAllBytesN(conn: net.Conn, buf: Array<Byte>, length: Int64): Option<Exception> {
     var off: Int64 = 0
-    while (off < buf.size) {
-        let (n, werr) = conn.Write(buf, off, buf.size - off)
+    while (off < length) {
+        let (n, werr) = conn.Write(buf, off, length - off)
         if (werr.isSome()) {
             return werr
         }

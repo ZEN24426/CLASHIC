@@ -6,7 +6,9 @@ package mutsumi_core.component.tun
 public let ProtoTCP: Int64 = 6
 public let ProtoUDP: Int64 = 17
 
-public class UdpDatagram {
+// 以下三个解析结果全部是不可变值：构造后无一处写字段、无跨方别名共享，
+// 每包一枚、寿命不超过本轮处理 —— 值类型即可，绕过 GC 堆分配。
+public struct UdpDatagram {
     public let Version: Int64
     public let SrcIP: Array<Byte>
     public let DstIP: Array<Byte>
@@ -25,7 +27,7 @@ public class UdpDatagram {
     }
 }
 
-public class TcpSegment {
+public struct TcpSegment {
     public let Version: Int64
     public let SrcIP: Array<Byte>
     public let DstIP: Array<Byte>
@@ -55,7 +57,7 @@ public class TcpSegment {
     }
 }
 
-public class ParsedPacket {
+public struct ParsedPacket {
     public let Version: Int64
     public let Udp: Option<UdpDatagram>
     public let Tcp: Option<TcpSegment>

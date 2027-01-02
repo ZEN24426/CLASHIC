@@ -7,6 +7,7 @@ import mutsumi_base.common.dnsmsg
 import mutsumi_base.common.lru
 import mutsumi_base.common.netip
 import mutsumi_base.common.singleflight
+import mutsumi_core.common
 import mutsumi_core.component.resolver
 import mutsumi_core.component.trie
 import mutsumi_contract.constant
@@ -52,6 +53,27 @@ public class LruDnsCache <: DnsCache {
     public func Clear(): Unit {
         cache.Clear()
     }
+
+    // PurgeExpired：逐键核对过期时刻，只删已过期项（在有效期内的条目一律保留）。
+    public func PurgeExpired(): Int64 {
+        let now = DateTime.now().toUnixTimeStamp()
+        var dropped: Int64 = 0
+        for ((k, _) in cache.Entries()) {
+            let (v, exp) = cache.GetWithExpire(k)
+            if (v.isNone()) {
+                continue
+            }
+            match (exp) {
+                case Some(e) =>
+                    if (e.toUnixTimeStamp() <= now) {
+                        cache.Delete(k)
+                        dropped += 1
+                    }
+                case None => ()
+            }
+        }
+        return dropped
+    }
 }
 
 // ArcDnsCache 用 ARC 适配 DnsCache 接口
@@ -72,6 +94,12 @@ public class ArcDnsCache <: DnsCache {
 
     public func Clear(): Unit {
         cache.Clear()
+    }
+
+    // ARC 只暴露整体 Clear，没有逐键删除接口：非 aggressive 收缩下不误伤在有效期内的条目，
+    // 故返回 0（整体清空只在 Resolvers 的 aggressive 档走 ClearCache）。
+    public func PurgeExpired(): Int64 {
+        return 0
     }
 }
 
@@ -658,6 +686,15 @@ public class Resolver <: resolver.Resolver & resolver.PrimaryIPv4Resolver {
         cache.Clear()
     }
 
+    // PurgeExpiredCache：只丢已过期缓存条目（退后台收缩钩子用）；
+    // aggressive 时同时取消在途 SWR 预取——预取是非必需的后台刷新，退后台后无人消费。
+    public func PurgeExpiredCache(aggressive: Bool): Int64 {
+        if (aggressive) {
+            cancelSWRRefreshes()
+        }
+        return cache.PurgeExpired()
+    }
+
     public func ResetConnection(): Unit {
         // 网络已变：先递增缓存代次、取消在途 SWR 刷新并清缓存与 in-flight，立即作废 stale，
         // 防止旧网络在途响应污染新缓存；再 reset client，避免新查询加入旧死等。
@@ -847,6 +884,35 @@ public class Resolvers {
         MainResolver = mainResolver
         ProxyResolver = proxyResolver
         DirectResolver = directResolver
+        // 注册退后台收缩钩子：同名覆盖，热重载重建 Resolvers 时不会堆钩子。
+        let m = mainResolver
+        let p = proxyResolver
+        let d = directResolver
+        common.RegisterShrinkHook("dns", { aggressive: Bool =>
+            var n = m.PurgeExpiredCache(aggressive)
+            match (p) {
+                case Some(r) => n += r.PurgeExpiredCache(aggressive)
+                case None => ()
+            }
+            match (d) {
+                case Some(r) => n += r.PurgeExpiredCache(aggressive)
+                case None => ()
+            }
+            n
+        })
+    }
+
+    public func PurgeExpiredCache(aggressive: Bool): Int64 {
+        var n = MainResolver.PurgeExpiredCache(aggressive)
+        match (ProxyResolver) {
+            case Some(r) => n += r.PurgeExpiredCache(aggressive)
+            case None => ()
+        }
+        match (DirectResolver) {
+            case Some(r) => n += r.PurgeExpiredCache(aggressive)
+            case None => ()
+        }
+        return n
     }
 
     public func ClearCache(): Unit {

@@ -10,6 +10,7 @@ package mutsumi_core.dns
 import mutsumi_base.common.context
 import mutsumi_base.common.dnsmsg
 import mutsumi_base.common.net
+import mutsumi_base.common.pool
 import mutsumi_core.component.resolver
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
@@ -212,17 +213,21 @@ public class dnsOverTLS <: DnsClient {
             return (None, Some(Exception("dot: invalid dns wire size ${out.size}")))
         }
         let l = UInt16(out.size)
-        let buf = Array<UInt8>(out.size + 2, { i =>
-            if (i == 0) {
-                UInt8((l >> 8) & 0xFF)
-            } else if (i == 1) {
-                UInt8(l & 0xFF)
-            } else {
-                out[i - 2]
+        let total = out.size + 2
+        // 帧缓冲走分级 SlabPool：只写前 total 字节，写完即归还（writeAllBytesN 按有效长度写）。
+        let buf = pool.AcquireSlab(total)
+        var werr: Option<Exception> = None
+        try {
+            buf[0] = UInt8((l >> 8) & 0xFF)
+            buf[1] = UInt8(l & 0xFF)
+            for (i in 0..out.size) {
+                buf[i + 2] = out[i]
             }
-        })
-        conn.SetWriteDeadline(nowMs() + timeoutMs)
-        let werr = writeAllBytes(conn, buf)
+            conn.SetWriteDeadline(nowMs() + timeoutMs)
+            werr = writeAllBytesN(conn, buf, total)
+        } finally {
+            pool.ReleaseSlab(buf)
+        }
         if (werr.isSome()) {
             return (None, werr)
         }

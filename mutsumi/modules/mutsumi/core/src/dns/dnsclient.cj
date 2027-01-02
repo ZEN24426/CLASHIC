@@ -24,10 +24,13 @@ public interface DnsCache {
     func GetWithExpire(key: String): (Option<dnsmsg.Msg>, Option<DateTime>)
     func SetWithExpire(key: String, value: dnsmsg.Msg, expire: DateTime): Unit
     func Clear(): Unit
+    // PurgeExpired：只丢已过期条目，返回丢弃条数（退后台收缩钩子用；不得误删仍在有效期内的条目）。
+    func PurgeExpired(): Int64
 }
 
-// ExchangeResult 异步交换结果（对照 Go result 结构）
-public class ExchangeResult {
+// ExchangeResult 异步交换结果（对照 Go result 结构）。
+// 构造后零写入、经 AsyncResult 单向交付一次，值类型即可，绕过 GC 堆分配。
+public struct ExchangeResult {
     public let Msg: Option<dnsmsg.Msg>
     public let Err: Option<Exception>
 

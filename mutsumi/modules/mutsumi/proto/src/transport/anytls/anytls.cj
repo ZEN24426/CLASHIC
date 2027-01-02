@@ -872,6 +872,8 @@ public class Client {
     private let disableReuse: Bool
     private let idleTimeoutMs: Int64
     private let minIdle: Int64
+    private let checkIntervalMs: Int64
+    private var reaperRunning: Bool = false
     private var closed: Bool
 
     public init(password: String, clientMetadata: String,
@@ -888,19 +890,30 @@ public class Client {
         this.idleTimeoutMs = (if (idleTimeoutSec > 5) { idleTimeoutSec } else { 30 }) * 1000
         this.minIdle = minIdle
         this.closed = false
-        let interval = (if (checkIntervalSec > 5) { checkIntervalSec } else { 30 }) * 1000
-        if (!disableReuse) {
-            spawn {
-                while (true) {
-                    sleep(Duration.millisecond * interval)
-                    mux.lock()
-                    let isClosed = closed
-                    mux.unlock()
-                    if (isClosed) {
-                        break
-                    }
-                    cleanupIdle()
+        this.checkIntervalMs = (if (checkIntervalSec > 5) { checkIntervalSec } else { 30 }) * 1000
+    }
+
+    // ensureReaperLocked：按需惰性起清理协程——只有池里真有空闲会话时才存在后台唤醒，
+    // 空闲列表一空（或池已关）就退出；状态迁移与入池判定同在 mux 内 ⇒ 不丢唤醒。
+    private func ensureReaperLocked(): Unit {
+        if (reaperRunning || disableReuse || closed) {
+            return
+        }
+        reaperRunning = true
+        let interval = this.checkIntervalMs
+        spawn {
+            while (true) {
+                sleep(Duration.millisecond * interval)
+                mux.lock()
+                let stop = closed || idle.isEmpty()
+                if (stop) {
+                    reaperRunning = false
                 }
+                mux.unlock()
+                if (stop) {
+                    break
+                }
+                cleanupIdle()
             }
         }
     }
@@ -941,6 +954,7 @@ public class Client {
         }
         idle.add(sess)
         idleAt.add(nowMs())
+        ensureReaperLocked()
         mux.unlock()
     }
 
