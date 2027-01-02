@@ -24,11 +24,11 @@ clashic-core mcp [--controller <url>] [--secret <token>] [--allow-reload]
 
 ---
 
-## 工具速查表（共 13 个）
+## 工具速查表（共 14 个）
 
 | 工具名 | 属性 | 参数 | 说明 |
 | --- | --- | --- | --- |
-| `clashic_get_status` | 只读 | 无 | 聚合 `GET /version` 与受限窗口 `GET /memory` NDJSON 流；真实 RSS 自动取第 2 行（跳过首行 `0`）。 |
+| `clashic_get_status` | 只读 | 无 | 聚合 `GET /version` 与受限窗口 `GET /memory` NDJSON 流；真实 RSS 优先取第 2 行（最新采样，首行现已实时）。 |
 | `clashic_list_proxies` | 只读 | `limit`（1–500，默认 `200`） | 调用 `GET /proxies` 并按键名排序做确定性截断。 |
 | `clashic_delay_test` | 只读 | `name`（必填）、`url`（默认 `https://www.gstatic.com/generate_204`）、`timeout_ms`（500–30000，默认 `5000`） | 调用 `GET /proxies/{name}/delay?url=&timeout=`，单位为毫秒。 |
 | `clashic_list_connections` | 只读 | `limit`（1–500，默认 `100`）、`host_filter`（可选，忽略大小写子串） | 调用 `GET /connections`；出帧前先剥离 `metadata.inboundUser` 与 `metadata.processPath` 再脱敏。 |
@@ -41,6 +41,7 @@ clashic-core mcp [--controller <url>] [--secret <token>] [--allow-reload]
 | `clashic_set_mode` | 受控写 | `mode`（必填：`rule\|global\|direct`） | 调用 `PATCH /configs`（请求体 `{"mode": mode}`）。 |
 | `clashic_close_connections` | 受控写 | `id`（可选） | 传 `id` 时 `DELETE /connections/{id}`；省略时 `DELETE /connections` 关闭全部连接。 |
 | `clashic_reload_config` | 双闸受控写 | `path`（上限 4 MiB）或 `yaml`、`force`（可选布尔） | 需同时满足 `--allow-reload` **且** 进程内 `config.Parse` 预检通过，才发送 `PUT /configs[?force=true]`。 |
+| `clashic_diagnose` | 只读（规则干跑零拨号） | 可选 `host`（默认 `www.gstatic.com`）/`dst_ip`/`dst_port`（默认 443）/`network`（默认 `tcp`）/`src_ip`/`process` | 单次串行聚合 `GET /version`、`/memory`、`/proxies`（各分组当前节点与最近延迟历史）、`/connections`（活跃连接数与上下行总量）及 `POST /rules/match` 规则干跑，输出结构化健康摘要（高内存 / 空代理 / 连接堆积 / 子项缺失降级由 `health.status` 与 `health.flags` 标出）。 |
 
 ---
 

@@ -158,7 +158,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       const paths = ClashicControlClient.getActiveProfilePath();
       const profileId = paths.activeProfileId ?? '';
       const reloadStart = Date.now();
-      const ok = await coreInfo.reloadAtEpochAsync(coreHome, this.activeEpoch);
+      const ok: number = await coreInfo.reloadAtEpochAsync(coreHome, this.activeEpoch);
       const reloadMs = Date.now() - reloadStart;
       let statusJson = '';
       try { statusJson = await coreInfo.statusJsonAsync(); } catch (_) { /* best-effort */ }
@@ -212,13 +212,13 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
       });
       this.tunAdapter = tun;
       await tun.prepareProtection();
-      const epoch = await coreInfo.lifecycleEpochAsync();
+      const epoch: string = await coreInfo.lifecycleEpochAsync();
       this.activeEpoch = epoch;
       ClashicControlClient.markCoreStarting(this.activeRunId);
 
       const coreHome = `${filesDir}/clashic-core`;
       const launchStart = Date.now();
-      const launched = await coreInfo.launchAtEpochAsync(coreHome, 'clashic-mortis', epoch);
+      const launched: number = await coreInfo.launchAtEpochAsync(coreHome, 'clashic-mortis', epoch);
       hilog.info(DOMAIN, TAG, '[mortis-vpn] launchAtEpochAsync result=%{public}d epoch=%{public}s launchMs=%{public}d',
         launched, epoch, Date.now() - launchStart);
       if (launched !== 1) {
@@ -248,7 +248,7 @@ export default class ClashicVpnAbility extends VpnExtensionAbility {
         return;
       }
 
-      const tunStarted = await coreInfo.startTunAtEpochAsync(tunFd, epoch);
+      const tunStarted: number = await coreInfo.startTunAtEpochAsync(tunFd, epoch);
       hilog.info(DOMAIN, TAG, '[mortis-vpn] startTunAtEpochAsync result=%{public}d tunFd=%{public}d epoch=%{public}s',
         tunStarted, tunFd, epoch);
       if (tunStarted !== 1) {

@@ -26,6 +26,18 @@ CANGJIE_ANDROID_ROOT="${CANGJIE_ANDROID_ROOT:-${TOOLCHAIN_ROOT:+$TOOLCHAIN_ROOT/
 ANDROID_HOME="${ANDROID_HOME:-}"
 ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_HOME:+$ANDROID_HOME/ndk/27.3.13750724}}"
 ANDROID_API="${ANDROID_API:-31}"
+if [ -z "${DEPS_LIB_DIR:-}" ]; then
+    for cand in \
+        "${OPENSSL_SLIM_ANDROID_LIB:-}" \
+        "${TOOLCHAIN_ROOT:+$TOOLCHAIN_ROOT/openssl-slim/android/lib}" \
+        "$CLASHIC_ROOT/../toolchain/openssl-slim/android/lib" \
+        "$CLASHIC_ROOT/toolchain/openssl-slim/android/lib"; do
+        if [ -n "$cand" ] && [ -f "$cand/libquictlsbridge.so" ] && [ -f "$cand/libssl.so" ] && [ -f "$cand/libcrypto.so" ]; then
+            DEPS_LIB_DIR="$cand"
+            break
+        fi
+    done
+fi
 DEPS_LIB_DIR="${DEPS_LIB_DIR:?Set DEPS_LIB_DIR to the dir containing slim libssl.so/libcrypto.so and libquictlsbridge.so}"
 OUT_SO="${OUT_SO:-$DEPS_LIB_DIR/libmutsumi.so}"
 BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-android-build.XXXXXX")}"

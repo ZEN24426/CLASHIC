@@ -18,6 +18,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/build-abi-matrix.env
+source "$SCRIPT_DIR/build-abi-matrix.env"
 CLASHIC_ROOT="${CLASHIC_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 MUTSUMI_SRC="${MUTSUMI_SRC:-$CLASHIC_ROOT/mutsumi}"
 CANGJIE_OHOS_ROOT="${CANGJIE_OHOS_ROOT:-${DEVECO_OH_CANGJIE_ROOT:-}}"
@@ -30,7 +32,7 @@ OUT_SO="${OUT_SO:?Set OUT_SO to target libclashic_core.so path}"
 
 OHOS_CRT_DIR="${OHOS_CRT_DIR:-$OHOS_NATIVE/sysroot/usr/lib/aarch64-linux-ohos}"
 BUILD_ROOT="${BUILD_ROOT:-$(mktemp -d "${TMPDIR:-/tmp}/mutsumi-ohos-build.XXXXXX")}"
-MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-dy-std}"
+MUTSUMI_STD_MODE="${MUTSUMI_STD_MODE:-$OHOS_DEFAULT_STD_MODE}"
 MUTSUMI_OPT_FLAGS="${MUTSUMI_OPT_FLAGS:--O2 --lto=thin -s}"
 MUTSUMI_LINK_FLAGS="${MUTSUMI_LINK_FLAGS:---gc-sections -Bsymbolic}"
 MUTSUMI_VERSION_SCRIPT="${MUTSUMI_VERSION_SCRIPT-$SCRIPT_DIR/mutsumi-embed.map}"
@@ -38,7 +40,7 @@ if [ -n "$MUTSUMI_VERSION_SCRIPT" ]; then
     [ -f "$MUTSUMI_VERSION_SCRIPT" ] || { echo "ERROR: missing version script: $MUTSUMI_VERSION_SCRIPT" >&2; exit 1; }
     MUTSUMI_LINK_FLAGS="$MUTSUMI_LINK_FLAGS --version-script=$MUTSUMI_VERSION_SCRIPT"
 fi
-MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-1}"
+MUTSUMI_DISABLE_REFLECT="${MUTSUMI_DISABLE_REFLECT:-$MUTSUMI_DEFAULT_DISABLE_REFLECT}"
 MUTSUMI_REFLECT_FLAGS=""
 if [ "$MUTSUMI_DISABLE_REFLECT" = "1" ]; then
     MUTSUMI_REFLECT_FLAGS="--disable-reflection"
@@ -169,6 +171,9 @@ public func mutsumiSoKeep(): Unit {
 EOF
 
 echo "[2/4] Cross-compiling aarch64-linux-ohos libclashic_core.so ($MUTSUMI_STD_MODE, $MUTSUMI_OPT_FLAGS)"
+# 宿主仓颉环境会经 CANGJIE_HOME/LIBRARY_PATH/LD_LIBRARY_PATH 串库（且 envsetup.sh 在
+# CANGJIE_HOME 已设而 LD_LIBRARY_PATH 未设时，set -u 会报 unbound variable）⇒ 加载前清空三变量。
+unset CANGJIE_HOME LIBRARY_PATH LD_LIBRARY_PATH
 # shellcheck source=/dev/null
 source "$CANGJIE_OHOS_ROOT/envsetup.sh"
 export PATH="$LLVM_BIN:$PATH"
@@ -203,7 +208,7 @@ echo "REFLECT_NEEDED_COUNT=$REFLECT_NEEDED_COUNT"
 echo "PROCESS_NEEDED_COUNT=$PROCESS_NEEDED_COUNT"
 echo "REGEX_NEEDED_COUNT=$REGEX_NEEDED_COUNT"
 
-if [ "$MUTSUMI_CJ_COUNT" -ne 11 ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ] || [ "$PROCESS_NEEDED_COUNT" -ne 0 ] || [ "$REGEX_NEEDED_COUNT" -ne 0 ]; then
+if [ "$MUTSUMI_CJ_COUNT" -ne "$MUTSUMI_EXPECTED_CABI_COUNT" ] || [ "$SSL_NEEDED_COUNT" -ne 2 ] || [ "$BRIDGE_NEEDED_COUNT" -ne 1 ] || [ "$PROCESS_NEEDED_COUNT" -ne 0 ] || [ "$REGEX_NEEDED_COUNT" -ne 0 ]; then
     echo "ERROR: verification gate failed!" >&2
     exit 1
 fi
