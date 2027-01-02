@@ -22,11 +22,11 @@ import mutsumi_schema.common.json.{Tag, JsonSerializable, WriteEscapedString}
 import mutsumi_schema.common.json
 import std.fs
 import mutsumi_base.common.net
-import mutsumi_base.common.netip
 import mutsumi_core.component.tls
 import mutsumi_contract.constant
 import std.time.DateTime
 import mutsumi_log.log
+import mutsumi_core.tunnel
 import mutsumi_core.tunnel.statistic
 import mortis_ctl.config
 import mortis_ctl.hub.executor
@@ -196,6 +196,8 @@ public class Config {
     public var EchKey: String = ""
     public var DohServer: String = ""
     public var IsDebug: Bool = false
+    // AllowInsecureNonLoopback：显式开关，允许非回环监听在 secret 为空时启动（仍输出安全告警）。
+    public var AllowInsecureNonLoopback: Bool = false
     public var Cors: Cors = Cors()
 
     public init() {
@@ -452,24 +454,23 @@ func isLoopbackControllerAddr(addr: String): Bool {
         return false
     }
     let host = lowerASCII(trimSpace(controllerListenHost(s)))
-    if (host == "localhost") {
-        return true
-    }
-    if (host == "" || host == "*" || host == "0.0.0.0" || host == "::") {
-        return false
-    }
-    match (netip.ParseAddr(host)) {
-        case Some(a) => return a.IsLoopback()
-        case None => return false
-    }
+    // 仅 127.0.0.1、::1、localhost 视为 loopback；127.0.0.0/8 的其余地址与通配地址均不算。
+    return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
-// ValidateControllerAuth：非回环的 TCP/TLS 控制器监听必须配置非空白 secret，否则 fail-closed。
+// ValidateControllerAuth：非回环的 TCP/TLS 控制器监听必须配置非空白 secret，
+// 否则输出明确安全告警并默认拒绝启动；AllowInsecureNonLoopback 为显式放行开关。
 public func ValidateControllerAuth(cfg: Config): Option<Exception> {
     let secretBlank = trimSpace(cfg.Secret) == ""
     let tcpExposed = trimSpace(cfg.Addr) != "" && !isLoopbackControllerAddr(cfg.Addr)
     let tlsExposed = trimSpace(cfg.TLSAddr) != "" && !isLoopbackControllerAddr(cfg.TLSAddr)
     if (secretBlank && (tcpExposed || tlsExposed)) {
+        let warning = "SECURITY WARNING: external controller is listening on non-loopback address (${cfg.Addr} / ${cfg.TLSAddr}) without a secret; loopback is limited to 127.0.0.1, ::1, localhost"
+        if (cfg.AllowInsecureNonLoopback) {
+            log.Warnln("${warning}; allowed explicitly by CLASHIC_ALLOW_INSECURE_CONTROLLER")
+            return None
+        }
+        log.Warnln("${warning}; refusing to start (set CLASHIC_ALLOW_INSECURE_CONTROLLER=1 to allow explicitly)")
         return Some(Exception("external controller requires non-empty secret when listening on non-loopback address"))
     }
     return None
@@ -604,6 +605,8 @@ func startAll(cfg: Config): Unit {
     tlsListener = None
     unixServer = None
     unixListener = None
+    tunnel.ClearAntiLoopSource("controller-tcp")
+    tunnel.ClearAntiLoopSource("controller-tls")
 
     if (let Some(e) <- ValidateControllerAuth(cfg)) {
         log.Errorln("External controller refused: ${e.message}")
@@ -639,6 +642,8 @@ public func CloseServers(): Unit {
         tlsListener = None
         unixServer = None
         unixListener = None
+        tunnel.ClearAntiLoopSource("controller-tcp")
+        tunnel.ClearAntiLoopSource("controller-tls")
     } finally {
         serverMux.unlock()
     }
@@ -710,6 +715,7 @@ func startTCP(cfg: Config): Unit {
         return
     }
     executor.TraceNativeStage("ctrl_bind_ok")
+    tunnel.UpdateAntiLoopEndpoints("controller-tcp", [l.Addr().toString()], [])
     log.Infoln("RESTful API listening at: ${l.Addr().toString()}")
     httpListener = Some(l)
     let srv = Server(l, newRouterFor(cfg))
@@ -742,6 +748,7 @@ func startTLS(cfg: Config): Unit {
     tcfg.CertificatePem = cfg.Certificate
     tcfg.KeyPem = cfg.PrivateKey
     let l = TLSListener(raw, tcfg)
+    tunnel.UpdateAntiLoopEndpoints("controller-tls", [l.Addr().toString()], [])
     log.Infoln("RESTful API listening at: ${cfg.TLSAddr} (TLS)")
     tlsListener = Some(l)
     let srv = Server(l, newRouterFor(cfg))
@@ -799,164 +806,40 @@ public func ResolveEffectiveLogLevel(levelParam: String): Option<log.LogLevel> {
     }
 }
 
-func traffic(w: ResponseWriter, req: Request): Unit {
-    var wsConn: Option<net.Conn> = None
-    var wsW: Option<WsWriter> = None
-    var wsStop: AtomicBool = AtomicBool(false)
-    if (isWebSocketUpgrade(req)) {
-        wsConn = wsUpgrade(req, w)
-        if (wsConn.isNone()) {
-            return
-        }
-        wsW = Some(WsWriter(wsConn.getOrThrow()))
-        wsStop = wsWatchDisconnect(req, wsW.getOrThrow())
-    }
-    if (wsConn.isNone()) {
-        w.Header().Set("Content-Type", "application/json")
-        w.WriteHeader(200)
-        req.EnableDisconnectProbe()
-    }
-    let t = statistic.DefaultManager
-    while (true) {
-        // 取消位由断连探针或 WriteError 路径置上；查在 sleep 之前 ⇒ 断连后当拍即退，
-        // 不再多睡一秒、也不再往死连接上刷一帧。
-        if (req.IsCancelled()) {
-            break
-        }
-        sleep(Duration.second)
-        let (up, down) = t.Now()
-        let (upTotal, downTotal) = t.Total()
-        let data = json.Marshal(Traffic(up, down, upTotal, downTotal))
-        let err = if (wsConn.isNone()) {
-            w.WriteString(EnsureNDJSONLine(data))
-            w.Flush()
-            None<Exception>
-        } else {
-            wsW.getOrThrow().Text(data.toArray())
-        }
-        if (err.isSome()) {
-            break
-        }
-    }
-    if (wsConn.isSome()) {
-        wsStop.store(true) // 先置停止标记再关：阻塞读不被 Close 唤醒，读腿靠标记在 250ms 内退出
-        wsConn.getOrThrow().Close()
-    }
-}
-
-func memoryHandler(w: ResponseWriter, req: Request): Unit {
-    var wsConn: Option<net.Conn> = None
-    var wsW: Option<WsWriter> = None
-    var wsStop: AtomicBool = AtomicBool(false)
-    if (isWebSocketUpgrade(req)) {
-        wsConn = wsUpgrade(req, w)
-        if (wsConn.isNone()) {
-            return
-        }
-        wsW = Some(WsWriter(wsConn.getOrThrow()))
-        wsStop = wsWatchDisconnect(req, wsW.getOrThrow())
-    }
-    if (wsConn.isNone()) {
-        w.Header().Set("Content-Type", "application/json")
-        w.WriteHeader(200)
-        req.EnableDisconnectProbe()
-    }
-    let t = statistic.DefaultManager
-    var first: Bool = true
-    while (true) {
-        if (req.IsCancelled()) {
-            break
-        }
-        sleep(Duration.second)
-        var inuse = t.Memory()
-        // make chat.js begin with zero
-        // this is shit var,but we need output 0 for first time
-        if (first) {
-            inuse = 0
-            first = false
-        }
-        let data = json.Marshal(MemoryUsage(inuse, t.MemoryLimit()))
-        let err = if (wsConn.isNone()) {
-            w.WriteString(EnsureNDJSONLine(data))
-            w.Flush()
-            None<Exception>
-        } else {
-            wsW.getOrThrow().Text(data.toArray())
-        }
-        if (err.isSome()) {
-            break
-        }
-    }
-    if (wsConn.isSome()) {
-        wsStop.store(true) // 先置停止标记再关：阻塞读不被 Close 唤醒，读腿靠标记在 250ms 内退出
-        wsConn.getOrThrow().Close()
-    }
-}
-
-func getLogs(w: ResponseWriter, req: Request): Unit {
-    let formatText = req.Query().Get("format")
-    var isStructured: Bool = false
-    if (formatText == "structured") {
-        isStructured = true
-    }
-    let levelOpt = ResolveEffectiveLogLevel(req.Query().Get("level"))
-    if (levelOpt.isNone()) {
-        w.WriteHeader(400)
-        renderJSON(w, req, ErrBadRequest)
+public func traffic(w: ResponseWriter, req: Request): Unit {
+    let endpoint = "/traffic"
+    if (!GlobalStreamQuota.TryAcquire(endpoint)) {
+        WriteTooManyRequests(w, req)
         return
     }
-    let level = levelOpt.getOrThrow()
     var wsConn: Option<net.Conn> = None
     var wsW: Option<WsWriter> = None
     var wsStop: AtomicBool = AtomicBool(false)
-    if (isWebSocketUpgrade(req)) {
-        wsConn = wsUpgrade(req, w)
-        if (wsConn.isNone()) {
-            return
-        }
-        wsW = Some(WsWriter(wsConn.getOrThrow()))
-        wsStop = wsWatchDisconnect(req, wsW.getOrThrow())
-    }
-    if (wsConn.isNone()) {
-        w.Header().Set("Content-Type", "application/json")
-        w.WriteHeader(200)
-        w.Flush()
-        req.EnableDisconnectProbe()
-    }
-    let sub = log.Subscribe()
-    // 断连时必须唤醒可能正阻塞在 sub.Take() 的腿——Take 无超时形，光在循环里查取消位醒不来。
-    // WS 分支的取消源是 wsWatchDisconnect（非 WS 分支是断连探针），两支都置同一个取消位，故唤醒腿
-    // 不再分支挂：收掉 #117 的 WS 侧残项（静默期断连不再滞留订阅者）。
-    spawn {
-        if (req.WaitCancelled()) {
-            sub.Interrupt()
-        }
-    }
-    let levelValue = log.LogLevelValue(level)
-    // 收尾必须走 finally：非 WS 分支的 w.WriteString / w.Flush 在连接已断时 throw
-    // WriteError（httpserver.cj:260-269），异常从循环中间逸出就会跳过顺序写在后面的
-    // UnSubscribe——它是 observable.UnSubscribe 在全仓的唯一调用点，跳过一次就永久多一个
-    // listener：之后 process() 每条日志都在 mutex 内对它 Emit，而它的 items 再无人 Take
-    // ⇒ 只增不减。面板开过一次 /logs 并异常断开，#80 的 subs==0 零锁短路就永久失效。
     try {
+        if (isWebSocketUpgrade(req)) {
+            wsConn = wsUpgrade(req, w)
+            if (wsConn.isNone()) {
+                return
+            }
+            wsW = Some(WsWriter(wsConn.getOrThrow()))
+            wsStop = wsWatchDisconnect(req, wsW.getOrThrow())
+        } else {
+            w.SetWriteTimeout(StreamWriteTimeoutMs)
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(200)
+            req.EnableDisconnectProbe()
+        }
+        let t = statistic.DefaultManager
         while (true) {
-            let evOpt = sub.Take()
-            if (evOpt.isNone()) {
+            // 取消位由断连探针或 WriteError 路径置上；查在 sleep 之前 ⇒ 断连后当拍即退，
+            // 不再多睡一秒、也不再往死连接上刷一帧。
+            if (req.IsCancelled()) {
                 break
             }
-            let logM = evOpt.getOrThrow()
-            if (log.LogLevelValue(logM.LogLevel) < levelValue) {
-                continue
-            }
-            let data = if (!isStructured) {
-                json.Marshal(Log(logM.Type(), logM.Payload))
-            } else {
-                var newLevel = logM.Type()
-                if (newLevel == "warning") {
-                    newLevel = "warn"
-                }
-                json.Marshal(LogStructured(timeOnlyNow(), newLevel, logM.Payload))
-            }
+            sleep(Duration.second)
+            let (up, down) = t.Now()
+            let (upTotal, downTotal) = t.Total()
+            let data = json.Marshal(Traffic(up, down, upTotal, downTotal))
             let err = if (wsConn.isNone()) {
                 w.WriteString(EnsureNDJSONLine(data))
                 w.Flush()
@@ -969,11 +852,174 @@ func getLogs(w: ResponseWriter, req: Request): Unit {
             }
         }
     } finally {
-        log.UnSubscribe(sub)
+        if (wsConn.isSome()) {
+            wsStop.store(true) // 先置停止标记再关：阻塞读不被 Close 唤醒，读腿靠标记在 250ms 内退出
+            try {
+                wsConn.getOrThrow().Close()
+            } catch (_: Exception) {
+                ()
+            }
+        }
+        GlobalStreamQuota.Release(endpoint)
+    }
+}
+
+public func memoryHandler(w: ResponseWriter, req: Request): Unit {
+    let endpoint = "/memory"
+    if (!GlobalStreamQuota.TryAcquire(endpoint)) {
+        WriteTooManyRequests(w, req)
+        return
+    }
+    var wsConn: Option<net.Conn> = None
+    var wsW: Option<WsWriter> = None
+    var wsStop: AtomicBool = AtomicBool(false)
+    try {
+        if (isWebSocketUpgrade(req)) {
+            wsConn = wsUpgrade(req, w)
+            if (wsConn.isNone()) {
+                return
+            }
+            wsW = Some(WsWriter(wsConn.getOrThrow()))
+            wsStop = wsWatchDisconnect(req, wsW.getOrThrow())
+        } else {
+            w.SetWriteTimeout(StreamWriteTimeoutMs)
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(200)
+            req.EnableDisconnectProbe()
+        }
+        let t = statistic.DefaultManager
+        var first: Bool = true
+        while (true) {
+            if (req.IsCancelled()) {
+                break
+            }
+            sleep(Duration.second)
+            var inuse = t.Memory()
+            // make chat.js begin with zero
+            // this is shit var,but we need output 0 for first time
+            if (first) {
+                inuse = 0
+                first = false
+            }
+            let data = json.Marshal(MemoryUsage(inuse, t.MemoryLimit()))
+            let err = if (wsConn.isNone()) {
+                w.WriteString(EnsureNDJSONLine(data))
+                w.Flush()
+                None<Exception>
+            } else {
+                wsW.getOrThrow().Text(data.toArray())
+            }
+            if (err.isSome()) {
+                break
+            }
+        }
+    } finally {
         if (wsConn.isSome()) {
             wsStop.store(true)
-            wsConn.getOrThrow().Close()
+            try {
+                wsConn.getOrThrow().Close()
+            } catch (_: Exception) {
+                ()
+            }
         }
+        GlobalStreamQuota.Release(endpoint)
+    }
+}
+
+public func getLogs(w: ResponseWriter, req: Request): Unit {
+    let formatText = req.Query().Get("format")
+    var isStructured: Bool = false
+    if (formatText == "structured") {
+        isStructured = true
+    }
+    let levelOpt = ResolveEffectiveLogLevel(req.Query().Get("level"))
+    if (levelOpt.isNone()) {
+        w.WriteHeader(400)
+        renderJSON(w, req, ErrBadRequest)
+        return
+    }
+    let level = levelOpt.getOrThrow()
+    let endpoint = "/logs"
+    if (!GlobalStreamQuota.TryAcquire(endpoint)) {
+        WriteTooManyRequests(w, req)
+        return
+    }
+    var wsConn: Option<net.Conn> = None
+    var wsW: Option<WsWriter> = None
+    var wsStop: AtomicBool = AtomicBool(false)
+    try {
+        if (isWebSocketUpgrade(req)) {
+            wsConn = wsUpgrade(req, w)
+            if (wsConn.isNone()) {
+                return
+            }
+            wsW = Some(WsWriter(wsConn.getOrThrow()))
+            wsStop = wsWatchDisconnect(req, wsW.getOrThrow())
+        } else {
+            w.SetWriteTimeout(StreamWriteTimeoutMs)
+            w.Header().Set("Content-Type", "application/json")
+            w.WriteHeader(200)
+            w.Flush()
+            req.EnableDisconnectProbe()
+        }
+        let sub = log.Subscribe()
+        // 断连时必须唤醒可能正阻塞在 sub.Take() 的腿——Take 无超时形，光在循环里查取消位醒不来。
+        // WS 分支的取消源是 wsWatchDisconnect（非 WS 分支是断连探针），两支都置同一个取消位，故唤醒腿
+        // 不再分支挂：收掉 #117 的 WS 侧残项（静默期断连不再滞留订阅者）。
+        spawn {
+            if (req.WaitCancelled()) {
+                sub.Interrupt()
+            }
+        }
+        let levelValue = log.LogLevelValue(level)
+        // 收尾必须走 finally：非 WS 分支的 w.WriteString / w.Flush 在连接已断时 throw
+        // WriteError（httpserver.cj:260-269），异常从循环中间逸出就会跳过顺序写在后面的
+        // UnSubscribe——它是 observable.UnSubscribe 在全仓的唯一调用点，跳过一次就永久多一个
+        // listener：之后 process() 每条日志都在 mutex 内对它 Emit，而它的 items 再无人 Take
+        // ⇒ 只增不减。面板开过一次 /logs 并异常断开，#80 的 subs==0 零锁短路就永久失效。
+        try {
+            while (true) {
+                let evOpt = sub.Take()
+                if (evOpt.isNone()) {
+                    break
+                }
+                let logM = evOpt.getOrThrow()
+                if (log.LogLevelValue(logM.LogLevel) < levelValue) {
+                    continue
+                }
+                let data = if (!isStructured) {
+                    json.Marshal(Log(logM.Type(), logM.Payload))
+                } else {
+                    var newLevel = logM.Type()
+                    if (newLevel == "warning") {
+                        newLevel = "warn"
+                    }
+                    json.Marshal(LogStructured(timeOnlyNow(), newLevel, logM.Payload))
+                }
+                let err = if (wsConn.isNone()) {
+                    w.WriteString(EnsureNDJSONLine(data))
+                    w.Flush()
+                    None<Exception>
+                } else {
+                    wsW.getOrThrow().Text(data.toArray())
+                }
+                if (err.isSome()) {
+                    break
+                }
+            }
+        } finally {
+            log.UnSubscribe(sub)
+        }
+    } finally {
+        if (wsConn.isSome()) {
+            wsStop.store(true)
+            try {
+                wsConn.getOrThrow().Close()
+            } catch (_: Exception) {
+                ()
+            }
+        }
+        GlobalStreamQuota.Release(endpoint)
     }
 }
 

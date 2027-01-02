@@ -1,18 +1,23 @@
 package raana_clash
 
 import std.collection.{ArrayList, HashSet}
+import mutsumi_base.common.utils.SafeFromUtf8
 import mutsumi_contract.ProxyGroupSpec
 
 public let AgeArmorHeader: String = "-----BEGIN AGE ENCRYPTED FILE-----"
 
 // Strip UTF-8 BOM (if present) and normalize CRLF line endings to LF.
+// 解码必须容错：配置/订阅字节流来自远端，一个非法 UTF-8 字节就会让 String.fromUtf8
+// 抛异常，而 parseClashIR 在这一行外没有 try（只有 yaml.Unmarshal 那段有），
+// 于是异常会一路穿过 UnmarshalClashConfig / config.Parse 逃到调用方——顶层契约是
+// "返回 (Option<Config>, Option<Exception>)"，抛异常即违约。非法序列按 U+FFFD 落地。
 public func stripUtf8BomAndNormalizeEol(buf: Array<Byte>): String {
     let cleanBuf = if (buf.size >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) {
         buf[3..buf.size]
     } else {
         buf
     }
-    return String.fromUtf8(cleanBuf).replace("\r\n", "\n")
+    return SafeFromUtf8(cleanBuf).replace("\r\n", "\n")
 }
 
 func lowerAscii(s: String): String {

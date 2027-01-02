@@ -12,6 +12,7 @@ import std.convert.*/* tryParse 等扩展 */
 import std.collection.HashMap
 import std.sync.AtomicBool
 
+import mutsumi_base.common.net
 import mutsumi_schema.common.json
 import mutsumi_contract.constant
 import mutsumi_log.log
@@ -179,7 +180,7 @@ func sleepCancelable(req: Request, totalMs: Int64): Bool {
     return !req.IsCancelled()
 }
 
-func getConnections(w: ResponseWriter, r: Request): Unit {
+public func getConnections(w: ResponseWriter, r: Request): Unit {
     if (!isWebSocketUpgrade(r)) {
         let snapshot = statistic.DefaultManager.MakeSnapshot()
         renderJSON(w, r, snapshotToMap(snapshot))
@@ -195,36 +196,52 @@ func getConnections(w: ResponseWriter, r: Request): Unit {
         return
     }
     let interval = intervalOpt.getOrThrow()
-
-    let conn = wsUpgrade(r, w)
-    if (conn.isNone()) {
-        return
-    }
-    let c = conn.getOrThrow()
-    let wsW = WsWriter(c)
-    let wsStop = wsWatchDisconnect(r, wsW)
-
-    if (sendSnapshotOnce(wsW).isSome()) {
-        wsStop.store(true)
-        c.Close()
+    let endpoint = "/connections"
+    if (!GlobalStreamQuota.TryAcquire(endpoint)) {
+        WriteTooManyRequests(w, r)
         return
     }
 
-    while (true) {
-        // 取消位检查放在发送之前：sendSnapshotOnce 失败本身也会 break，这条查的是
-        // "别的来源已判定本请求该结束"（如 wsWatchDisconnect 读到对端 FIN/RST）。
-        if (r.IsCancelled()) {
-            break
+    var upgraded: Option<net.Conn> = None
+    var wsStop: AtomicBool = AtomicBool(false)
+    try {
+        let conn = wsUpgrade(r, w)
+        if (conn.isNone()) {
+            return
         }
-        if (!sleepCancelable(r, interval)) {
-            break
-        }
+        let c = conn.getOrThrow()
+        upgraded = Some(c)
+        let wsW = WsWriter(c)
+        wsStop = wsWatchDisconnect(r, wsW)
+
         if (sendSnapshotOnce(wsW).isSome()) {
-            break
+            return
         }
+
+        while (true) {
+            // 取消位检查放在发送之前：sendSnapshotOnce 失败本身也会 break，这条查的是
+            // "别的来源已判定本请求该结束"（如 wsWatchDisconnect 读到对端 FIN/RST）。
+            if (r.IsCancelled()) {
+                break
+            }
+            if (!sleepCancelable(r, interval)) {
+                break
+            }
+            if (sendSnapshotOnce(wsW).isSome()) {
+                break
+            }
+        }
+    } finally {
+        if (upgraded.isSome()) {
+            wsStop.store(true)
+            try {
+                upgraded.getOrThrow().Close()
+            } catch (_: Exception) {
+                ()
+            }
+        }
+        GlobalStreamQuota.Release(endpoint)
     }
-    wsStop.store(true)
-    c.Close()
 }
 
 func closeConnection(w: ResponseWriter, r: Request): Unit {
