@@ -9,6 +9,7 @@ import mutsumi_base.common.singleflight.Group
 import mutsumi_base.common.utils.{ToLower, TrimSpace}
 import mutsumi_core.component.geodata.router
 import mutsumi_contract.constant
+import mutsumi_core.engine.EngineInstance
 import mutsumi_log.log.{Infoln, Warnln}
 
 private let geoMode: AtomicBool = AtomicBool(false)
@@ -21,11 +22,11 @@ public func GeodataMode(): Bool {
 }
 
 public func GeoSiteGeneration(): Int64 {
-    return constant.GeoSiteGeneration()
+    return EngineInstance.Default().GeoState().GeoSiteGeneration()
 }
 
 public func GeoIPGeneration(): Int64 {
-    return constant.GeoIPGeneration()
+    return EngineInstance.Default().GeoState().GeoIPGeneration()
 }
 
 public func LoaderName(): String {
@@ -264,10 +265,12 @@ public func ClearGeoSiteCache(): Unit {
     loadGeoSiteMatcherListSF.Reset()
     loadGeoSiteMatcherSF.Reset()
     constant.BumpGeoSiteGeneration()
+    EngineInstance.Default().GeoState().BumpGeoSiteGeneration()
 }
 
 // ClearGeoIPCache 对齐 utils.go ClearGeoIPCache。
 public func ClearGeoIPCache(): Unit {
     loadGeoIPMatcherSF.Reset()
     constant.BumpGeoIPGeneration()
+    EngineInstance.Default().GeoState().BumpGeoIPGeneration()
 }

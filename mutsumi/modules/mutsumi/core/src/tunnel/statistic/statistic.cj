@@ -22,6 +22,8 @@ import mutsumi_base.common.utils
 import mutsumi_base.common.xsync
 import mutsumi_core.component.memory
 import mutsumi_contract.constant
+import mutsumi_core.engine.EngineInstance
+import mutsumi_core.engine.EngineStatisticLedger
 
 // Tracker：连接追踪器（TCP/UDP 通用）。
 public interface Tracker {
@@ -83,6 +85,7 @@ public class Manager {
     let downloadBlip: AtomicInt64 = atomic.NewInt64(0)
     let uploadTotal: AtomicInt64 = atomic.NewInt64(0)
     let downloadTotal: AtomicInt64 = atomic.NewInt64(0)
+    let ledger: Option<EngineStatisticLedger>
     var mem: UInt64 = 0
     // oslimit 惰性缓存：进程物理/容器上限几乎恒定，启动后只算一次，避免每秒重复开 /proc 与 /sys。
     var memLimit: UInt64 = 0
@@ -96,7 +99,8 @@ public class Manager {
     private let demandUntilMs: AtomicInt64 = atomic.NewInt64(0)
     private let gateWaits: AtomicInt64 = atomic.NewInt64(0)
 
-    public init() {
+    public init(ledger!: Option<EngineStatisticLedger> = None) {
+        this.ledger = ledger
         gateMu.lock()
         idleGate = gateMu.condition()
         gateMu.unlock()
@@ -155,12 +159,20 @@ public class Manager {
     public func PushUploaded(size: Int64): Unit {
         uploadTemp.fetchAdd(size)
         uploadTotal.fetchAdd(size)
+        match (ledger) {
+            case Some(l) => l.PushUploaded(size)
+            case None => ()
+        }
         signalGate()
     }
 
     public func PushDownloaded(size: Int64): Unit {
         downloadTemp.fetchAdd(size)
         downloadTotal.fetchAdd(size)
+        match (ledger) {
+            case Some(l) => l.PushDownloaded(size)
+            case None => ()
+        }
         signalGate()
     }
 
@@ -171,7 +183,10 @@ public class Manager {
     }
 
     public func Total(): (Int64, Int64) {
-        return (uploadTotal.load(), downloadTotal.load())
+        match (ledger) {
+            case Some(l) => return l.Totals()
+            case None => return (uploadTotal.load(), downloadTotal.load())
+        }
     }
 
     public func Memory(): UInt64 {
@@ -195,7 +210,8 @@ public class Manager {
             true
         })
         let currentMem = Memory()
-        return Snapshot(downloadTotal.load(), uploadTotal.load(), list.toArray(), currentMem)
+        let (ut, dt) = Total()
+        return Snapshot(dt, ut, list.toArray(), currentMem)
     }
 
     // CloseIf：先经 Range 收集命中 pred 的 Tracker 到数组，再在回调外逐个关闭
@@ -258,6 +274,10 @@ public class Manager {
         downloadTemp.store(0)
         downloadBlip.store(0)
         downloadTotal.store(0)
+        match (ledger) {
+            case Some(l) => l.Reset()
+            case None => ()
+        }
     }
 
     func updateMemory(): Unit {
@@ -683,7 +703,7 @@ public func NewUDPTracker(conn: constant.PacketConn, manager: Manager, metadata:
 }
 
 // DefaultManager：全局统计管理器（顶层初始化 + 后台 ticker）。
-public let DefaultManager = Manager()
+public let DefaultManager = Manager(ledger: Some(EngineInstance.Default().StatisticLedger()))
 
 // 启动 1s ticker（对齐 Go init 中 go handle()）。
 let _ = spawn {

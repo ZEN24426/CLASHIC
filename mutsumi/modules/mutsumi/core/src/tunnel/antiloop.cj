@@ -2,12 +2,12 @@ package mutsumi_core.tunnel
 
 import std.collection.{ArrayList, HashMap, HashSet}
 import std.convert.*
-import std.sync.Mutex
 
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
 import mutsumi_core.component.iface
 import mutsumi_contract.constant
+import mutsumi_core.engine.EngineInstance
 
 // 系统级代理回环防护（无后台线程，仅在配置写侧拿一次短锁更新表，数据面查询只做集合 contains）。
 // 表项按 source 分组：proxy（mixed/port/socks/redir/tproxy）、explicit（显式 inbound listeners）、
@@ -22,8 +22,6 @@ class antiLoopBinding {
     let addrs: HashSet<netip.Addr> = HashSet<netip.Addr>()
 }
 
-let antiLoopMux = Mutex()
-let antiLoopSources = HashMap<String, antiLoopBinding>()
 let antiLoopErrorPrefix: String = "proxy loop detected: "
 
 func alTrim(s: String): String {
@@ -72,15 +70,6 @@ func alParsePort(text: String): Option<UInt16> {
     }
 }
 
-func alFindActivePortLocked(port: UInt16): Bool {
-    for ((_, b) in antiLoopSources) {
-        if (b.ports.contains(port)) {
-            return true
-        }
-    }
-    return false
-}
-
 // UpdateAntiLoopEndpoints：整体替换某个 source 的绑定表。
 // endpoints 形如 "127.0.0.1:7890"、"[::1]:7891"、":8080"（也接受逗号分隔串）；
 // bindAddrs 形如 "0.0.0.0" / "192.168.1.5" / "[::]" / "192.168.1.5:123"。
@@ -120,15 +109,7 @@ public func UpdateAntiLoopEndpoints(source: String, endpoints: Array<String>, bi
             case None => ()
         }
     }
-    antiLoopMux.lock()
-    try {
-        if (antiLoopSources.contains(source)) {
-            antiLoopSources.remove(source)
-        }
-        antiLoopSources.add(source, nb)
-    } finally {
-        antiLoopMux.unlock()
-    }
+    EngineInstance.Default().AntiLoop().Update(source, nb.ports, nb.addrs)
 }
 
 // UpdateAntiLoopListeners：收集显式 inbound listeners 的 RawAddress（逗号分隔多地址）并同步。
@@ -144,47 +125,15 @@ public func UpdateAntiLoopListeners(source: String, listeners: HashMap<String, c
 }
 
 public func ClearAntiLoopSource(source: String): Unit {
-    antiLoopMux.lock()
-    try {
-        if (antiLoopSources.contains(source)) {
-            antiLoopSources.remove(source)
-        }
-    } finally {
-        antiLoopMux.unlock()
-    }
+    EngineInstance.Default().AntiLoop().ClearSource(source)
 }
 
 public func ClearAllAntiLoopBindings(): Unit {
-    antiLoopMux.lock()
-    try {
-        let names = antiLoopSources.keys().toArray()
-        var i: Int64 = 0
-        while (i < names.size) {
-            antiLoopSources.remove(names[i])
-            i += 1
-        }
-    } finally {
-        antiLoopMux.unlock()
-    }
+    EngineInstance.Default().AntiLoop().ClearAll()
 }
 
 public func AntiLoopActivePorts(): Array<UInt16> {
-    let ports = HashSet<UInt16>()
-    antiLoopMux.lock()
-    try {
-        for ((_, b) in antiLoopSources) {
-            for (p in b.ports) {
-                ports.add(p)
-            }
-        }
-    } finally {
-        antiLoopMux.unlock()
-    }
-    let out = ArrayList<UInt16>()
-    for (p in ports) {
-        out.add(p)
-    }
-    return out.toArray()
+    return EngineInstance.Default().AntiLoop().ActivePorts()
 }
 
 func alAddrIsLocalLocked(ip: netip.Addr, portAddrs: HashSet<netip.Addr>): Bool {
@@ -206,21 +155,7 @@ public func CheckProxyLoop(host: String, dstIP: netip.Addr, dstPort: UInt16): Op
     if (dstPort == 0) {
         return None
     }
-    let allAddrs = HashSet<netip.Addr>()
-    var active = false
-    antiLoopMux.lock()
-    try {
-        active = alFindActivePortLocked(dstPort)
-        if (active) {
-            for ((_, b) in antiLoopSources) {
-                for (a in b.addrs) {
-                    allAddrs.add(a)
-                }
-            }
-        }
-    } finally {
-        antiLoopMux.unlock()
-    }
+    let (active, allAddrs) = EngineInstance.Default().AntiLoop().FindActivePortAndAddrs(dstPort)
     if (!active) {
         return None
     }

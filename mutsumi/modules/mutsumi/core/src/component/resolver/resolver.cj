@@ -18,6 +18,7 @@ import mutsumi_base.common.dnsmsg
 import mutsumi_base.common.netip
 import mutsumi_base.common.utils
 import mutsumi_core.component.trie
+import mutsumi_core.engine.EngineInstance
 
 // DefaultResolver 目标是解析 IP
 public var DefaultResolver: Option<Resolver> = None
@@ -393,6 +394,7 @@ public func ResolveECH(ctx: Context, host: String): (Array<UInt8>, Option<Except
 
 // ClearCache 清空解析缓存
 public func ClearCache(): Unit {
+    EngineInstance.Default().DnsState().RecordClearCache()
     match (DefaultResolver) {
         case Some(r) =>
             spawn {
@@ -413,6 +415,7 @@ public func ClearCache(): Unit {
 
 // ResetConnection 重置底层连接
 public func ResetConnection(): Unit {
+    EngineInstance.Default().DnsState().RecordResetConnection()
     match (DefaultResolver) {
         case Some(r) =>
             spawn {

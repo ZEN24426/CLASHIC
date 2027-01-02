@@ -1,0 +1,7 @@
+{
+  "module": {
+    "name": "mutsumi_runtime_har",
+    "type": "har",
+    "deviceTypes": ["phone", "tablet", "2in1"]
+  }
+}

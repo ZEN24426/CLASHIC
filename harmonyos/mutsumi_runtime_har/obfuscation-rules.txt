@@ -1,0 +1,3 @@
+# Keep NAPI exports and runtime contract names.
+-keep-global-name
+-keep-property-name
