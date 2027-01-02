@@ -28,7 +28,7 @@ let tToolNames: Array<String> = [
     "clashic_list_connections", "clashic_tail_logs", "clashic_get_raana_report",
     "clashic_validate_config", "clashic_select_proxy", "clashic_set_mode",
     "clashic_close_connections", "clashic_reload_config",
-    "clashic_match_rule", "clashic_group_delay_test"
+    "clashic_match_rule", "clashic_group_delay_test", "clashic_diagnose"
 ]
 
 func tUpper(s: String): String {
@@ -341,7 +341,7 @@ func tCallText(tool: String, argsJson: String, ctx: McpContext): (String, Bool) 
         let root = tRoot(frame)
         let res = ((root.get("result") ?? json.Null) as HashMap<String, Any>) ?? HashMap<String, Any>()
         let tools = ((res.get("tools") ?? json.Null) as ArrayList<Any>) ?? ArrayList<Any>()
-        @Assert(tools.size, Int64(13))
+        @Assert(tools.size, Int64(14))
         var seen = 0
         for (name in tToolNames) {
             var found = false
@@ -362,7 +362,7 @@ func tCallText(tool: String, argsJson: String, ctx: McpContext): (String, Bool) 
                 seen += 1
             }
         }
-        @Assert(seen, 13)
+        @Assert(seen, 14)
     }
 
     @TestCase func testProtocolErrors() {
@@ -476,6 +476,117 @@ func tCallText(tool: String, argsJson: String, ctx: McpContext): (String, Bool) 
         @Assert(t2.contains("missing required argument: name"), true)
 
         @Assert(percentEncodeSegment("香港节点"), "%E9%A6%99%E6%B8%AF%E8%8A%82%E7%82%B9")
+    }
+}
+
+@Test class McpDiagnoseTests {
+    @TestCase func testDiagnoseNormalSummaryFromMockData() {
+        let memLines = ArrayList<String>()
+        memLines.add("{\"inuse\":0,\"oslimit\":2048}")
+        memLines.add("{\"inuse\":134217728,\"oslimit\":2048}")
+        let proxiesBody = "{\"proxies\":{\"PROXY\":{\"type\":\"Selector\",\"now\":\"A\",\"all\":[\"A\",\"B\"],\"history\":[]},\"A\":{\"type\":\"Shadowsocks\",\"history\":[{\"time\":\"t1\",\"delay\":40},{\"time\":\"t2\",\"delay\":88}]},\"B\":{\"type\":\"Direct\",\"history\":[]},\"DIRECT\":{\"type\":\"Direct\",\"history\":[{\"time\":\"t3\",\"delay\":1}]}}}"
+        let connsBody = "{\"downloadTotal\":4096,\"uploadTotal\":1024,\"connections\":[{\"id\":\"c1\",\"metadata\":{\"host\":\"example.com\",\"inboundUser\":\"alice\",\"processPath\":\"/bin/x\"}},{\"id\":\"c2\",\"metadata\":{\"host\":\"example.org\"}}],\"memory\":134217728}"
+        let ruleBody = "{\"mode\":\"rule\",\"matched\":true,\"rule_type\":\"Domain\",\"rule_payload\":\"example.com\",\"adapter\":\"PROXY\",\"chain\":[\"PROXY\",\"A\"]}"
+        let target = HashMap<String, Any>()
+        target.add("host", "example.com")
+        target.add("dst_port", Int64(443))
+        target.add("network", "tcp")
+        let summary = buildDiagnoseSummary(
+            McpDiagPart(true, "{\"version\":\"2.2.0\",\"host_version\":\"2.2.0\"}", "", ArrayList<String>()),
+            McpDiagPart(true, "", "", memLines),
+            McpDiagPart(true, proxiesBody, "", ArrayList<String>()),
+            McpDiagPart(true, connsBody, "", ArrayList<String>()),
+            McpDiagPart(true, ruleBody, "", ArrayList<String>()),
+            target
+        )
+        let text = mcpToolText(summary, "unit-secret-xyz")
+        @Assert(text.contains("\"ok\":true"), true)
+        @Assert(text.contains("\"status\":\"ok\""), true)
+        @Assert(text.contains("\"version\":\"2.2.0\""), true)
+        @Assert(text.contains("\"memory_inuse_bytes\":134217728"), true)
+        @Assert(text.contains("\"now\":\"A\""), true)
+        @Assert(text.contains("\"now_delay\":88"), true)
+        @Assert(text.contains("\"delays\":[40,88]"), true)
+        @Assert(text.contains("\"active\":2"), true)
+        @Assert(text.contains("\"download_total\":4096"), true)
+        @Assert(text.contains("\"upload_total\":1024"), true)
+        @Assert(text.contains("\"adapter\":\"PROXY\""), true)
+        @Assert(text.contains("\"flags\":[]"), true)
+        // 连接明细（含 inboundUser/processPath）不进入诊断摘要
+        @Assert(text.contains("alice"), false)
+        @Assert(text.contains("processPath"), false)
+    }
+
+    @TestCase func testDiagnoseDegradedMissingItemsFromMockData() {
+        let connsBody = "{\"downloadTotal\":0,\"uploadTotal\":0,\"connections\":[]}"
+        let target = HashMap<String, Any>()
+        target.add("dst_port", Int64(443))
+        target.add("network", "tcp")
+        let summary = buildDiagnoseSummary(
+            McpDiagPart(true, "{\"version\":\"2.2.0\"}", "", ArrayList<String>()),
+            McpDiagPart(false, "", "read timeout after 2200 ms", ArrayList<String>()),
+            McpDiagPart(false, "", "request failed: Connection refused", ArrayList<String>()),
+            McpDiagPart(true, connsBody, "", ArrayList<String>()),
+            McpDiagPart(false, "", "unexpected http status 500", ArrayList<String>()),
+            target
+        )
+        let text = mcpToolText(summary, "unit-secret-xyz")
+        @Assert(text.contains("\"ok\":false"), true)
+        @Assert(text.contains("\"status\":\"degraded\""), true)
+        @Assert(text.contains("\"memory_unavailable\""), true)
+        @Assert(text.contains("\"proxies_unavailable\""), true)
+        @Assert(text.contains("\"rule_match_unavailable\""), true)
+        @Assert(text.contains("\"version\":\"2.2.0\""), true)
+        @Assert(text.contains("\"active\":0"), true)
+        @Assert(text.contains("\"errors\""), true)
+        // 缺失项仍需降级返回可用段（不抛错、不整段丢）
+        @Assert(text.contains("\"connections\""), true)
+        @Assert(text.contains("memory: read timeout after 2200 ms"), true)
+    }
+
+    @TestCase func testDiagnoseHealthFlags() {
+        let memLines = ArrayList<String>()
+        memLines.add("{\"inuse\":${600 * 1024 * 1024},\"oslimit\":2048}")
+        let sb = StringBuilder()
+        sb.append("{\"downloadTotal\":1,\"uploadTotal\":2,\"connections\":[")
+        var i: Int64 = 0
+        while (i < 1001) {
+            if (i > 0) {
+                sb.append(",")
+            }
+            sb.append("{\"id\":\"c${i}\"}")
+            i += 1
+        }
+        sb.append("]}")
+        let target = HashMap<String, Any>()
+        target.add("dst_port", Int64(443))
+        target.add("network", "tcp")
+        let summary = buildDiagnoseSummary(
+            McpDiagPart(true, "{\"version\":\"2.2.0\"}", "", ArrayList<String>()),
+            McpDiagPart(true, "", "", memLines),
+            McpDiagPart(true, "{\"proxies\":{}}", "", ArrayList<String>()),
+            McpDiagPart(true, sb.toString(), "", ArrayList<String>()),
+            McpDiagPart(true, "{\"mode\":\"rule\",\"matched\":true,\"adapter\":\"DIRECT\",\"chain\":[\"DIRECT\"]}", "", ArrayList<String>()),
+            target
+        )
+        let text = mcpToolText(summary, "unit-secret-xyz")
+        @Assert(text.contains("\"ok\":true"), true)
+        @Assert(text.contains("\"status\":\"warn\""), true)
+        @Assert(text.contains("\"no_proxies\""), true)
+        @Assert(text.contains("\"high_memory\""), true)
+        @Assert(text.contains("\"connection_pileup\""), true)
+    }
+
+    @TestCase func testDiagnoseRejectsInvalidArgsLocally() {
+        let ctx = tCtx(false)
+        let (t1, e1) = tCallText("clashic_diagnose", "{\"network\":\"icmp\"}", ctx)
+        @Assert(e1, true)
+        @Assert(t1.contains("invalid network"), true)
+        let (t2, e2) = tCallText("clashic_diagnose", "{\"dst_port\":70000}", ctx)
+        @Assert(e2, true)
+        @Assert(t2.contains("invalid dst_port"), true)
+        @Assert(t1.contains("request failed"), false)
+        @Assert(t2.contains("request failed"), false)
     }
 }
 

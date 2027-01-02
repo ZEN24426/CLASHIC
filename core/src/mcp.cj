@@ -39,6 +39,10 @@ let mcpHexBytes: Array<Byte> = "0123456789ABCDEF".toArray()
 let mcpUnreserved: Array<Byte> =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".toArray()
 let mcpProxyFields: Array<String> = ["type", "udp", "now", "extra", "delay", "history"]
+let mcpDiagnoseDefaultHost = "www.gstatic.com"
+let mcpDiagnoseMemoryWarnBytes: Int64 = 512 * 1024 * 1024
+let mcpDiagnoseConnWarn: Int64 = 1000
+let mcpDiagnoseMaxGroups: Int64 = 100
 
 // 工单 C-31b 的 28 键（= raana diagnostics 的 23 键 + authentication / certificate /
 // auth-str / client-fingerprint / fingerprint），大小写不敏感，命中即整值替换。
@@ -1079,7 +1083,7 @@ func mcpToolText(payload: Any, secret: String): String {
     return mcpScrub(text, secret)
 }
 
-// ============================ 段 5：13 个工具 ============================
+// ============================ 段 5：14 个工具 ============================
 
 func callTool(name: String, args: HashMap<String, Any>, ctx: McpContext): (Any, Bool) {
     match (name) {
@@ -1096,6 +1100,7 @@ func callTool(name: String, args: HashMap<String, Any>, ctx: McpContext): (Any, 
         case "clashic_reload_config" => return toolReloadConfig(args, ctx)
         case "clashic_match_rule" => return toolMatchRule(args, ctx)
         case "clashic_group_delay_test" => return toolGroupDelayTest(args, ctx)
+        case "clashic_diagnose" => return toolDiagnose(args, ctx)
         case _ => return (mcpErrorObject("unknown tool: ${name}"), true)
     }
 }
@@ -1192,6 +1197,323 @@ func mcpTrimHistory(v: Any): Any {
     return v
 }
 
+// ---- clashic_diagnose 的纯聚合层（可单测，不触碰网络） ----
+
+class McpDiagPart {
+    let ok: Bool
+    let body: String
+    let err: String
+    let lines: ArrayList<String>
+    init(ok: Bool, body: String, err: String, lines: ArrayList<String>) {
+        this.ok = ok
+        this.body = body
+        this.err = err
+        this.lines = lines
+    }
+}
+
+func mcpDiagFromHttp(res: McpHttpResponse): McpDiagPart {
+    let ok = res.ok()
+    return McpDiagPart(ok, if (ok) { res.body } else { "" }, if (ok) { "" } else { res.failText() }, ArrayList<String>())
+}
+
+func mcpDiagFromNdjson(res: McpNdjsonResponse): McpDiagPart {
+    let ok = res.ok()
+    return McpDiagPart(ok, "", if (ok) { "" } else { res.failText() }, res.lines)
+}
+
+func mcpDiagNumeric(v: Any): Int64 {
+    if (let Some(n) <- (v as Int64)) {
+        return n
+    }
+    if (let Some(n) <- (v as UInt64)) {
+        return Int64(n)
+    }
+    if (let Some(f) <- (v as Float64)) {
+        return Int64(f)
+    }
+    if (let Some(s) <- (v as String)) {
+        return Int64.tryParse(mcpTrimStr(s)) ?? 0
+    }
+    return 0
+}
+
+func mcpPickMemoryLine(lines: ArrayList<String>): String {
+    var i = lines.size - 1
+    while (i >= 0) {
+        let t = mcpTrimStr(lines[i])
+        if (t != "") {
+            let parsed = mcpAsObject(mcpParseJson(t) ?? json.Null)
+            if (parsed.get("inuse").isSome()) {
+                return t
+            }
+        }
+        i -= 1
+    }
+    i = lines.size - 1
+    while (i >= 0) {
+        let t = mcpTrimStr(lines[i])
+        if (t != "") {
+            return t
+        }
+        i -= 1
+    }
+    return ""
+}
+
+func mcpLatestHistoryDelay(entry: HashMap<String, Any>): Int64 {
+    let histAny = entry.get("history") ?? json.Null
+    if (let Some(list) <- (histAny as ArrayList<Any>)) {
+        var i = list.size - 1
+        while (i >= 0) {
+            let h = mcpAsObject(list[i])
+            if (h.get("delay").isSome()) {
+                return mcpDiagNumeric(h.get("delay") ?? json.Null)
+            }
+            i -= 1
+        }
+    }
+    return -1
+}
+
+func mcpRecentHistoryDelays(entry: HashMap<String, Any>, max: Int64): ArrayList<Any> {
+    let out = ArrayList<Any>()
+    let histAny = entry.get("history") ?? json.Null
+    if (let Some(list) <- (histAny as ArrayList<Any>)) {
+        var start = list.size - max
+        if (start < 0) {
+            start = 0
+        }
+        var i = start
+        while (i < list.size) {
+            let h = mcpAsObject(list[i])
+            if (h.get("delay").isSome()) {
+                out.add(mcpDiagNumeric(h.get("delay") ?? json.Null))
+            }
+            i += 1
+        }
+    }
+    return out
+}
+
+func buildDiagnoseSummary(version: McpDiagPart, memory: McpDiagPart, proxies: McpDiagPart,
+    connections: McpDiagPart, rule: McpDiagPart, ruleTarget: HashMap<String, Any>): HashMap<String, Any> {
+    let out = HashMap<String, Any>()
+    let errors = ArrayList<Any>()
+    let flags = ArrayList<Any>()
+
+    if (version.ok) {
+        out.add("version", mcpJsonOrText(version.body))
+    } else {
+        errors.add("version: ${version.err}")
+        flags.add("version_unavailable")
+    }
+
+    if (memory.ok) {
+        let picked = mcpPickMemoryLine(memory.lines)
+        if (picked == "") {
+            errors.add("memory: empty stream")
+            flags.add("memory_unavailable")
+        } else {
+            let memVal = mcpJsonOrText(picked)
+            out.add("memory", memVal)
+            out.add("memory_lines", memory.lines.size)
+            let memObj = mcpAsObject(memVal)
+            let inuse = mcpDiagNumeric(memObj.get("inuse") ?? json.Null)
+            out.add("memory_inuse_bytes", inuse)
+            if (inuse > mcpDiagnoseMemoryWarnBytes) {
+                flags.add("high_memory")
+            }
+        }
+    } else {
+        errors.add("memory: ${memory.err}")
+        flags.add("memory_unavailable")
+    }
+
+    if (proxies.ok) {
+        let parsedOpt = mcpParseJson(proxies.body)
+        if (parsedOpt.isNone()) {
+            errors.add("proxies: response is not json")
+            flags.add("proxies_unavailable")
+        } else {
+            let root = mcpAsObject(parsedOpt.getOrThrow())
+            let pmap = mcpAsObject(root.get("proxies") ?? json.Null)
+            let names = ArrayList<String>()
+            for (k in pmap.keys()) {
+                names.add(k)
+            }
+            let sorted = names.toArray()
+            json.SortKeysAsc(sorted)
+            let groups = ArrayList<Any>()
+            var gcount: Int64 = 0
+            for (name in sorted) {
+                let entry = mcpAsObject(pmap.get(name) ?? json.Null)
+                let isGroup = entry.get("all").isSome() || entry.get("now").isSome()
+                if (!isGroup) {
+                    continue
+                }
+                gcount += 1
+                if (groups.size >= mcpDiagnoseMaxGroups) {
+                    continue
+                }
+                let row = HashMap<String, Any>()
+                row.add("name", name)
+                row.add("type", (entry.get("type") ?? json.Null) as String ?? "")
+                let nowName = (entry.get("now") ?? json.Null) as String ?? ""
+                row.add("now", nowName)
+                var sel = entry
+                if (nowName != "") {
+                    if (let Some(selAny) <- pmap.get(nowName)) {
+                        let selObj = mcpAsObject(selAny)
+                        if (selObj.get("history").isSome()) {
+                            sel = selObj
+                        }
+                    }
+                }
+                var lastDelay = mcpLatestHistoryDelay(sel)
+                if (lastDelay < 0 && nowName != "") {
+                    lastDelay = mcpLatestHistoryDelay(entry)
+                }
+                row.add("now_delay", lastDelay)
+                row.add("delays", mcpRecentHistoryDelays(sel, 3))
+                groups.add(row)
+            }
+            let psec = HashMap<String, Any>()
+            psec.add("total", sorted.size)
+            psec.add("group_count", gcount)
+            psec.add("groups", groups)
+            psec.add("truncated", gcount > mcpDiagnoseMaxGroups)
+            out.add("proxies", psec)
+            if (sorted.size == 0) {
+                flags.add("no_proxies")
+            }
+        }
+    } else {
+        errors.add("proxies: ${proxies.err}")
+        flags.add("proxies_unavailable")
+    }
+
+    if (connections.ok) {
+        let parsedOpt = mcpParseJson(connections.body)
+        if (parsedOpt.isNone()) {
+            errors.add("connections: response is not json")
+            flags.add("connections_unavailable")
+        } else {
+            let root = mcpAsObject(parsedOpt.getOrThrow())
+            let conns = (root.get("connections") ?? json.Null) as ArrayList<Any> ?? ArrayList<Any>()
+            var down = mcpDiagNumeric(root.get("downloadTotal") ?? json.Null)
+            if (down == 0 && root.get("download").isSome()) {
+                down = mcpDiagNumeric(root.get("download") ?? json.Null)
+            }
+            var up = mcpDiagNumeric(root.get("uploadTotal") ?? json.Null)
+            if (up == 0 && root.get("upload").isSome()) {
+                up = mcpDiagNumeric(root.get("upload") ?? json.Null)
+            }
+            let csec = HashMap<String, Any>()
+            csec.add("active", conns.size)
+            csec.add("download_total", down)
+            csec.add("upload_total", up)
+            out.add("connections", csec)
+            if (conns.size > mcpDiagnoseConnWarn) {
+                flags.add("connection_pileup")
+            }
+        }
+    } else {
+        errors.add("connections: ${connections.err}")
+        flags.add("connections_unavailable")
+    }
+
+    out.add("rule_target", ruleTarget)
+    if (rule.ok) {
+        let parsedOpt = mcpParseJson(rule.body)
+        if (parsedOpt.isNone()) {
+            errors.add("rule_match: response is not json")
+            flags.add("rule_match_unavailable")
+        } else {
+            out.add("rule_match", parsedOpt.getOrThrow())
+        }
+    } else {
+        errors.add("rule_match: ${rule.err}")
+        flags.add("rule_match_unavailable")
+    }
+
+    let health = HashMap<String, Any>()
+    if (errors.size > 0) {
+        health.add("status", "degraded")
+    } else if (flags.size > 0) {
+        health.add("status", "warn")
+    } else {
+        health.add("status", "ok")
+    }
+    health.add("flags", flags)
+    out.add("health", health)
+    out.add("ok", errors.size == 0)
+    if (errors.size > 0) {
+        out.add("errors", errors)
+    }
+    return out
+}
+
+// 14. clashic_diagnose：单次只读诊断，串行聚合 /version、/memory、/proxies、/connections 与规则干跑。
+func toolDiagnose(args: HashMap<String, Any>, ctx: McpContext): (Any, Bool) {
+    var host = mcpTrimStr(mcpArgString(args, "host"))
+    let dstIp = mcpTrimStr(mcpArgString(args, "dst_ip"))
+    let srcIp = mcpTrimStr(mcpArgString(args, "src_ip"))
+    let process = mcpTrimStr(mcpArgString(args, "process"))
+    if (host == "" && dstIp == "") {
+        host = mcpDiagnoseDefaultHost
+    }
+    let dstPort = mcpArgInt(args, "dst_port", 443)
+    if (dstPort < 0 || dstPort > 65535) {
+        return (mcpErrorObject("invalid dst_port: ${dstPort} (must be 0..65535)"), true)
+    }
+    var network = utils.ToLower(mcpTrimStr(mcpArgString(args, "network")))
+    if (network == "") {
+        network = "tcp"
+    }
+    if (network != "tcp" && network != "udp") {
+        return (mcpErrorObject("invalid network: ${network} (use tcp or udp)"), true)
+    }
+    let ruleBody = HashMap<String, Any>()
+    let ruleTarget = HashMap<String, Any>()
+    if (host != "") {
+        ruleBody.add("host", host)
+        ruleTarget.add("host", host)
+    }
+    if (dstIp != "") {
+        ruleBody.add("dst_ip", dstIp)
+        ruleTarget.add("dst_ip", dstIp)
+    }
+    if (srcIp != "") {
+        ruleBody.add("src_ip", srcIp)
+        ruleTarget.add("src_ip", srcIp)
+    }
+    if (process != "") {
+        ruleBody.add("process", process)
+        ruleTarget.add("process", process)
+    }
+    ruleBody.add("dst_port", dstPort)
+    ruleBody.add("network", network)
+    ruleTarget.add("dst_port", dstPort)
+    ruleTarget.add("network", network)
+
+    let vres = ctx.target.httpRequest(ctx.secret, "GET", "/version", "", mcpDefaultTimeoutMs)
+    let mres = ctx.target.httpReadNdjson(ctx.secret, "/memory", 2, 2200)
+    let pres = ctx.target.httpRequest(ctx.secret, "GET", "/proxies", "", mcpDefaultTimeoutMs)
+    let cres = ctx.target.httpRequest(ctx.secret, "GET", "/connections", "", mcpDefaultTimeoutMs)
+    let rres = ctx.target.httpRequest(ctx.secret, "POST", "/rules/match", json.MarshalNoEscapeHTML(ruleBody), mcpDefaultTimeoutMs)
+    let summary = buildDiagnoseSummary(
+        mcpDiagFromHttp(vres),
+        mcpDiagFromNdjson(mres),
+        mcpDiagFromHttp(pres),
+        mcpDiagFromHttp(cres),
+        mcpDiagFromHttp(rres),
+        ruleTarget
+    )
+    let allOk = ((summary.get("ok") ?? json.Null) as Bool) ?? false
+    return (summary, !allOk)
+}
+
 // 1. clashic_get_status：GET /version + GET /memory（最多 2 行、2200 ms 窗口后即断连）。
 func toolGetStatus(ctx: McpContext): (Any, Bool) {
     let out = mcpOkObject()
@@ -1204,7 +1526,7 @@ func toolGetStatus(ctx: McpContext): (Any, Bool) {
     }
     let mem = ctx.target.httpReadNdjson(ctx.secret, "/memory", 2, 2200)
     if (mem.ok()) {
-        // 内核 /memory 首行恒 inuse:0（route.cj:801），第 2 行才是真 RSS。
+        // /memory 现首帧即实时 VmRSS；仍优先取第 2 行（最新采样），单行流则取第 1 行。
         var picked = ""
         var lineNo: Int64 = 0
         if (mem.lines.size >= 2) {
@@ -1763,6 +2085,17 @@ public func mcpToolDefs(): ArrayList<Any> {
     tools.add(mcpToolDef("clashic_group_delay_test",
         "Read-only batch reachability probe: GET /group/{name}/delay?url=&timeout=[&expected=].",
         pGroupDelay, mcpStrList("name")))
+
+    let pDiag = HashMap<String, Any>()
+    pDiag.add("host", mcpStrProp("Optional rule dry-run hostname (defaults to ${mcpDiagnoseDefaultHost})"))
+    pDiag.add("dst_ip", mcpStrProp("Optional rule dry-run destination IP"))
+    pDiag.add("dst_port", mcpIntProp("Rule dry-run target port", 0, 65535, 443))
+    pDiag.add("network", mcpEnumProp("Rule dry-run network protocol (default tcp)", mcpStrList("tcp,udp")))
+    pDiag.add("src_ip", mcpStrProp("Optional source IP for the rule dry-run"))
+    pDiag.add("process", mcpStrProp("Optional process name for the rule dry-run"))
+    tools.add(mcpToolDef("clashic_diagnose",
+        "Read-only one-shot diagnostics: serially aggregates GET /version, /memory, /proxies (group current node + recent delays), /connections totals and POST /rules/match dry-run into a structured health summary with anomaly flags.",
+        pDiag, mcpStrList("")))
 
     return tools
 }

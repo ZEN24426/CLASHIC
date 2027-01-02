@@ -893,14 +893,16 @@ public func memoryHandler(w: ResponseWriter, req: Request): Unit {
             if (req.IsCancelled()) {
                 break
             }
-            sleep(Duration.second)
-            var inuse = t.Memory()
-            // make chat.js begin with zero
-            // this is shit var,but we need output 0 for first time
-            if (first) {
-                inuse = 0
-                first = false
+            // 首帧不等待 1s ticker：立即现读 /proc/self/status 的 VmRSS 推送实时值
+            //（旧逻辑首帧恒写 0，面板首屏要等第二拍才见真值）。
+            if (!first) {
+                sleep(Duration.second)
+                if (req.IsCancelled()) {
+                    break
+                }
             }
+            first = false
+            let inuse = t.Memory()
             let data = json.Marshal(MemoryUsage(inuse, t.MemoryLimit()))
             let err = if (wsConn.isNone()) {
                 w.WriteString(EnsureNDJSONLine(data))
