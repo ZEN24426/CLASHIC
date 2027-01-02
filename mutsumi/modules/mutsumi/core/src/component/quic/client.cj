@@ -36,6 +36,8 @@ let MaxClientQueuedFrames: Int64 = 4096
 // 抑制 ACK 延迟/丢包时 space.sent 内的未确认帧数组持续堆积。
 let MaxClientInflightBytes: Int64 = 4 * 1024 * 1024
 let MaxSendPacketsPerCall: Int64 = 128
+// 出站攒批上限：与 PosixUdp 的 sendmmsg 批次上限对齐。
+let QuicBatchOutMax: Int64 = 32
 
 public class QuicClientOptions {
     public var serverName: String = ""
@@ -48,6 +50,9 @@ public class QuicClientOptions {
     public var geckoMinPacket: Int64 = 512
     public var geckoMaxPacket: Int64 = 1200
     public var brutalRateBps: Int64 = 0
+    // 握手超时后保留已绑定的 socket：调用方要靠「旧端口仍被占用」逼内核换源端口重拨
+    // （5 元组黑洞）。默认仍按老口径失败即关。
+    public var keepSocketOnDialFailure: Bool = false
 
     public init() {
     }
@@ -115,8 +120,7 @@ public class QuicClient {
     private let sendWake: Wakeup = Wakeup()
     private var pendingFrameBytes: Int64 = 0
     private var lastRecvMs: Int64 = 0
-    private var ackPending2: Bool = false
-    private var lastAckSentMs: Int64 = 0
+    private let ackDelay: AckDelayPolicy = AckDelayPolicy()
     // PTO（RFC 9002 §6.2）：计时基准取 sent 里最老未确认 ack-eliciting 包的发送时刻，
     // 不依赖 largestAcked，所以「一个 ACK 都没回来」也能起算；ptoCount 是连续探测次数（退避指数），
     // 收到任何 ACK 即归零。
@@ -143,7 +147,18 @@ public class QuicClient {
     private let fastFins: Array<Bool> = Array<Bool>(8, repeat: false)
     private let varintTmp: Array<Int64> = Array<Int64>(2, repeat: 0)
     // 复用短包封装输出缓冲：SendTo 同步完成后可立刻复用。
-    private let sendBuf: Array<Byte> = Array<Byte>(1500, repeat: 0)
+    private let sendBuf: Array<Byte> = Array<Byte>(1600, repeat: 0)
+    // DPLPMTUD：已确认可用的包长只升不降，探测在途时不再发新探测。
+    private let mtu: PathMtuProber = PathMtuProber()
+    private let probeSizeOf: HashMap<Int64, Int64> = HashMap<Int64, Int64>()
+    private let probeSentAtUs: HashMap<Int64, Int64> = HashMap<Int64, Int64>()
+    // Pacing（RFC 9002 §7.7）：按 cwnd/srtt 把突发摊平，预算不足时置 paceBlocked 由 advance 续发。
+    private let pace: PaceBudget = PaceBudget()
+    private var paceBlocked: Bool = false
+    // 路径验证（RFC 9000 §8.2）：本端发出的 PATH_CHALLENGE token 与对端应答。
+    private let pathVal: PathValidator = PathValidator()
+    // 批量出站：非混淆路径上攒够一批走 sendmmsg。
+    private let outBatch: ArrayList<Array<Byte>> = ArrayList<Array<Byte>>()
 
     public init(options: QuicClientOptions) {
         this.options = options
@@ -268,7 +283,9 @@ public class QuicClient {
         }
         if (!handshakeDone) {
             lastError = if (lastError != "") { lastError } else { "handshake timeout" }
-            this.Close()
+            if (!options.keepSocketOnDialFailure) {
+                this.Close()
+            }
             return Some(Exception(lastError))
         }
         return None
@@ -346,10 +363,13 @@ public class QuicClient {
     // 调用方须持有 lock。
     private func closeLocked(): Unit {
         closed = true
+        flushOut()
         for (q in pendingFrames) {
             q.clear()
         }
         pendingFrameBytes = 0
+        probeSizeOf.clear()
+        probeSentAtUs.clear()
         if (let Some(s) <- sock) {
             s.Close()
             sock = None
@@ -377,6 +397,70 @@ public class QuicClient {
     private var geckoMsgId: UInt8 = 0
     private let geckoAssembler: GeckoAssembler = GeckoAssembler()
     private let congestion: Congestion = Congestion()
+
+    // DPLPMTUD 生效后的包长/帧长预算；服务端与测试仍用 QuicMaxPacketBytes/QuicMaxFrameBytes 常量。
+    func maxPacketBytes(): Int64 {
+        return mtu.CurrentMtu()
+    }
+
+    func maxFrameBytes(): Int64 {
+        return mtu.CurrentMtu() - 50
+    }
+
+    public func SetMtuProbing(enabled: Bool): Unit {
+        mtu.enabled = enabled
+    }
+
+    public func CurrentMtu(): Int64 {
+        return mtu.CurrentMtu()
+    }
+
+    public func SetPacingEnabled(enabled: Bool): Unit {
+        pace.enabled = enabled
+    }
+
+    // RFC 9002 §7.7：pacing_rate = 1.25 * cwnd / smoothed_rtt；brutal 模式直接用配置的速率。
+    private func paceRateBps(): Int64 {
+        if (congestion.brutal && congestion.pacingRateBps > 0) {
+            return congestion.pacingRateBps
+        }
+        if (congestion.srttUs <= 0) {
+            return 0
+        }
+        return Int64(Float64(congestion.cwnd) * 1.25 * 1000000.0 / Float64(congestion.srttUs))
+    }
+
+    // 调用方须持有 lock。预算不足返回 false，调用方置 paceBlocked 后由 advance 续发。
+    func paceAllow(n: Int64): Bool {
+        return pace.Allow(n, paceRateBps(), congestion.cwnd, NowUs(), maxPacketBytes() * 2)
+    }
+
+    // 出站攒批：非混淆路径走 sendmmsg，攒满或遇到不能批的包就立刻冲刷。
+    private func flushOut(): Unit {
+        if (outBatch.size == 0) {
+            return
+        }
+        let n = Int64(outBatch.size)
+        let arr = outBatch.toArray()
+        outBatch.clear()
+        if (let Some(s) <- sock) {
+            if (s.SendBatch(serverAddr, arr, n) != n) {
+                lastError = "udp send failed"
+            }
+        }
+    }
+
+    private func queueOutRange(data: Array<Byte>, len: Int64): Unit {
+        if (options.obfsPassword.size > 0 || len <= 0 || len > 65535) {
+            flushOut()
+            sendUdpRange(data, len)
+            return
+        }
+        outBatch.add(data[0..len])
+        if (Int64(outBatch.size) >= QuicBatchOutMax) {
+            flushOut()
+        }
+    }
 
     @OverflowWrapping
     func sendUdpRange(data: Array<Byte>, len: Int64): Unit {
@@ -787,7 +871,7 @@ public class QuicClient {
         }
         spaces[2].MarkReceived(pn)
         spaces[2].ackElicitingPending = true
-        ackPending2 = true
+        ackDelay.OnAckElicitingReceived()
         if (pendingFrames[2].size > 0) {
             sendPending(2, false)
         }
@@ -811,7 +895,7 @@ public class QuicClient {
                 }
                 spaces[2].MarkReceived(pn)
                 spaces[2].ackElicitingPending = true
-                ackPending2 = true
+                ackDelay.OnAckElicitingReceived()
                 if (pendingFrames[2].size > 0) {
                     sendPending(2, false)
                 }
@@ -828,6 +912,10 @@ public class QuicClient {
             }
             return
         }
+        // 乱序到达（出现包号缺口）必须立刻回 ACK，否则对端要等满 25ms 才开始补包。
+        if (level == 2 && spaces[level].largestReceived >= 0 && pn > spaces[level].largestReceived + 1) {
+            ackDelay.OnGapDetected()
+        }
         var ackEliciting = false
         var wakeNeeded = false
         try {
@@ -835,10 +923,19 @@ public class QuicClient {
             if (f.kind == FramePadding || f.kind == FrameAck || f.kind == FrameAckEcn) {
                 if (f.kind == FrameAck || f.kind == FrameAckEcn) {
                     let now = NowUs()
-                    let (acked, rtt, _) = spaces[level].AckInFlight(f.ackRanges, now)
+                    let (acked, rtt, hit) = spaces[level].AckInFlight(f.ackRanges, now)
                     if (acked > 0) {
                         congestion.OnAck(acked, rtt)
                         sendWake.signal()
+                    }
+                    if (level == 2) {
+                        for (hpn in hit) {
+                            if (let Some(sz) <- probeSizeOf.get(hpn)) {
+                                probeSizeOf.remove(hpn)
+                                probeSentAtUs.remove(hpn)
+                                mtu.OnProbeAcked(sz)
+                            }
+                        }
                     }
                     // 收到任何 ACK 都说明对端还在：PTO 退避归零。
                     ptoCount = 0
@@ -848,6 +945,14 @@ public class QuicClient {
             ackEliciting = true
             if (f.kind == FrameCrypto) {
                 feedCrypto(level, f.offset, CopyBytes(f.data))
+            } else if (f.kind == FramePathChallenge) {
+                // RFC 9000 §8.2.2：收到即用同一 token 回 PATH_RESPONSE。
+                enqueueFrame(2, EncodePathResponseFrame(f.token))
+                if (pendingFrames[2].size > 0) {
+                    sendPending(2, false)
+                }
+            } else if (f.kind == FramePathResponse) {
+                pathVal.OnResponse(f.token)
             } else if (f.kind == FrameConnectionClose || f.kind == FrameConnectionCloseApp) {
                 lastError = "connection closed by peer: ${f.reason}"
                 closed = true
@@ -891,7 +996,7 @@ public class QuicClient {
             if (ackEliciting) { sendPending(level, false) }
         } else {
             if (ackEliciting) {
-                ackPending2 = true
+                ackDelay.OnAckElicitingReceived()
             }
             if (pendingFrames[2].size > 0) {
                 // 控制帧（MAX_DATA/MAX_STREAM_DATA 等）需要尽快发出。
@@ -1036,7 +1141,7 @@ public class QuicClient {
         // ACK 只进本批第一个包
         var hasAck = false
         var ackBytes = Array<Byte>(0, repeat: 0)
-        if ((level < 2 || ackPending2) && space.ackRanges.size > 0) {
+        if ((level < 2 || ackDelay.pending) && space.ackRanges.size > 0) {
             if (let Some(ack) <- space.BuildAckFrame(UInt64(0), false)) {
                 ackBytes = ack
                 hasAck = true
@@ -1054,14 +1159,16 @@ public class QuicClient {
         var head: Int64 = 0
         var probesLeft = probeBudget
         var sentCount: Int64 = 0
+        let packetBudget = maxPacketBytes()
+        paceBlocked = false
         while (sentCount < MaxSendPacketsPerCall) {
             // 常见路径：1-RTT 单帧、无需捎带 ACK。直接拿队列里的帧去封包，
             // 省掉 PacketBuf(1200) 的分配与一次整帧复制，也让 SentPacket 只引用原帧数组。
             if (level == 2 && (!first || ackBytes.size == 0) && head < Int64(queue.size)) {
                 let single = queue[head]
                 let nextFits = head + 1 < Int64(queue.size) &&
-                    Int64(single.size) + Int64(queue[head + 1].size) <= QuicMaxPacketBytes
-                if (!nextFits && Int64(single.size) <= QuicMaxPacketBytes) {
+                    Int64(single.size) + Int64(queue[head + 1].size) <= packetBudget
+                if (!nextFits && Int64(single.size) <= packetBudget) {
                     if (!congestion.CanSend(inflight, Int64(single.size) + 64)) {
                         if (probesLeft <= 0) { break }
                         probesLeft -= 1
@@ -1070,6 +1177,10 @@ public class QuicClient {
                     if (sendRateBps > 0 && singleLen > 0 && (single[0] & 0xF8) == 0x08 &&
                         !rateAllow(singleLen)) {
                         rateBlocked = true
+                        break
+                    }
+                    if (!paceAllow(singleLen + 64)) {
+                        paceBlocked = true
                         break
                     }
                     let pn = space.NextPacketNumber()
@@ -1082,14 +1193,14 @@ public class QuicClient {
                     head += 1
                     space.TrackSent(pn, SentPacket(pn, NowUs(), true, plen, single))
                     inflight += plen
-                    sendUdpRange(sendBuf, plen)
+                    queueOutRange(sendBuf, plen)
                     sentCount += 1
                     first = false
                     if (head >= Int64(queue.size)) { break }
                     continue
                 }
             }
-            let pb = PacketBuf(QuicMaxPacketBytes)
+            let pb = PacketBuf(packetBudget)
             if (first) {
                 pb.putAll(ackBytes)
             }
@@ -1101,7 +1212,7 @@ public class QuicClient {
                 let fsize = Int64(f.size)
                 // 首帧无条件进（已编码的帧不再切分），其余按预算整帧判定，
                 // 否则包会攒到 1200 + 1024，真实链路上吃 IP 分片。
-                if (pb.size() > 0 && pb.size() + fsize > QuicMaxPacketBytes) {
+                if (pb.size() > 0 && pb.size() + fsize > packetBudget) {
                     break
                 }
                 pb.putAll(f)
@@ -1134,6 +1245,10 @@ public class QuicClient {
             if (pb.size() == 0) {
                 break
             }
+            if (!paceAllow(pb.size() + 64)) {
+                paceBlocked = true
+                break
+            }
             let pn = space.NextPacketNumber()
             let frames = pb.view()
             var plen: Int64 = 0
@@ -1142,20 +1257,26 @@ public class QuicClient {
                     let packet = SealLongPacket(0xc0, UInt32(1), dcid, scid, Array<Byte>(0, repeat: 0), pn,
                         frames, k)
                     plen = Int64(packet.size)
-                    if (plen > 0) { sendUdp(packet) }
+                    if (plen > 0) {
+                        flushOut()
+                        sendUdp(packet)
+                    }
                 }
             } else if (level == 1) {
                 if (let Some(k) <- hsWrite) {
                     let packet = SealLongPacket(0xe0, UInt32(1), dcid, scid, Array<Byte>(0, repeat: 0), pn,
                         frames, k)
                     plen = Int64(packet.size)
-                    if (plen > 0) { sendUdp(packet) }
+                    if (plen > 0) {
+                        flushOut()
+                        sendUdp(packet)
+                    }
                 }
             } else {
                 if (let Some(k) <- appWrite) {
                     plen = SealShortPacketFromInto(dcid, pn, frames, 0, Int64(frames.size), k,
                         writeKeyPhase, sendBuf)
-                    if (plen > 0) { sendUdpRange(sendBuf, plen) }
+                    if (plen > 0) { queueOutRange(sendBuf, plen) }
                 }
             }
             if (plen <= 0) {
@@ -1171,8 +1292,7 @@ public class QuicClient {
                 inflight += plen
             }
             if (level == 2 && hasAck && first) {
-                lastAckSentMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
-                ackPending2 = false
+                ackDelay.OnAckSent(DateTime.now().toUnixTimeStamp().toMilliseconds())
             }
             sentCount += 1
             first = false
@@ -1207,6 +1327,7 @@ public class QuicClient {
                 queue.remove(at: queue.size - 1)
             }
         }
+        flushOut()
     }
 
 
@@ -1287,9 +1408,10 @@ public class QuicClient {
             }
             let st = streamState(id)
             // 单帧只能装进一个包，整块编码出的帧一旦大于 cwnd 就永久发不出去（见 sendPending）。
-            // 按 QuicMaxFrameBytes 切分，接收侧按 offset 重组，协议上等价。
+            // 按当前路径 MTU 切分，接收侧按 offset 重组，协议上等价。
             var off: Int64 = 0
             let total = Int64(data.size)
+            let frameBudget = maxFrameBytes()
             var waitRounds: Int64 = 0
             while (true) {
                 // 每次入队前确保字节与帧数都在预算内；队列积压时先主动发包腾空，再等 ACK/窗口。
@@ -1313,7 +1435,7 @@ public class QuicClient {
                 if (off >= total) {
                     break
                 }
-                let take = if (total - off < QuicMaxFrameBytes) { total - off } else { QuicMaxFrameBytes }
+                let take = if (total - off < frameBudget) { total - off } else { frameBudget }
                 let last = off + take >= total
                 // 按偏移直接编码并复制进新数组，不生成切片视图对象也不持有源缓冲别名。
                 enqueueFrame(2, EncodeStreamFramePart(id, st.sendOffset, data, off, take, fin && last, true))
@@ -1456,7 +1578,114 @@ public class QuicClient {
         }
     }
 
-    private func advance(drained: Int64, alive: Bool): Unit {
+    public func LocalPort(): UInt16 {
+        lock.lock()
+        try {
+            if (let Some(s) <- sock) {
+                return s.Port()
+            }
+            return UInt16(0)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    public func IsPathValidated(): Bool {
+        lock.lock()
+        try {
+            return pathVal.validated
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // RFC 9000 §9：换本地 UDP 源端口后必须先做路径验证，验证通过才算新路径可用。
+    // 换端口本身就是绕开 5 元组黑洞的手段，所以旧 socket 立刻关掉，不留双发。
+    public func MigrateLocalSocket(): Bool {
+        lock.lock()
+        try {
+            if (closed || appWrite.isNone()) {
+                return false
+            }
+            let (opt, err) = PosixUdp.Bind(IPSocketAddress(IPAddress.parse("0.0.0.0"), UInt16(0)))
+            if (err.isSome() || opt.isNone()) {
+                return false
+            }
+            let fresh = opt.getOrThrow()
+            flushOut()
+            if (let Some(old) <- sock) {
+                old.Close()
+            }
+            sock = Some(fresh)
+            enqueueFrame(2, EncodePathChallengeFrame(pathVal.Begin(NowUs())))
+            sendPending(2, false)
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    // 探测包超时未确认即判丢失：只影响探测状态机，不触发重传（探测包不带业务载荷）。
+    private func expireMtuProbes(): Unit {
+        if (probeSizeOf.size == 0) {
+            return
+        }
+        let now = NowUs()
+        let timeout = congestion.PtoUs() * 3
+        let dead = ArrayList<Int64>()
+        for ((pn, _) in probeSizeOf) {
+            if (let Some(sentAt) <- probeSentAtUs.get(pn)) {
+                if (now - sentAt >= timeout) {
+                    dead.add(pn)
+                }
+            } else {
+                dead.add(pn)
+            }
+        }
+        for (pn in dead) {
+            if (let Some(sz) <- probeSizeOf.get(pn)) {
+                mtu.OnProbeLost(sz)
+            }
+            probeSizeOf.remove(pn)
+            probeSentAtUs.remove(pn)
+        }
+    }
+
+    private func maybeSendMtuProbe(): Unit {
+        if (closed || appWrite.isNone() || probeSizeOf.size > 0) {
+            return
+        }
+        let nowMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        let size = mtu.NextProbeSize(nowMs)
+        if (size <= 0) {
+            return
+        }
+        let plainLen = size - (1 + Int64(dcid.size) + 4 + 16)
+        if (plainLen <= 8 || size > Int64(sendBuf.size)) {
+            mtu.enabled = false
+            return
+        }
+        if (let Some(k) <- appWrite) {
+            let frames = Array<Byte>(plainLen, repeat: 0)
+            // 全 PADDING 的包不 ack-eliciting，探测会永远等不到 ACK。
+            frames[0] = UInt8(FramePing)
+            let pn = spaces[2].NextPacketNumber()
+            let plen = SealShortPacketFromInto(dcid, pn, frames, 0, plainLen, k,
+                writeKeyPhase, sendBuf)
+            if (plen <= 0) {
+                return
+            }
+            let sentAt = NowUs()
+            spaces[2].TrackSent(pn, SentPacket(pn, sentAt, true, plen))
+            probeSizeOf.add(pn, size)
+            probeSentAtUs.add(pn, sentAt)
+            mtu.OnProbeSent(size, nowMs)
+            queueOutRange(sendBuf, plen)
+            flushOut()
+        }
+    }
+
+    private func advance(alive: Bool): Unit {
         lock.lock()
         try {
             if (alive) {
@@ -1464,21 +1693,20 @@ public class QuicClient {
             }
             pumpTls()
             retransmitExpired()
-            if (ackPending2) {
-                let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
-                if (drained >= 16 || now - lastAckSentMs >= 2) {
-                    lastAckSentMs = now
-                    sendPending(2, false)
-                }
+            // RFC 9000 §13.2.1：每 2 个 ack-eliciting 包回一次，最长压 25ms；乱序立刻回。
+            if (ackDelay.ShouldAck(DateTime.now().toUnixTimeStamp().toMilliseconds())) {
+                sendPending(2, false)
             }
-            // 令牌桶补充后从被限速挡住的位置继续发送；无速率限速时该分支恒不触发。
-            if (rateBlocked && !closed && appWrite.isSome()) {
+            // 令牌桶/节奏桶补充后从被挡住的位置继续发送；两者都没开时该分支恒不触发。
+            if ((rateBlocked || paceBlocked) && !closed && appWrite.isSome()) {
                 sendPending(2, false)
             }
             // 单轮发包数被 MaxSendPacketsPerCall 截断后，由下一轮驱动继续排空剩余队列。
             if (!closed && appWrite.isSome() && pendingFrames[2].size > 0) {
                 sendPending(2, false)
             }
+            expireMtuProbes()
+            maybeSendMtuProbe()
         } finally {
             lock.unlock()
         }
@@ -1546,7 +1774,7 @@ public class QuicClient {
             } finally {
                 LargeSlabPool.Release(slab)
             }
-            advance(drained, drained > 0)
+            advance(drained > 0)
         } finally {
             recvMux.unlock()
         }

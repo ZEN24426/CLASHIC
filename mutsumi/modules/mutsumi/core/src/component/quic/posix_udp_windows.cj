@@ -174,4 +174,46 @@ public class PosixUdp {
             case None => return None
         }
     }
+
+    // 批量接口在 Windows 上退化为单包循环，语义与 Linux sendmmsg/recvmmsg 路径一致。
+    public func GsoEnabled(): Bool {
+        return false
+    }
+
+    public func GroEnabled(): Bool {
+        return false
+    }
+
+    public func SendBatch(addr: IPSocketAddress, datagrams: Array<Array<Byte>>, count: Int64): Int64 {
+        if (count <= 0 || count > Int64(datagrams.size)) {
+            return 0
+        }
+        var sent: Int64 = 0
+        var i: Int64 = 0
+        while (i < count) {
+            let l = Int64(datagrams[i].size)
+            if (l <= 0 || l > 65535) {
+                break
+            }
+            if (!SendToRange(addr, datagrams[i], l)) {
+                break
+            }
+            sent += 1
+            i += 1
+        }
+        return sent
+    }
+
+    public func ReceiveBatchRaw(buf: CPointer<UInt8>, stride: Int64, maxCount: Int64,
+        lens: Array<Int64>, timeoutMs: Int64): Int64 {
+        if (stride <= 0 || maxCount <= 0 || Int64(lens.size) < maxCount) {
+            return 0
+        }
+        match (ReceiveRaw(buf, stride, timeoutMs)) {
+            case Some(n) =>
+                lens[0] = n
+                return 1
+            case None => return 0
+        }
+    }
 }

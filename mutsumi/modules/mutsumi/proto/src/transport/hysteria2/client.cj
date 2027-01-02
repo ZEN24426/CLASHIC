@@ -385,6 +385,17 @@ public class Hysteria2UDPConn {
     }
 }
 
+// 单次拨号 + 鉴权的结果；失败时 socket 留给调用方决定何时关（见 Connect 的换端口重试）。
+class Hy2Handshake {
+    public var qc: Option<QuicClient> = None
+    public var h3: Option<H3Client> = None
+    public var response: Option<H3Response> = None
+    public var err: Option<Exception> = None
+    public var error: String = ""
+    public var retryable: Bool = false
+    public var localPort: UInt16 = 0
+}
+
 public class Hysteria2Client {
     private let options: Hysteria2Options
     // quic 由 Connect 写、Close 置 None、Connect 里 spawn 的收包循环与各 tunnel 线程读；
@@ -443,42 +454,36 @@ public class Hysteria2Client {
         serverIp = serverAddr.address.toString()
         lastHopMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
         connMux.unlock()
-        let qc = QuicClient(qopts)
-        let derr = qc.Dial(serverAddr)
-        if (derr.isSome()) {
-            lastError = qc.LastError()
-            qc.Close()
-            return derr
+
+        // 5 元组黑洞（C-53b-diag 实测）：同一个本地源端口重拨仍会命中同一条被丢弃的流。
+        // 握手/鉴权超时类失败允许换源端口再试一次；鉴权被拒是凭证问题，重试只会翻倍请求。
+        // 预算闸门：只允许在「再花一倍握手预算」之内重试，超出即直接失败。
+        let startedMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        let retryDeadlineMs = startedMs + options.handshakeTimeoutMs * 2
+        var hs = dialAndAuth(serverAddr, qopts)
+        if (hs.err.isSome() && hs.retryable &&
+            DateTime.now().toUnixTimeStamp().toMilliseconds() < retryDeadlineMs) {
+            // 旧 socket 先不关：内核只有在端口仍被占用时才必然给出不同的临时端口。
+            let firstPort = hs.localPort
+            let stale = hs.qc
+            hs = dialAndAuth(serverAddr, qopts)
+            if (let Some(f) <- stale) {
+                f.Close()
+            }
+            if (hs.err.isNone()) {
+                lastError = "hy2 handshake retried with new local udp port ${firstPort} -> ${hs.localPort}"
+            }
         }
-        let h3 = H3Client(qc)
-        let headers = [
-            H3Header(":method", "POST"),
-            H3Header(":scheme", "https"),
-            H3Header(":authority", AuthURLHost),
-            H3Header(":path", AuthURLPath),
-            H3Header("hysteria-auth", options.password),
-            // cc-rx 的单位是字节/秒（StringToBps 对 Mbps 已除以 8）；0 表示交给服务端 BBR。
-            H3Header("hysteria-cc-rx", (options.downMbps * 125000).toString()),
-            H3Header("hysteria-padding", "0")
-        ]
-        let idOpt = h3.Request(headers)
-        if (idOpt.isNone()) {
-            lastError = "auth request failed"
-            qc.Close()
-            return Some(Exception(lastError))
+        if (hs.err.isSome()) {
+            lastError = hs.error
+            if (let Some(q) <- hs.qc) {
+                q.Close()
+            }
+            return hs.err
         }
-        let resp = h3.ReadResponse(idOpt.getOrThrow(), Int64(5000))
-        if (resp.isNone()) {
-            lastError = "auth timeout"
-            qc.Close()
-            return Some(Exception(lastError))
-        }
-        let r = resp.getOrThrow()
-        if (r.status != StatusAuthOK) {
-            lastError = "auth rejected: ${r.status}"
-            qc.Close()
-            return Some(Exception(lastError))
-        }
+        let qc = hs.qc.getOrThrow()
+        let h3 = hs.h3.getOrThrow()
+        let r = hs.response.getOrThrow()
         var respRx: Int64 = 0
         var rxAuto = false
         for (h in r.headers) {
@@ -523,6 +528,57 @@ public class Hysteria2Client {
             cleanupQuic(gen, qc)
         }
         return None
+    }
+
+    // 单次拨号 + 鉴权。失败时**不关** socket：调用方要靠「旧端口仍被占用」逼内核换源端口。
+    private func dialAndAuth(serverAddr: IPSocketAddress, qopts: QuicClientOptions): Hy2Handshake {
+        let hs = Hy2Handshake()
+        qopts.keepSocketOnDialFailure = true
+        let qc = QuicClient(qopts)
+        hs.qc = Some(qc)
+        let derr = qc.Dial(serverAddr)
+        hs.localPort = qc.LocalPort()
+        if (derr.isSome()) {
+            hs.error = qc.LastError()
+            hs.retryable = true
+            hs.err = derr
+            return hs
+        }
+        let h3 = H3Client(qc)
+        hs.h3 = Some(h3)
+        let headers = [
+            H3Header(":method", "POST"),
+            H3Header(":scheme", "https"),
+            H3Header(":authority", AuthURLHost),
+            H3Header(":path", AuthURLPath),
+            H3Header("hysteria-auth", options.password),
+            // cc-rx 的单位是字节/秒（StringToBps 对 Mbps 已除以 8）；0 表示交给服务端 BBR。
+            H3Header("hysteria-cc-rx", (options.downMbps * 125000).toString()),
+            H3Header("hysteria-padding", "0")
+        ]
+        let idOpt = h3.Request(headers)
+        if (idOpt.isNone()) {
+            hs.error = "auth request failed"
+            hs.retryable = true
+            hs.err = Some(Exception(hs.error))
+            return hs
+        }
+        let resp = h3.ReadResponse(idOpt.getOrThrow(), Int64(5000))
+        if (resp.isNone()) {
+            hs.error = "auth timeout"
+            hs.retryable = true
+            hs.err = Some(Exception(hs.error))
+            return hs
+        }
+        let r = resp.getOrThrow()
+        if (r.status != StatusAuthOK) {
+            hs.error = "auth rejected: ${r.status}"
+            hs.retryable = false
+            hs.err = Some(Exception(hs.error))
+            return hs
+        }
+        hs.response = Some(r)
+        return hs
     }
 
     private func installSession(q: QuicClient, h3: H3Client): Int64 {
