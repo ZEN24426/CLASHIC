@@ -236,6 +236,26 @@ public func EncodeVarintFrame(kind: Int64, value: UInt64): Array<Byte> {
     return out.toArray()
 }
 
+// RFC 9000 §19.18/§19.19：PATH_CHALLENGE / PATH_RESPONSE 后面是定长 8 字节 Data，没有 varint。
+public func EncodePathTokenFrame(kind: Int64, token: Array<Byte>): Array<Byte> {
+    let out = ArrayList<Byte>()
+    out.add(UInt8(kind))
+    var i: Int64 = 0
+    while (i < 8) {
+        out.add(if (i < Int64(token.size)) { token[i] } else { UInt8(0) })
+        i += 1
+    }
+    return out.toArray()
+}
+
+public func EncodePathChallengeFrame(token: Array<Byte>): Array<Byte> {
+    return EncodePathTokenFrame(FramePathChallenge, token)
+}
+
+public func EncodePathResponseFrame(token: Array<Byte>): Array<Byte> {
+    return EncodePathTokenFrame(FramePathResponse, token)
+}
+
 
 // TryParseStreamFrames：整包只含 STREAM 帧时零分配解析；任何其他帧/畸形/超过槽数返回 -1，
 // 由调用方回退到 DecodeFramesPool。成功返回帧数，数据区间仍是 payload 上的偏移。
@@ -640,7 +660,7 @@ private func decodeFramesWith(payload: Array<Byte>, poolOpt: Option<ArrayList<Qu
             frames.add(frame)
             continue
         }
-        if (kind == FrameRetireConnectionId || kind == FramePathChallenge || kind == FramePathResponse) {
+        if (kind == FrameRetireConnectionId) {
             let vOpt = ReadVarint(payload, pos)
             if (vOpt.isNone()) {
                 return Some(QUICException("bad frame varint"))
@@ -648,13 +668,16 @@ private func decodeFramesWith(payload: Array<Byte>, poolOpt: Option<ArrayList<Qu
             let (v, p1) = vOpt.getOrThrow()
             frame.maxValue = v
             pos = p1
-            if (kind != FrameRetireConnectionId) {
-                if (pos + 8 > payload.size) {
-                    return Some(QUICException("truncated path token"))
-                }
-                frame.token = payload[pos..pos + 8]
-                pos += 8
+            frames.add(frame)
+            continue
+        }
+        if (kind == FramePathChallenge || kind == FramePathResponse) {
+            // 定长 8 字节 Data：多读一个 varint 会把对端的 token 整体错位。
+            if (pos + 8 > payload.size) {
+                return Some(QUICException("truncated path token"))
             }
+            frame.token = payload[pos..pos + 8]
+            pos += 8
             frames.add(frame)
             continue
         }

@@ -366,7 +366,7 @@ public class QuicServerListener {
         }
         lock.unlock()
         if (let Some(c) <- conn) {
-            c.HandleDatagram(data)
+            c.HandleDatagram(data, from)
         }
     }
 
@@ -411,7 +411,8 @@ public class QuicServerListener {
 public class QuicServerConn {
     private let listener: QuicServerListener
     private let options: QuicServerOptions
-    private let remote: IPSocketAddress
+    // 连接迁移（RFC 9000 §9）：客户端换源端口后，只有解密成功的 1-RTT 包才允许改写它。
+    private var remote: IPSocketAddress
     private let localCid: Array<Byte>
     private let peerCid: Array<Byte>
     private let initialDcid: Array<Byte>
@@ -486,6 +487,8 @@ public class QuicServerConn {
     // 事件唤醒（取代 2ms 轮询）：收侧等流数据、写侧等流控额度。
     private let recvWake: Wakeup = Wakeup()
     private let sendWake: Wakeup = Wakeup()
+    // 路径验证：本端发出的 PATH_CHALLENGE token 与对端应答。
+    private let pathVal: PathValidator = PathValidator()
 
     // 在途未确认字节（含各 space），与 client.inflightBytes 同口径。
     private func inflightBytes(): Int64 {
@@ -526,6 +529,10 @@ public class QuicServerConn {
     public func LocalCid(): Array<Byte> { return localCid }
     public func InitialDcid(): Array<Byte> { return initialDcid }
     public func RemoteAddress(): String { return remote.toString() }
+    public func IsPathValidated(): Bool {
+        lock.lock()
+        try { return pathVal.validated } finally { lock.unlock() }
+    }
     public func IsClosed(): Bool {
         lock.lock()
         try { return closed } finally { lock.unlock() }
@@ -554,13 +561,14 @@ public class QuicServerConn {
     }
 
 
-    func HandleDatagram(data: Array<Byte>): Unit {
+    func HandleDatagram(data: Array<Byte>, from: IPSocketAddress): Unit {
         lock.lock()
         try {
             if (closed) {
                 return
             }
             lastRecvMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            let addrChanged = from != remote
             var pos: Int64 = 0
             while (pos < data.size && !closed) {
                 let first = data[pos]
@@ -573,6 +581,7 @@ public class QuicServerConn {
                         if (ee.isNone()) {
                             let rpn = pp.packetNumber
                             if (rpn > spaces[2].largestReceived) { spaces[2].largestReceived = rpn }
+                            if (addrChanged) { onPeerPathChanged(from) }
                             handlePacket(2, pp.frames, rpn)
                             return
                         }
@@ -595,6 +604,7 @@ public class QuicServerConn {
                                 }
                                 let rpn = p2.packetNumber
                                 if (rpn > spaces[2].largestReceived) { spaces[2].largestReceived = rpn }
+                                if (addrChanged) { onPeerPathChanged(from) }
                                 handlePacket(2, p2.frames, rpn)
                                 return
                             }
@@ -658,6 +668,15 @@ public class QuicServerConn {
 
     private func appReadSecretOk(): Bool { return appReadSecret.size > 0 }
 
+    // 调用方须持有 lock。对端换源端口后先把回包地址切过去，再发 PATH_CHALLENGE 验证新路径。
+    private func onPeerPathChanged(from: IPSocketAddress): Unit {
+        remote = from
+        if (pathVal.pending) {
+            return
+        }
+        pendingFrames[2].add(EncodePathChallengeFrame(pathVal.Begin(NowUs())))
+    }
+
     private func currentReadSecret(): Array<Byte> { return appReadSecret }
 
     private func phaseKeys(secret: Array<Byte>, hp: Array<Byte>): PacketKeys {
@@ -712,6 +731,12 @@ public class QuicServerConn {
             ackEliciting = true
             if (f.kind == FrameCrypto) {
                 feedCrypto(level, f.offset, CopyBytes(f.data))
+            } else if (f.kind == FramePathChallenge) {
+                // RFC 9000 §8.2.2：收到即用同一 token 回 PATH_RESPONSE。
+                pendingFrames[2].add(EncodePathResponseFrame(f.token))
+                sendPending(2, false)
+            } else if (f.kind == FramePathResponse) {
+                pathVal.OnResponse(f.token)
             } else if (f.kind == FrameConnectionClose || f.kind == FrameConnectionCloseApp) {
                 closed = true
                 tls.Close()
