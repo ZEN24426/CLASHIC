@@ -216,22 +216,54 @@ func wsIsTimeout(e: Exception): Bool {
 
 // WsWriter：同一条连接上服务端帧的**串行出口**。读腿回 Pong/Close 与主推流腿发数据帧
 // 是两条纤程写同一个 net.Conn，不串行化两帧会在字节流上交叉 ⇒ 帧损坏。
-class WsWriter {
+public class WsWriter {
     private let mux: Mutex = Mutex()
     private let conn: net.Conn
+    private var writeTimeoutMs: Int64
 
     public init(conn: net.Conn) {
         this.conn = conn
+        this.writeTimeoutMs = StreamWriteTimeoutMs
+    }
+
+    public init(conn: net.Conn, writeTimeoutMs: Int64) {
+        this.conn = conn
+        this.writeTimeoutMs = writeTimeoutMs
     }
 
     public func Conn(): net.Conn {
         return conn
     }
 
+    private func writeFrame(op: UInt8, p: Array<Byte>): Option<Exception> {
+        let timeout = writeTimeoutMs
+        if (timeout > 0) {
+            try {
+                conn.SetWriteDeadline(nowMsRoute() + timeout)
+            } catch (_: Exception) {
+                ()
+            }
+        }
+        try {
+            if (op == 0x1) {
+                return wsWriteServerText(conn, p)
+            }
+            return wsWriteServerMessage(conn, op, p)
+        } finally {
+            if (timeout > 0) {
+                try {
+                    conn.SetWriteDeadline(0)
+                } catch (_: Exception) {
+                    ()
+                }
+            }
+        }
+    }
+
     public func Message(op: UInt8, p: Array<Byte>): Option<Exception> {
         mux.lock()
         try {
-            return wsWriteServerMessage(conn, op, p)
+            return writeFrame(op, p)
         } finally {
             mux.unlock()
         }
@@ -240,7 +272,7 @@ class WsWriter {
     public func Text(p: Array<Byte>): Option<Exception> {
         mux.lock()
         try {
-            return wsWriteServerText(conn, p)
+            return writeFrame(0x1, p)
         } finally {
             mux.unlock()
         }

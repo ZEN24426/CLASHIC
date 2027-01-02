@@ -556,6 +556,7 @@ public func UpdateListeners(newListeners: HashMap<String, constant.InboundListen
     state.listeners = newListeners
     let snap = snapNowLocked(state)
     configMux.unlock()
+    UpdateAntiLoopListeners("explicit", newListeners)
     publishSnapshot(snap)
 }
 
@@ -749,7 +750,16 @@ public func ResolveMetadata(metadata: constant.Metadata): (Option<constant.Proxy
 func resolveMetadataWithCache(metadata: constant.Metadata, hostsCache: Option<HostsLookupCache>): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
     let pinned = MRuleRegistry.PinAll()
     try {
-        return resolveMetadataInner(metadata, hostsCache)
+        if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+            return (None, None, Some(loopErr))
+        }
+        let (pOpt, rOpt, rerr) = resolveMetadataInner(metadata, hostsCache)
+        if (rerr.isNone()) {
+            if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+                return (None, None, Some(loopErr))
+            }
+        }
+        return (pOpt, rOpt, rerr)
     } finally {
         MRuleRegistry.UnpinAll(pinned)
     }
@@ -757,6 +767,9 @@ func resolveMetadataWithCache(metadata: constant.Metadata, hostsCache: Option<Ho
 
 func resolveMetadataInner(metadata: constant.Metadata, hostsCache: Option<HostsLookupCache>): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
     let snap = currentSnapshot()
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+        return (None, None, Some(loopErr))
+    }
     if (metadata.SpecialProxy != "") {
         let pOpt = snap.lookupProxy(metadata.SpecialProxy)
         match (pOpt) {
@@ -906,6 +919,9 @@ enum ScanOutcome {
 // 这一代快照（每操作只在 ResolveMetadata 入口 load 一次），所以 Rematch 重扫的轮数
 // 不再乘上取锁次数；带出快照的是 Proxy/Rule 的对象引用，reload 只整体换表不改这些对象。
 public func matchRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helper: constant.RuleMatchHelper): (Option<constant.Proxy>, Option<constant.Rule>, Option<Exception>) {
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+        return (None, None, Some(loopErr))
+    }
     // 代际热缓存：命中即整表扫描归零；未命中才走下面的扫描链，且只在"首轮即定案"
     // （无 Rematch 改写 metadata）时回填。
     let key = buildMatchCacheKey(metadata, snap.generation(), providerGenAtomic.load(),
@@ -914,7 +930,11 @@ public func matchRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helpe
         case Some(e) =>
             if (replaySideEffects(e, metadata, helper) && e.sameLanding(metadata)) {
                 match (replayOutcome(snap, e, metadata)) {
-                    case Some(ret) => return ret
+                    case Some(ret) =>
+                        if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+                            return (None, None, Some(loopErr))
+                        }
+                        return ret
                     case None => () // 代理表/展开链与入缓存时不同 → 整表重扫
                 }
             }
@@ -929,12 +949,18 @@ public func matchRules(snap: RuntimeSnapshot, metadata: constant.Metadata, helpe
         let step = scanOnce(snap, metadata, tracked, rematchChain)
         match (step) {
             case MatchStep.Done(ret) =>
+                if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+                    return (None, None, Some(loopErr))
+                }
                 if (firstPass) {
                     storeMatchCache(key, ret, counter, metadata)
                 }
                 return ret
             case MatchStep.MetaUpdate(rematchProxy, rematchRule) =>
                 firstPass = false
+                if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+                    return (None, None, Some(loopErr))
+                }
                 var connOpt: Option<constant.Conn> = None
                 var dialErr: Option<Exception> = None
                 try {
@@ -1356,6 +1382,11 @@ func handleUDPConn(packet: constant.PacketAdapter): Unit {
         return
     }
     FixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+        packet.Drop()
+        Warnln("[AntiLoop] ${loopErr.message}")
+        return
+    }
 
     match (PreHandleMetadata(metadata.Clone())) { // precheck without modify metadata
         case Some(e) =>
@@ -1410,6 +1441,9 @@ func udpDialBody(sender: constant.PacketSender, packet: constant.PacketAdapter, 
     let proxy = proxyOpt.getOrThrow()
 
     let dialMetadata = m.Pure()
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(dialMetadata)) {
+        return (None, None, Some(loopErr))
+    }
     let (ctx, cancel) = context.WithTimeout(context.Background(), constant.DefaultUDPTimeout)
     var rawPcOpt: Option<constant.PacketConn> = None
     var retryErr: Option<Exception> = None
@@ -1512,6 +1546,10 @@ func handleTCPConn(connCtx: constant.ConnContext): Unit {
             return
         }
         FixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+        if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+            Warnln("[AntiLoop] ${loopErr.message}")
+            return
+        }
 
         let hostsCache = HostsLookupCache()
         var preHandleFailed = false
@@ -1629,6 +1667,9 @@ func handleTCPConn(connCtx: constant.ConnContext): Unit {
 // 链吞错）展开为显式分支。
 func tcpDialFtBody(ctx0: context.Context, proxy: constant.Proxy, dm: constant.Metadata, conn: net.BufferedConn,
     handoff: PeekHandoff, peekLenHolder: PeekLenHolder): (Option<constant.Conn>, Option<Exception>) {
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(dm)) {
+        return (None, Some(loopErr))
+    }
     let rc: constant.Conn
     try {
         rc = proxy.DialContext(ctx0, dm)

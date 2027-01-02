@@ -47,7 +47,7 @@ public struct Event {
 
     public init(logLevel: LogLevelT, payload: String) {
         this.LogLevel = logLevel
-        this.Payload = payload
+        this.Payload = RedactSensitive(payload)
     }
 
     public func Type(): String {
@@ -80,26 +80,28 @@ public func Debugln(msg: String): Unit {
 }
 
 public func Fatalln(msg: String): Unit {
-    println(msg)
+    let safeMsg = RedactSensitive(msg)
+    println(safeMsg)
     getStdOut().flush()
-    throw Exception(msg)
+    throw Exception(safeMsg)
 }
 
 // FatalLine 对齐上游 logrus `log.Fatalf`（main.go:217 初始装配失败走这条）：
 // 输出 `level=fatal` 行、不受级别过滤、不进事件流；但**不 exit**——退出码由调用方
 // 返回（app 桥里杀进程会带走宿主，坑 412）。
 public func FatalLine(msg: String): Unit {
+    let safeMsg = RedactSensitive(msg)
     if (ColorsEnabled()) {
         let sb = StringBuilder()
         sb.append("\u{1b}[31mFATA\u{1b}[0m[${FormatLogTimestamp(DateTime.now())}]")
-        appendColoredMessage(sb, msg)
+        appendColoredMessage(sb, safeMsg)
         getStdOut().writeln(sb.toString())
     } else {
         let sb = StringBuilder()
         sb.append("time=\"")
         sb.append(FormatLogTimestamp(DateTime.now()))
         sb.append("\" level=fatal msg=")
-        appendValue(sb, msg)
+        appendValue(sb, safeMsg)
         getStdOut().writeln(sb.toString())
     }
     getStdOut().flush()

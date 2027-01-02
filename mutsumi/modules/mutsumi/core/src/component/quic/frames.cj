@@ -6,6 +6,8 @@ package mutsumi_core.component.quic
 
 import std.collection.ArrayList
 
+import mutsumi_base.common.utils.{SafeFromUtf8}
+
 public let FramePadding: Int64 = 0x00
 public let FramePing: Int64 = 0x01
 public let FrameAck: Int64 = 0x02
@@ -582,7 +584,9 @@ private func decodeFramesWith(payload: Array<Byte>, poolOpt: Option<ArrayList<Qu
             if (pos + Int64(rl) > payload.size) {
                 return Some(QUICException("truncated close reason"))
             }
-            frame.reason = String.fromUtf8(payload[pos..pos + Int64(rl)])
+            // reason phrase 由对端给：RFC 9000 §19.19 要求 UTF-8，但违规字节不得让解码器抛
+            // （非法序列逐字节替换为 U+FFFD，合法输入逐字节不变）。
+            frame.reason = SafeFromUtf8(payload[pos..pos + Int64(rl)])
             pos += Int64(rl)
             frames.add(frame)
             continue

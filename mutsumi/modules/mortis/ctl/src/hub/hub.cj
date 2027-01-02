@@ -8,6 +8,7 @@ package mortis_ctl.hub
 //      `(config.Config) -> Unit`。
 //   3. Parse 变参 options 以 Array 承载（默认空数组）。
 
+import std.env.{getVariable}
 import mortis_ctl.config
 import mortis_ctl.hub.executor
 import mortis_ctl.hub.route
@@ -69,6 +70,15 @@ public func ApplyConfig(cfg: config.Config): Unit {
     executor.ApplyConfig(cfg, true)
 }
 
+// allowInsecureNonLoopbackFromEnv：显式放行开关（CLASHIC_ALLOW_INSECURE_CONTROLLER 非空且非 0/false）。
+func allowInsecureNonLoopbackFromEnv(): Bool {
+    if (let Some(v) <- getVariable("CLASHIC_ALLOW_INSECURE_CONTROLLER")) {
+        let t = v.trimAscii().toAsciiLower()
+        return t != "" && t != "0" && t != "false"
+    }
+    return false
+}
+
 func routeConfigOf(cfg: config.Config): route.Config {
     let rc = route.Config()
     rc.Addr = cfg.Controller.ExternalController
@@ -84,6 +94,7 @@ func routeConfigOf(cfg: config.Config): route.Config {
     rc.EchKey = cfg.TLS.EchKey
     rc.DohServer = cfg.Controller.ExternalDohServer
     rc.IsDebug = cfg.General.LogLevel == log.LogLevel.DEBUG
+    rc.AllowInsecureNonLoopback = allowInsecureNonLoopbackFromEnv()
     rc.Cors.AllowOrigins = cfg.Controller.Cors.AllowOrigins
     rc.Cors.AllowPrivateNetwork = cfg.Controller.Cors.AllowPrivateNetwork
     return rc

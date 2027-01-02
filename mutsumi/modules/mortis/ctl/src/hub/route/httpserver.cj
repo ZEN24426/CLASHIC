@@ -258,6 +258,7 @@ public class ResponseWriter {
     private var chunked: Bool = false
     private var buf: ArrayList<Byte> = ArrayList<Byte>()
     private var closeAfterReply: Bool = false
+    private var writeTimeoutMs: Int64 = 0
 
     public init(conn: net.Conn) {
         this.conn = conn
@@ -299,6 +300,11 @@ public class ResponseWriter {
 
     public func Conn(): net.Conn {
         return conn
+    }
+
+    // SetWriteTimeout：设置单次写出的有界超时（毫秒）；0 表示不设截止。
+    public func SetWriteTimeout(ms: Int64): Unit {
+        writeTimeoutMs = ms
     }
 
     // Write 追加写入缓冲。
@@ -382,13 +388,34 @@ public class ResponseWriter {
     }
 
     private func writeAll(data: Array<Byte>): Unit {
-        var off: Int64 = 0
-        while (off < data.size) {
-            let (n, err) = conn.Write(data, off, data.size - off)
-            if (err.isSome()) {
-                throw WriteError(err.getOrThrow().message)
+        let timeout = writeTimeoutMs
+        if (timeout > 0) {
+            try {
+                conn.SetWriteDeadline(nowMsRoute() + timeout)
+            } catch (_: Exception) {
+                ()
             }
-            off += n
+        }
+        try {
+            var off: Int64 = 0
+            while (off < data.size) {
+                let (n, err) = conn.Write(data, off, data.size - off)
+                if (err.isSome()) {
+                    throw WriteError(err.getOrThrow().message)
+                }
+                if (n <= 0) {
+                    throw WriteError("short write")
+                }
+                off += n
+            }
+        } finally {
+            if (timeout > 0) {
+                try {
+                    conn.SetWriteDeadline(0)
+                } catch (_: Exception) {
+                    ()
+                }
+            }
         }
     }
 }
@@ -411,6 +438,7 @@ func statusText(code: Int64): String {
         case 411 => return "Length Required"
         case 413 => return "Request Entity Too Large"
         case 426 => return "Upgrade Required"
+        case 429 => return "Too Many Requests"
         case 500 => return "Internal Server Error"
         case 501 => return "Not Implemented"
         case 502 => return "Bad Gateway"

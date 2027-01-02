@@ -313,6 +313,12 @@ public func SniffTLS(b: Array<Byte>): SniffResult {
             case Some(existing) => buf = existing
             case None => ()
         }
+        // 第二条起 chBuf 已 Some，上面那段「原地解析」整体被跳过，recordEnd 与 b.size 的
+        // 关系不再有人核 ⇒ 对端报一个大 recordLen 而实际只到几个字节时，下面这圈按
+        // recordEnd 取值直接越界。这里补回同一把闸：字节不够就是要继续等。
+        if (recordEnd > b.size) {
+            return SniffResult.NeedMore(recordEnd)
+        }
         for (i in payloadOffset..recordEnd) {
             buf.add(b[i])
         }

@@ -406,9 +406,51 @@ public func GetGeneral(): config.General {
     return general
 }
 
+// syncProxyAntiLoop：把当前入站监听端口/显式绑定地址同步到防回环表（热重载同名 source 整体替换）。
+func syncProxyAntiLoop(general: config.General): Unit {
+    let ports = listener.GetPorts()
+    var bindHost = ""
+    if (general.Inbound.AllowLan) {
+        var b = general.Inbound.BindAddress.trimAscii()
+        if (b.size >= 2 && b.startsWith("[") && b.endsWith("]")) {
+            b = b[1..b.size - 1]
+        }
+        if (b != "" && b != "*") {
+            bindHost = b
+        }
+    }
+    let endpoints = ArrayList<String>()
+    let portList: Array<Int64> = [
+        general.Inbound.Port, general.Inbound.SocksPort, general.Inbound.RedirPort,
+        general.Inbound.TProxyPort, general.Inbound.MixedPort,
+        ports.Port, ports.SocksPort, ports.RedirPort, ports.TProxyPort, ports.MixedPort
+    ]
+    for (p in portList) {
+        if (p <= 0 || p > 65535) {
+            continue
+        }
+        let ep = if (bindHost == "") {
+            ":${p}"
+        } else if (bindHost.contains(":")) {
+            "[${bindHost}]:${p}"
+        } else {
+            "${bindHost}:${p}"
+        }
+        if (!endpoints.contains(ep)) {
+            endpoints.add(ep)
+        }
+    }
+    let bindAddrs = ArrayList<String>()
+    if (bindHost != "") {
+        bindAddrs.add(bindHost)
+    }
+    tunnel.UpdateAntiLoopEndpoints("proxy", endpoints.toArray(), bindAddrs.toArray())
+}
+
 // updateListeners 更新入站监听器（上游 updateListeners；force=false 仅补丁自定义监听器）。
 func updateListeners(general: config.General, listeners: HashMap<String, constant.InboundListener>, force: Bool): Unit {
     listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
+    tunnel.UpdateAntiLoopListeners("explicit", listeners)
     if (!force) {
         return
     }
@@ -427,6 +469,7 @@ func updateListeners(general: config.General, listeners: HashMap<String, constan
     listener.ReCreateShadowSocks(general.Inbound.ShadowSocksConfig, tunnel.Tunnel)
     listener.ReCreateVmess(general.Inbound.VmessConfig, tunnel.Tunnel)
     listener.ReCreateTuic(general.Inbound.TuicServer, tunnel.Tunnel)
+    syncProxyAntiLoop(general)
 }
 
 // updateTun 重建 Tun 监听器（上游 updateTun；[-] 桩）。
@@ -788,6 +831,7 @@ func updateIPTables(cfg: config.Config): Unit {
 // Shutdown 收尾：清理监听器、摘掉 tproxy 规则、持久化 fakeip 状态（上游 Shutdown）。
 public func Shutdown(): Unit {
     listener.Cleanup()
+    tunnel.ClearAllAntiLoopBindings()
     cleanupTProxyIPTables()
     resolver.StoreFakePoolState()
     log.Warnln("Mihomo shutting down")

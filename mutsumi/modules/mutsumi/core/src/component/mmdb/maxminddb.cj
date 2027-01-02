@@ -233,11 +233,16 @@ private class MmdbDecoder {
     }
 
     // decodeKey 对齐 decoder.go decodeKey（map key，仅 string/pointer-to-string）。
-    func decodeKey(offset: Int64): (String, Int64) {
+    // depth 必须由调用方下传：上游 decodeValue 有 512 层闸而 decodeKey 没有，一条指回
+    // 自身的 key 指针（&a -> &a）会让指针链无限自递归直到爆栈。
+    func decodeKey(offset: Int64, depth: Int64): (String, Int64) {
+        if (depth > MAX_DATA_STRUCTURE_DEPTH) {
+            throw IllegalArgumentException("exceeded maximum data structure depth; database is likely corrupt")
+        }
         let (typeNum, size, dataOffset) = decodeCtrlData(offset)
         if (typeNum == TYPE_POINTER) {
             let (pointer, ptrOffset) = decodePointer(size, dataOffset)
-            let (key, _) = decodeKey(lo + pointer)
+            let (key, _) = decodeKey(lo + pointer, depth + 1)
             return (key, ptrOffset)
         }
         if (typeNum != TYPE_STRING) {
@@ -266,7 +271,7 @@ private class MmdbDecoder {
             var off = offset
             var i = 0
             while (i < size) {
-                let (key, off2) = decodeKey(off)
+                let (key, off2) = decodeKey(off, depth)
                 off = off2
                 let (v, off3) = decodeValue(off, depth)
                 off = off3
@@ -388,13 +393,19 @@ public class MmdbReader {
         let (metaValue, _) = metaDecoder.decodeValue(markerStart + MARKER.size, 0)
         let metadata = metadataFromValue(metaValue)
 
+        // record_size 必须先立界再参与乘法：metadata 全是攻击者可控字节，metaGetInt 把
+        // 超大 uint 钳到 Int64.Max，于是 node_count * record_size 会溢出成一个"看着能过
+        // 下面 dataSectionStart 校验"的垃圾 searchTreeSize，setIPv4Start 随即按它越界读。
+        if (metadata.RecordSize != 24 && metadata.RecordSize != 28 && metadata.RecordSize != 32) {
+            throw IllegalArgumentException("unknown record size: ${metadata.RecordSize}")
+        }
+        if (metadata.NodeCount < 0 || metadata.NodeCount > Int64.Max / metadata.RecordSize) {
+            throw IllegalArgumentException("the MaxMind DB contains invalid metadata")
+        }
         let searchTreeSize = metadata.NodeCount * metadata.RecordSize / 4
         let dataSectionStart = searchTreeSize + DATA_SECTION_SEPARATOR_SIZE
         if (dataSectionStart > markerStart) {
             throw IllegalArgumentException("the MaxMind DB contains invalid metadata")
-        }
-        if (metadata.RecordSize != 24 && metadata.RecordSize != 28 && metadata.RecordSize != 32) {
-            throw IllegalArgumentException("unknown record size: ${metadata.RecordSize}")
         }
         let reader = MmdbReader(buffer, metadata, searchTreeSize, markerStart)
         reader.setIPv4Start()

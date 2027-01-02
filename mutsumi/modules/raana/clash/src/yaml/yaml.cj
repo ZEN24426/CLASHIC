@@ -4,6 +4,12 @@ import std.collection.{ArrayList, HashMap}
 import mutsumi_schema.common.json.{JsonNull, ParseFloatText}
 import mutsumi_base.common.utils.{NewAnyMap, AnyMapSet, AnyMapContains, AnyMapPairs, AnyMapLen, IsAnyMap}
 
+// maxYamlNestingDepth：块级与 flow 级解析共用的嵌套上限。真实配置最深不过十几层，
+// 256 远高于任何合法文档；而缺了这把闸，`[[[[…`（每层 1 字节）、`- - - - …`、
+// `&a &b &c …`（每层 2~3 字节）这类输入能把递归一路推到爆栈——栈溢出不是异常，
+// catch 不住，整个进程直接死。
+let maxYamlNestingDepth: Int64 = 256
+
 public func Unmarshal(text: String): Any {
     return YParser(text).parse()
 }
@@ -85,6 +91,16 @@ class YParser {
     // 别名按上游 d.alias 的语义复用锚点节点。
     var lastNode: YPos = YPos(line: 0, tag: NULL_TAG)
     let anchorNodes: HashMap<String, YPos> = HashMap<String, YPos>()
+    // 嵌套深度闸：块解析的每条递归边（parseNode / parseSeqFrom / parseMapFrom /
+    // parseFlowOrScalar）进出各记一次，任一环缺记就等于没闸。
+    var depth: Int64 = 0
+
+    private func enterDepth(): Unit {
+        depth += 1
+        if (depth > maxYamlNestingDepth) {
+            throw IllegalArgumentException("yaml: nesting too deep (limit ${maxYamlNestingDepth})")
+        }
+    }
 
     public init(text: String, ordered!: Bool = false) {
         this.ordered = ordered
@@ -99,10 +115,14 @@ class YParser {
             idx += 1
             // 多行 flow：行内引号外 [ { 未闭合时，向后吸收续行（跳过空行与整行注释），
             // 以空格拼接直至括号平衡（YAML flow 序列/映射允许跨行书写）。
-            var bal = flowBalance(raw)
-            var pend = quoteOpen(raw)
+            // 续行判据必须**增量**推进：原实现每吸一行就把整条 raw 重扫两遍
+            // （flowBalance + quoteOpen）并重建一次字符串，于是"永远配不平"的输入
+            // （每行一个 '['）退化成 O(行数²)——十万行即可把一次配置加载拖成分钟级。
+            var scan = flowScanAdvance(raw, (0, false, false))
             var consumed: Int64 = 0
-            while ((bal > 0 || pend) && idx < parts.size) {
+            let acc = StringBuilder()
+            acc.append(raw)
+            while ((scan[0] > 0 || scan[1] || scan[2]) && idx < parts.size) {
                 let nxtRaw = stripCR(parts[idx])
                 idx += 1
                 consumed += 1
@@ -112,13 +132,14 @@ class YParser {
                 // 注意：cjc 1.0.6 内置 String.trimStart() 实测为空操作，须用 trimW
                 let nxtTrimmed = trimW(nxtRaw)
                 // 引号未闭合时 '#' 是标量正文，不能按整行注释丢弃
-                if (nxtTrimmed.startsWith("#") && !pend) {
+                if (nxtTrimmed.startsWith("#") && !(scan[1] || scan[2])) {
                     continue
                 }
-                raw = raw + " " + nxtTrimmed
-                bal = flowBalance(raw)
-                pend = quoteOpen(raw)
+                acc.append(" ")
+                acc.append(nxtTrimmed)
+                scan = flowScanAdvance(" " + nxtTrimmed, scan)
             }
+            raw = acc.toString()
             let blank = isBlankStr(raw)
             let indent = countIndent(raw)
             let content = if (blank) {
@@ -143,15 +164,16 @@ class YParser {
         return s
     }
 
-    // 统计引号外未闭合的 flow 括号数量（[ { 计 +1，] } 计 -1）；
-    // 单引号内 '' 为转义，双引号内 \ 为转义。
-    private func flowBalance(s: String): Int64 {
-        var depth: Int64 = 0
+    // flowScanAdvance：从 st 出发把 s 扫完，返回 (括号深度, 单引号内, 双引号内)。
+    // 口径与原 flowBalance/quoteOpen 完全一致：单引号内 '' 为转义，双引号内 \ 为转义；
+    // 增量推进使多行 flow 续行吸收从 O(行数²) 降回 O(总字节数)。
+    private func flowScanAdvance(s: String, st: (Int64, Bool, Bool)): (Int64, Bool, Bool) {
+        var bal = st[0]
+        var inS = st[1]
+        var inD = st[2]
         let b = s.toArray()
         let n = b.size
         var i: Int64 = 0
-        var inS = false
-        var inD = false
         while (i < n) {
             let c = b[i]
             if (inS) {
@@ -187,55 +209,13 @@ class YParser {
                 continue
             }
             if (c == 0x5b || c == 0x7b) {
-                depth += 1
+                bal += 1
             } else if (c == 0x5d || c == 0x7d) {
-                depth -= 1
+                bal -= 1
             }
             i += 1
         }
-        return depth
-    }
-
-    // quoteOpen：行末是否仍处于未闭合的引号里（多行 quoted scalar 的续行判据）。
-    // 扫描口径与 flowBalance 一致：单引号内 '' 转义、双引号内 \ 转义。
-    private func quoteOpen(s: String): Bool {
-        var inS = false
-        var inD = false
-        let b = s.toArray()
-        let n = b.size
-        var i: Int64 = 0
-        while (i < n) {
-            let c = b[i]
-            if (inS) {
-                if (c == 0x27) {
-                    if (i + 1 < n && b[i + 1] == 0x27) {
-                        i += 2
-                        continue
-                    }
-                    inS = false
-                }
-                i += 1
-                continue
-            }
-            if (inD) {
-                if (c == 0x5c) {
-                    i += 2
-                    continue
-                }
-                if (c == 0x22) {
-                    inD = false
-                }
-                i += 1
-                continue
-            }
-            if (c == 0x27) {
-                inS = true
-            } else if (c == 0x22) {
-                inD = true
-            }
-            i += 1
-        }
-        return inS || inD
+        return (bal, inS, inD)
     }
 
     public func parse(): Any {
@@ -283,24 +263,29 @@ class YParser {
     }
 
     private func parseNode(minIndent: Int64): Any {
-        skipEmpty()
-        if (pos >= lines.size) {
-            lastNode = YPos(line: 0, tag: NULL_TAG)
-            return JsonNull()
+        enterDepth()
+        try {
+            skipEmpty()
+            if (pos >= lines.size) {
+                lastNode = YPos(line: 0, tag: NULL_TAG)
+                return JsonNull()
+            }
+            let ln = lines[pos]
+            if (ln.indent < minIndent) {
+                lastNode = YPos(line: ln.no, tag: NULL_TAG)
+                return JsonNull()
+            }
+            if (isSeqEntry(ln.content)) {
+                return parseSeq(ln.indent)
+            }
+            if (findKeyColon(ln.content).isSome()) {
+                return parseMap(ln.indent)
+            }
+            pos += 1
+            return parseFlowOrScalar(ln.content, ln.no)
+        } finally {
+            depth -= 1
         }
-        let ln = lines[pos]
-        if (ln.indent < minIndent) {
-            lastNode = YPos(line: ln.no, tag: NULL_TAG)
-            return JsonNull()
-        }
-        if (isSeqEntry(ln.content)) {
-            return parseSeq(ln.indent)
-        }
-        if (findKeyColon(ln.content).isSome()) {
-            return parseMap(ln.indent)
-        }
-        pos += 1
-        return parseFlowOrScalar(ln.content, ln.no)
     }
 
     // parseBlockAfterKey：键后无行内值时取块值；空值按上游语义产 !!null 节点，
@@ -344,23 +329,28 @@ class YParser {
     }
 
     private func parseSeqFrom(firstCol: Int64, firstContent: String, lineNo: Int64): ArrayList<Any> {
-        let arr = ArrayList<Any>()
-        let sn = YPos(line: lineNo, tag: SEQ_TAG)
-        processSeqEntry(firstContent, firstCol, arr, sn, lineNo)
-        while (true) {
-            skipEmpty()
-            if (pos >= lines.size) {
-                break
+        enterDepth()
+        try {
+            let arr = ArrayList<Any>()
+            let sn = YPos(line: lineNo, tag: SEQ_TAG)
+            processSeqEntry(firstContent, firstCol, arr, sn, lineNo)
+            while (true) {
+                skipEmpty()
+                if (pos >= lines.size) {
+                    break
+                }
+                let ln = lines[pos]
+                if (ln.indent != firstCol || !isSeqEntry(ln.content)) {
+                    break
+                }
+                pos += 1
+                processSeqEntry(ln.content, firstCol, arr, sn, ln.no)
             }
-            let ln = lines[pos]
-            if (ln.indent != firstCol || !isSeqEntry(ln.content)) {
-                break
-            }
-            pos += 1
-            processSeqEntry(ln.content, firstCol, arr, sn, ln.no)
+            lastNode = sn
+            return arr
+        } finally {
+            depth -= 1
         }
-        lastNode = sn
-        return arr
     }
 
     private func processSeqEntry(content: String, indent: Int64, arr: ArrayList<Any>,
@@ -407,31 +397,36 @@ class YParser {
     }
 
     private func parseMapFrom(firstCol: Int64, firstContent: String, lineNo: Int64): Any {
-        let entries = NewAnyMap(ordered)
-        let merges = ArrayList<Any>()
-        let mn = YPos(line: lineNo, tag: MAP_TAG)
-        processKeyVal(firstContent, firstCol, entries, merges, mn, lineNo)
-        while (true) {
-            skipEmpty()
-            if (pos >= lines.size) {
-                break
+        enterDepth()
+        try {
+            let entries = NewAnyMap(ordered)
+            let merges = ArrayList<Any>()
+            let mn = YPos(line: lineNo, tag: MAP_TAG)
+            processKeyVal(firstContent, firstCol, entries, merges, mn, lineNo)
+            while (true) {
+                skipEmpty()
+                if (pos >= lines.size) {
+                    break
+                }
+                let ln = lines[pos]
+                if (ln.indent != firstCol) {
+                    break
+                }
+                if (isSeqEntry(ln.content)) {
+                    break
+                }
+                if (findKeyColon(ln.content).isNone()) {
+                    break
+                }
+                pos += 1
+                processKeyVal(ln.content, firstCol, entries, merges, mn, ln.no)
             }
-            let ln = lines[pos]
-            if (ln.indent != firstCol) {
-                break
-            }
-            if (isSeqEntry(ln.content)) {
-                break
-            }
-            if (findKeyColon(ln.content).isNone()) {
-                break
-            }
-            pos += 1
-            processKeyVal(ln.content, firstCol, entries, merges, mn, ln.no)
+            applyMerges(entries, merges)
+            lastNode = mn
+            return entries
+        } finally {
+            depth -= 1
         }
-        applyMerges(entries, merges)
-        lastNode = mn
-        return entries
     }
 
     private func processKeyVal(content: String, keyIndent: Int64, entries: Any,
@@ -582,6 +577,15 @@ class YParser {
     }
 
     private func parseFlowOrScalar(s: String, lineNo: Int64): Any {
+        enterDepth()
+        try {
+            return parseFlowOrScalarInner(s, lineNo)
+        } finally {
+            depth -= 1
+        }
+    }
+
+    private func parseFlowOrScalarInner(s: String, lineNo: Int64): Any {
         if (s.startsWith("&")) {
             let sp = firstSpaceIdx(s)
             var name = ""
@@ -638,6 +642,9 @@ class FlowParser {
     let lineNo: Int64
     let nodes: HashMap<String, YPos>
     var lastNode: YPos = YPos(line: 0, tag: NULL_TAG)
+    // 嵌套深度闸：parseValue ↔ parseSeq/parseMap 是一圈没有天然上界的递归
+    // （`[[[[…` 每层只吃 1 字节），必须显式记账。
+    var depth: Int64 = 0
 
     init(text: String, anchors: HashMap<String, Any>, ordered!: Bool = false,
             lineNo!: Int64 = 0, nodes!: HashMap<String, YPos> = HashMap<String, YPos>()) {
@@ -670,6 +677,18 @@ class FlowParser {
             lastNode = YPos(line: lineNo, tag: NULL_TAG)
             return JsonNull()
         }
+        depth += 1
+        if (depth > maxYamlNestingDepth) {
+            throw IllegalArgumentException("yaml: nesting too deep (limit ${maxYamlNestingDepth})")
+        }
+        try {
+            return parseValueInner()
+        } finally {
+            depth -= 1
+        }
+    }
+
+    private func parseValueInner(): Any {
         let c = r[i]
         if (c == r'[') {
             return parseSeq()
