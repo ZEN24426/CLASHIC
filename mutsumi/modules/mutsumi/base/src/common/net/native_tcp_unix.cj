@@ -937,6 +937,147 @@ public class NativeTcpConn <: Conn & WriteCloser & SlabConn {
         }
     }
 
+    // 定长 splice 零拷贝搬运：本 conn -> 堆外管道 -> dst，最多 limit 字节。
+    // 与 SpliceInto 同协议，但绝不向管道多喂超过剩余配额的数据，确保调用方
+    // 读完 Content-Length 后源连接上的后续字节（keep-alive 下一请求）不丢失。
+    // 返回 (已送达字节数, 错误, handled)；handled == false 表示一个字节都没动。
+    @When[os == "Linux"]
+    public func SpliceN(dst: NativeTcpConn, limit: Int64): (Int64, Option<Exception>, Bool) {
+        if (limit <= 0) {
+            return (0, None, false)
+        }
+        if (!SpliceIgnoreSigpipe()) {
+            return (0, None, false)
+        }
+        let pOpt = SplicePipes.Take()
+        if (pOpt.isNone()) {
+            return (0, None, false)
+        }
+        let p = pOpt.getOrThrow()
+        var total: Int64 = 0
+        var touched = false
+        var retErr: Option<Exception> = None
+        try {
+            while (true) {
+                // 1) 排空管内存量到 dst（inPipe > 0 时绝不回池）
+                var stop = false
+                while (p.inPipe > 0) {
+                    dst.stateMu.lock()
+                    if (dst.closed || dst.fd < 0) {
+                        dst.stateMu.unlock()
+                        p.dirty = true
+                        retErr = Some(ErrClosedException())
+                        stop = true
+                        break
+                    }
+                    let dfd = dst.fd
+                    let dgen = dst.slot.WriteGen()
+                    let ddl = dst.writeDeadlineMs
+                    let m = unsafe {
+                        splice(p.r, CPointer<Int64>(), dfd, CPointer<Int64>(),
+                            UIntNative(p.inPipe), spFlagMove | spFlagNonblock)
+                    }
+                    let me = if (m < 0) { ntcErrno() } else { Int32(0) }
+                    dst.stateMu.unlock()
+                    if (m > 0) {
+                        p.inPipe -= Int64(m)
+                        total += Int64(m)
+                        continue
+                    }
+                    if (me == ntcEINTR) {
+                        continue
+                    }
+                    if (me == ntcEAGAIN) {
+                        let werr = EpollWaitChange(dst.slot, dgen, true, ddl)
+                        if (werr.isSome()) {
+                            retErr = werr
+                            stop = true
+                            break
+                        }
+                        continue
+                    }
+                    p.dirty = true
+                    if (me == ntcEBADF || me == ntcENOTCONN) {
+                        retErr = Some(ErrClosedException())
+                    } else {
+                        retErr = Some(Exception("native tcp: splice drain failed errno=${me}"))
+                    }
+                    stop = true
+                }
+                if (stop) {
+                    break
+                }
+                if (total >= limit) {
+                    break
+                }
+                // 2) 定额喂入：total + inPipe 计入配额，绝不越过 limit
+                let feedWant = limit - total - p.inPipe
+                if (feedWant <= 0) {
+                    continue
+                }
+                let feedLen = if (feedWant < spChunk) { feedWant } else { spChunk }
+                stateMu.lock()
+                if (closed || fd < 0) {
+                    stateMu.unlock()
+                    p.dirty = true
+                    retErr = Some(ErrClosedException())
+                    break
+                }
+                let sfd = fd
+                let sgen = slot.ReadGen()
+                let sdl = readDeadlineMs
+                let n = unsafe {
+                    splice(sfd, CPointer<Int64>(), p.w, CPointer<Int64>(),
+                        UIntNative(feedLen), spFlagMove | spFlagNonblock)
+                }
+                let ne = if (n < 0) { ntcErrno() } else { Int32(0) }
+                stateMu.unlock()
+                if (n > 0) {
+                    p.inPipe += Int64(n)
+                    touched = true
+                    continue
+                }
+                if (n == 0) {
+                    // 未达定额即遇 FIN：定长搬运不完整
+                    if (total + p.inPipe < limit) {
+                        retErr = Some(EOFException())
+                    }
+                    break
+                }
+                if (ne == ntcEINTR) {
+                    continue
+                }
+                if (ne == ntcEAGAIN) {
+                    if (p.inPipe > 0) {
+                        continue
+                    }
+                    let werr = EpollWaitChange(slot, sgen, false, sdl)
+                    if (werr.isSome()) {
+                        retErr = werr
+                        break
+                    }
+                    continue
+                }
+                p.dirty = true
+                if (ne == ntcEBADF || ne == ntcENOTCONN) {
+                    retErr = Some(ErrClosedException())
+                } else {
+                    retErr = Some(Exception("native tcp: splice feed failed errno=${ne}"))
+                }
+                break
+            }
+            if (retErr.isNone()) {
+                return (total, None, true)
+            }
+            if (!touched && p.inPipe == 0) {
+                return (0, None, false)
+            }
+            return (total, retErr, true)
+        } finally {
+            SplicePipes.Put(p)
+        }
+    }
+
     public func NativePeer(): Option<NativeTcpConn> {
         return Some(this)
     }

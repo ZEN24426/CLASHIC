@@ -2,8 +2,9 @@ package mutsumi_inbound.listener.http
 
 // 对齐 mihomo listener/http/proxy.go。
 // 差异（无 http 栈 [-]）：
-//   - 明文请求：keep-alive 循环（逐请求 dial+Pipe 走 tunnel）；按 Content-Length/
-//     chunked/EOF 三种 body 分帧转发请求与响应；redirect 由客户端自行处理（raw 中继）；
+//   - 明文请求：keep-alive 循环（逐请求经 PlainHTTPDialer 直连拨号，不再经 net.Pipe 双跳）；
+//     按 Content-Length/chunked/EOF 三种 body 分帧转发请求与响应；大块负载优先 splice 零拷贝，
+//     否则回退 TieredSlabPool 缓冲；redirect 由客户端自行处理（raw 中继）；
 //     连接复用判定同上游（proxy.go:52）——只看 Proxy-Connection: keep-alive，其余回完即关；
 //     响应头原样中继（上游由 net/http 重新分帧并按字母序写出，顺序/Connection 取值有差异）；
 //   - websocket/upgrade（upgrade.go）[-]，按普通明文请求中继；
@@ -15,6 +16,7 @@ import std.sync.Mutex
 
 import mutsumi_inbound.adapter.inbound
 import mutsumi_base.common.io
+import mutsumi_base.common.pool.{AcquireSlab, ReleaseSlab}
 import mutsumi_base.common.net
 import mutsumi_contract.constant
 import mutsumi_log.log
@@ -175,22 +177,129 @@ func readHTTPLine(r: io.Reader): (String, Option<Exception>) {
     throw IllegalStateException("unreachable")
 }
 
-func copyExact(dst: io.Writer, src: io.Reader, n: Int64): Option<Exception> {
-    let buf = Array<Byte>(16384, repeat: 0)
-    var left = n
-    while (left > 0) {
-        let want = if (left < buf.size) { left } else { buf.size }
-        let (rn, re) = io.ReadFull(src, buf, 0, want)
-        if (re.isSome()) {
-            return re
-        }
-        let (_, we) = dst.Write(buf, 0, rn)
+func writeAllConn(dst: net.Conn, buf: Array<Byte>, len: Int64): Option<Exception> {
+    var off: Int64 = 0
+    while (off < len) {
+        let (wn, we) = dst.Write(buf, off, len - off)
         if (we.isSome()) {
             return we
         }
-        left -= rn
+        if (wn <= 0) {
+            return Some(io.EOFException())
+        }
+        off += wn
     }
     return None
+}
+
+// trySpliceExact：Linux 上两端均暴露 NativeTcpConn 且 SpliceOn() 时定长零拷贝。
+// 返回 (字节数, 错误, handled)；handled == false 表示一个字节都没动，需回退 slab。
+@When[os == "Linux"]
+func trySpliceExact(dst: net.Conn, srcRawConn: net.Conn, n: Int64): (Int64, Option<Exception>, Bool) {
+    if (n <= 0 || !net.SpliceOn()) {
+        return (0, None, false)
+    }
+    match (dst as net.SlabConn) {
+        case Some(dstSlab) =>
+            match (srcRawConn as net.SlabConn) {
+                case Some(srcSlab) =>
+                    let dPeer = dstSlab.NativePeer()
+                    let sPeer = srcSlab.NativePeer()
+                    if (dPeer.isSome() && sPeer.isSome()) {
+                        let (moved, err, handled) = sPeer.getOrThrow().SpliceN(dPeer.getOrThrow(), n)
+                        if (handled && moved > 0) {
+                            srcSlab.OnSpliced(moved, true)
+                            dstSlab.OnSpliced(moved, false)
+                        }
+                        return (moved, err, handled)
+                    }
+                    return (0, None, false)
+                case None =>
+                    return (0, None, false)
+            }
+        case None =>
+            return (0, None, false)
+    }
+}
+
+@When[os != "Linux"]
+func trySpliceExact(_: net.Conn, _: net.Conn, _: Int64): (Int64, Option<Exception>, Bool) {
+    return (0, None, false)
+}
+
+func copyExact(dst: net.Conn, srcReader: net.BufferedReader, srcRawConn: net.Conn, n: Int64): Option<Exception> {
+    if (n <= 0) {
+        return None
+    }
+    var left = n
+    var buf: Option<Array<Byte>> = None
+    try {
+        // ① 先写出 BufferedReader 已预读的字节（保持与后续直传字节的先后序）
+        if (srcReader.Buffered() > 0) {
+            let b = AcquireSlab(32768)
+            buf = Some(b)
+            while (left > 0 && srcReader.Buffered() > 0) {
+                let want = if (left < b.size) { left } else { b.size }
+                let (rn, re) = srcReader.Read(b, 0, want)
+                if (re.isSome()) {
+                    return re
+                }
+                if (rn <= 0) {
+                    return Some(io.EOFException())
+                }
+                let we = writeAllConn(dst, b, rn)
+                if (we.isSome()) {
+                    return we
+                }
+                left -= rn
+            }
+        }
+        if (left > 0) {
+            // ② Linux + 两端原生 socket：定长 splice 零拷贝直传
+            let (moved, se, handled) = trySpliceExact(dst, srcRawConn, left)
+            if (handled) {
+                if (se.isSome()) {
+                    return se
+                }
+                if (moved > left) {
+                    return Some(Exception("http: splice overrun ${moved}/${left}"))
+                }
+                left -= moved
+                if (left > 0) {
+                    return Some(io.EOFException())
+                }
+                return None
+            }
+            // ③ 非 Linux / 非原生（代理 TLS/QUIC/SS）：复用池化 32KiB 缓冲直读直写
+            let b = match (buf) {
+                case Some(x) => x
+                case None =>
+                    let nb = AcquireSlab(32768)
+                    buf = Some(nb)
+                    nb
+            }
+            while (left > 0) {
+                let want = if (left < b.size) { left } else { b.size }
+                let (rn, re) = srcReader.Read(b, 0, want)
+                if (re.isSome()) {
+                    return re
+                }
+                if (rn <= 0) {
+                    return Some(io.EOFException())
+                }
+                let we = writeAllConn(dst, b, rn)
+                if (we.isSome()) {
+                    return we
+                }
+                left -= rn
+            }
+        }
+        return None
+    } finally {
+        if (let Some(b) <- buf) {
+            let _ = ReleaseSlab(b)
+        }
+    }
 }
 
 func parseHexInt(s: String): Int64 {
@@ -216,14 +325,14 @@ func parseHexInt(s: String): Int64 {
 }
 
 // copyChunkedRaw：原样转发 chunked body（含 trailer 结束空行）。
-func copyChunkedRaw(dst: io.Writer, src: io.Reader): Option<Exception> {
+func copyChunkedRaw(dst: net.Conn, src: net.BufferedReader, srcRawConn: net.Conn): Option<Exception> {
     while (true) {
         let (line, le) = readHTTPLine(src)
         if (le.isSome()) {
             return le
         }
         let lb = (line + "\r\n").toArray()
-        let (_, we) = dst.Write(lb, 0, lb.size)
+        let we = writeAllConn(dst, lb, lb.size)
         if (we.isSome()) {
             return we
         }
@@ -244,7 +353,7 @@ func copyChunkedRaw(dst: io.Writer, src: io.Reader): Option<Exception> {
                     return te
                 }
                 let tb = (tl + "\r\n").toArray()
-                let (_, twe) = dst.Write(tb, 0, tb.size)
+                let twe = writeAllConn(dst, tb, tb.size)
                 if (twe.isSome()) {
                     return twe
                 }
@@ -253,7 +362,7 @@ func copyChunkedRaw(dst: io.Writer, src: io.Reader): Option<Exception> {
                 }
             }
         }
-        let ce = copyExact(dst, src, sz)
+        let ce = copyExact(dst, src, srcRawConn, sz)
         if (ce.isSome()) {
             return ce
         }
@@ -263,7 +372,7 @@ func copyChunkedRaw(dst: io.Writer, src: io.Reader): Option<Exception> {
         if (cfe.isSome()) {
             return cfe
         }
-        let (_, cwe) = dst.Write(crlf, 0, 2)
+        let cwe = writeAllConn(dst, crlf, 2)
         if (cwe.isSome()) {
             return cwe
         }
@@ -377,7 +486,7 @@ func readResponseHead(src: io.Reader, client: io.Writer): (Option<ResponseHead>,
     return (None, Some(Exception("unreachable")))
 }
 
-// handlePlainHTTP：keep-alive 循环处理明文请求（每个请求独立上游连接）。
+// handlePlainHTTP：keep-alive 循环处理明文请求（每个请求独立上游直连）。
 func handlePlainHTTP(conn: net.BufferedConn, firstReq: Request, tunnel: constant.Tunnel,
     additions: Array<inbound.Addition>): Unit {
     // 读侧互斥：看门狗的 Peek 与下一次 ReadRequest 不得并发动同一个缓冲读（对齐上游 peekMutex）。
@@ -427,104 +536,123 @@ func handlePlainHTTP(conn: net.BufferedConn, firstReq: Request, tunnel: constant
         hs.append(if (clientKA) { "\r\n" } else { "Connection: close\r\n\r\n" })
         let headBytes = hs.toString().toArray()
 
-        let (left, right) = net.Pipe()
-        // 响应侧带缓冲：上游头是逐字节 io.ReadFull 读的，pipe 上每字节一次交接
-        let lbr = net.BufferedReader(left, 8192)
-        let (nc, metadata) = inbound.NewHTTP(target, conn, right, additions)
-        spawn {
-            tunnel.HandleTCPConn(nc, metadata)
+        let (_, metadata) = inbound.NewHTTP(target, conn, conn, additions)
+        var rcOpt: Option<net.Conn> = None
+        var dialErr: Option<Exception> = None
+        match (tunnel as constant.PlainHTTPDialer) {
+            case Some(dialer) =>
+                let (rc, de) = dialer.DialPlainHTTP(conn, metadata)
+                rcOpt = rc
+                dialErr = de
+            case None =>
+                dialErr = Some(Exception("tunnel does not support plain HTTP direct dial"))
         }
-        let (_, hwe) = left.Write(headBytes, 0, headBytes.size)
-        if (hwe.isSome()) {
-            left.Close()
+        if (dialErr.isSome() || rcOpt.isNone()) {
+            let _ = writeSimpleResponse(conn, request.Proto, 502, "Bad Gateway",
+                Array<(String, String)>(0, repeat: ("", "")))
             conn.Close()
             return
         }
-        // 请求 body 原样转发（chunked / Content-Length）
-        var be: Option<Exception> = None
-        if (reqTE) {
-            be = copyChunkedRaw(left, conn)
-        } else if (reqCL > 0) {
-            be = copyExact(left, conn, reqCL)
-        }
-        if (be.isSome()) {
-            left.Close()
-            conn.Close()
-            return
-        }
-
-        // 客户端 EOF 看门狗（对齐上游 startBackgroundRead：Peek(1) 出错即 cancel）：
-        // 等上游响应期间主腿只读管道、没人读客户端连接，客户端整条 close 后管道不 EOF，
-        // relay 两腿都收不到结束信号 ⇒ 入站/出站 fd 与面板条目全挂（#69）。
-        // 只关管道不关 socket：主腿读管道被唤醒后自己按既有错误路径收尾，避免双 close。
-        spawn {
-            peekLock.lock()
-            try {
-                let (_, pe) = conn.Peek(1)
-                if (pe.isSome()) {
-                    left.Close()
-                }
-            } catch (_: Exception) {
-                try {
-                    left.Close()
-                } catch (_: Exception) {
-                    let _ = 1
-                }
-            } finally {
-                peekLock.unlock()
+        let remoteConn = rcOpt.getOrThrow()
+        try {
+            let hwe = writeAllConn(remoteConn, headBytes, headBytes.size)
+            if (hwe.isSome()) {
+                conn.Close()
+                return
             }
-        }
+            // 请求 body 原样转发（chunked / Content-Length）
+            var be: Option<Exception> = None
+            if (reqTE) {
+                be = copyChunkedRaw(remoteConn, conn.Reader(), conn)
+            } else if (reqCL > 0) {
+                be = copyExact(remoteConn, conn.Reader(), conn, reqCL)
+            }
+            if (be.isSome()) {
+                conn.Close()
+                return
+            }
 
-        // 响应头 + body
-        let (rhOpt, rhe) = readResponseHead(lbr, conn)
-        if (rhe.isSome()) {
-            left.Close()
-            conn.Close()
-            return
-        }
-        let rh = rhOpt.getOrThrow()
-        let (_, rhwe) = conn.Write(rh.raw, 0, rh.raw.size)
-        if (rhwe.isSome()) {
-            left.Close()
-            conn.Close()
-            return
-        }
-        var serverKA = connectionKeepAlive(rh.protoMinor, if (rh.connClose) { "close" } else if (rh.connKeepAlive) { "keep-alive" } else { "" })
-        var noBody = request.Method == "HEAD" || rh.status == 204 || rh.status == 304
-        if (rh.status == 101) {
-            // upgrade：后续字节原样中继直至关闭
-            let _ = net.Copy(conn, lbr)
-            left.Close()
-            conn.Close()
-            return
-        }
-        if (!noBody) {
-            if (rh.chunked) {
-                let ce = copyChunkedRaw(conn, lbr)
-                if (ce.isSome()) {
-                    left.Close()
-                    conn.Close()
-                    return
+            // 客户端 EOF 看门狗（对齐上游 startBackgroundRead：Peek(1) 出错即 cancel）：
+            // 等上游响应期间主腿只读远端连接、没人读客户端连接；客户端整条 close 后需
+            // 立刻关闭远端直连以唤醒阻塞中的响应读，避免入站/出站 fd 与面板条目挂死（#69）。
+            spawn {
+                peekLock.lock()
+                try {
+                    let (_, pe) = conn.Peek(1)
+                    if (pe.isSome()) {
+                        try {
+                            remoteConn.Close()
+                        } catch (_: Exception) {
+                            let _ = 1
+                        }
+                    }
+                } catch (_: Exception) {
+                    try {
+                        remoteConn.Close()
+                    } catch (_: Exception) {
+                        let _ = 1
+                    }
+                } finally {
+                    peekLock.unlock()
                 }
-            } else if (rh.contentLength >= 0) {
-                if (rh.contentLength > 0) {
-                    let ce = copyExact(conn, lbr, rh.contentLength)
+            }
+
+            // 响应头 + body（响应侧带缓冲：上游头是逐字节 io.ReadFull 读的）
+            let lbr = net.BufferedReader(remoteConn, 8192)
+            let (rhOpt, rhe) = readResponseHead(lbr, conn)
+            if (rhe.isSome() || rhOpt.isNone()) {
+                conn.Close()
+                return
+            }
+            let rh = rhOpt.getOrThrow()
+            let rhwe = writeAllConn(conn, rh.raw, rh.raw.size)
+            if (rhwe.isSome()) {
+                conn.Close()
+                return
+            }
+            var serverKA = connectionKeepAlive(rh.protoMinor, if (rh.connClose) { "close" } else if (rh.connKeepAlive) { "keep-alive" } else { "" })
+            let noBody = request.Method == "HEAD" || rh.status == 204 || rh.status == 304
+            if (rh.status == 101) {
+                // upgrade：后续字节原样中继直至关闭
+                let _ = net.Copy(conn, lbr)
+                conn.Close()
+                return
+            }
+            if (!noBody) {
+                if (rh.chunked) {
+                    let ce = copyChunkedRaw(conn, lbr, remoteConn)
                     if (ce.isSome()) {
-                        left.Close()
                         conn.Close()
                         return
                     }
+                } else if (rh.contentLength >= 0) {
+                    if (rh.contentLength > 0) {
+                        let ce = copyExact(conn, lbr, remoteConn, rh.contentLength)
+                        if (ce.isSome()) {
+                            conn.Close()
+                            return
+                        }
+                    }
+                } else {
+                    // 无长度：EOF 界定，不可复用
+                    serverKA = false
+                    let _ = net.Copy(conn, lbr)
                 }
-            } else {
-                // 无长度：EOF 界定，不可复用
-                serverKA = false
-                let _ = net.Copy(conn, lbr)
             }
-        }
-        left.Close()
-        if (!clientKA || !serverKA) {
-            conn.Close()
-            return
+            // 本请求完成：先关闭该请求的独立上游连接，再决定客户端连接是否复用
+            try {
+                remoteConn.Close()
+            } catch (_: Exception) {
+            }
+            if (!clientKA || !serverKA) {
+                conn.Close()
+                return
+            }
+        } finally {
+            try {
+                remoteConn.Close()
+            } catch (_: Exception) {
+            }
         }
         // 读取下一个请求（与看门狗的 Peek 互斥：看门狗持锁直到客户端发来数据或断开）
         peekLock.lock()

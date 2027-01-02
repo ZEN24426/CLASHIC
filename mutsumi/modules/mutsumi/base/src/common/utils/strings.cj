@@ -115,7 +115,7 @@ private func utf8SecondByteOk(b: Byte, c: Byte): Bool {
         return c >= 0x80 && c <= 0x9F
     }
     if (b == 0xF0) {
-        return c >= 0xA0 && c <= 0xBF
+        return c >= 0x90 && c <= 0xBF
     }
     if (b == 0xF4) {
         return c >= 0x80 && c <= 0x8F

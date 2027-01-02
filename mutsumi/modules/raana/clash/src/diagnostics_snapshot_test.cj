@@ -212,7 +212,7 @@ rules:
             let bytes = sb.toString().toArray()
 
             let tCold0 = MonoTime.now()
-            let (c1, e1, h1) = UnmarshalClashConfigWithCache(bytes, cachePath)
+            let (_, e1, h1) = UnmarshalClashConfigWithCache(bytes, cachePath)
             let coldNs = (MonoTime.now() - tCold0).toNanoseconds()
 
             let tHit0 = MonoTime.now()

@@ -2,15 +2,17 @@ package mutsumi_base.common.net
 
 // Pipe：对照 mihomo common/net/deadline/pipe_sing.go 的 Pipe()（Dns 出站 TCP 劫持用）。
 // 差异：
-//   - sing 管道 + runtime timer → MultiConditionMonitor 有界语义：无界 chunk 队列，
-//     写即刻返回、读阻塞至有数据/关闭/超时；
-//   - 读超时经 SetReadDeadline 绝对 Unix 毫秒时间戳控制（0 清除，惯例同包内其他实现）；
-//   - pipe 为单共享对象：任一端 Close 即双端关闭（写 ErrClosed；
-//     读端已缓冲 chunk 保留可读、读尽后才 EOF——sing pipe Close 语义，坑 234）。
+//   - 每方向固定 64KiB 环形缓冲（总计 128KiB 固定数组，写路径零 per-write 分配）：
+//     写满时 Condition 背压等待，读空时阻塞等待；Close 立即唤醒并使读端先排空已缓冲字节
+//     再返回 EOF（sing pipe Close 语义，坑 234）；
+//   - 读/写超时经 SetDeadline/SetReadDeadline/SetWriteDeadline 绝对 Unix 毫秒时间戳控制
+//     （0 清除，无 deadline 时 Condition.wait() 真阻塞、零周期性唤醒）；
+//   - pipe 为单共享对象：任一端 Close 即双端关闭（写 ErrClosed；读端已缓冲字节保留可读）。
 
-import std.collection.ArrayList
 import std.sync.{Mutex, Condition}
 import std.time.DateTime
+
+let pipeRingCap: Int64 = 64 * 1024
 
 class pipeAddr <: Addr {
     public func Network(): String {
@@ -25,13 +27,13 @@ class pipeAddr <: Addr {
 class pipePair {
     let mon = Mutex()
     let cid: Condition
-    // chunksA：A 端可读队列（B 写入）；chunksB：B 端可读队列（A 写入）
-    // headOffA/headOffB：本端队首 chunk 的已读偏移（ArrayList 无 insert，
-    // 部分消费靠偏移量实现）
-    var chunksA = ArrayList<Array<Byte>>()
-    var chunksB = ArrayList<Array<Byte>>()
-    var headOffA: Int64 = 0
-    var headOffB: Int64 = 0
+    // bufA：A 端可读环形缓冲（B 写入）；bufB：B 端可读环形缓冲（A 写入）
+    let bufA: Array<Byte> = Array<Byte>(pipeRingCap, repeat: 0)
+    let bufB: Array<Byte> = Array<Byte>(pipeRingCap, repeat: 0)
+    var headA: Int64 = 0
+    var lenA: Int64 = 0
+    var headB: Int64 = 0
+    var lenB: Int64 = 0
     var closed = false
     var readDeadlineA: Int64 = 0
     var readDeadlineB: Int64 = 0
@@ -58,49 +60,40 @@ class pipeEnd <: Conn {
         this.isA = isA
     }
 
-    private func myQueue(): ArrayList<Array<Byte>> {
-        return if (isA) {
-            pair.chunksA
-        } else {
-            pair.chunksB
-        }
+    private func readDeadline(): Int64 {
+        return if (isA) { pair.readDeadlineA } else { pair.readDeadlineB }
     }
 
-    private func myHeadOff(): Int64 {
-        return if (isA) {
-            pair.headOffA
-        } else {
-            pair.headOffB
-        }
-    }
-
-    private func setMyHeadOff(v: Int64): Unit {
-        if (isA) {
-            pair.headOffA = v
-        } else {
-            pair.headOffB = v
-        }
+    private func writeDeadline(): Int64 {
+        return if (isA) { pair.writeDeadlineA } else { pair.writeDeadlineB }
     }
 
     public func Read(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+        if (length <= 0) {
+            return (0, None)
+        }
+        let buf = if (isA) { pair.bufA } else { pair.bufB }
         pair.mon.lock()
         while (true) {
-            let q = myQueue()
-            if (q.size > 0) {
-                let chunk = (q.get(0)).getOrThrow()
-                let off = myHeadOff()
-                let avail = chunk.size - off
-                let n = if (length < avail) {
-                    length
+            let curLen = if (isA) { pair.lenA } else { pair.lenB }
+            if (curLen > 0) {
+                let head = if (isA) { pair.headA } else { pair.headB }
+                let n = if (length < curLen) { length } else { curLen }
+                let first = pipeRingCap - head
+                if (n <= first) {
+                    buffer[offset..(offset + n)] = buf[head..(head + n)]
                 } else {
-                    avail
+                    buffer[offset..(offset + first)] = buf[head..pipeRingCap]
+                    let rest = n - first
+                    buffer[(offset + first)..(offset + n)] = buf[0..rest]
                 }
-                buffer[offset..(offset + n)] = chunk[off..(off + n)]
-                if (off + n < chunk.size) {
-                    setMyHeadOff(off + n)
+                let newHead = (head + n) % pipeRingCap
+                if (isA) {
+                    pair.headA = newHead
+                    pair.lenA = curLen - n
                 } else {
-                    let _ = q.remove(at: 0)
-                    setMyHeadOff(0)
+                    pair.headB = newHead
+                    pair.lenB = curLen - n
                 }
                 pair.cid.notifyAll()
                 pair.mon.unlock()
@@ -110,58 +103,94 @@ class pipeEnd <: Conn {
                 pair.mon.unlock()
                 return (0, Some(EOFException()))
             }
-            let dl = if (isA) {
-                pair.readDeadlineA
-            } else {
-                pair.readDeadlineB
-            }
-            var waitMs: Int64 = 1000
+            let dl = readDeadline()
             if (dl > 0) {
                 let remain = dl - pair.nowMs()
                 if (remain <= 0) {
                     pair.mon.unlock()
                     return (0, Some(NetTimeoutException("i/o timeout")))
                 }
-                if (remain < waitMs) {
-                    waitMs = remain
-                }
+                pair.cid.wait(timeout: Duration.millisecond * remain)
+            } else {
+                pair.cid.wait()
             }
-            pair.cid.wait(timeout: Duration.millisecond * waitMs)
         }
         return (0, None) // 不可达
     }
 
     public func Write(buffer: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
+        if (length <= 0) {
+            return (0, None)
+        }
+        // A 写 bufB，B 写 bufA
+        let buf = if (isA) { pair.bufB } else { pair.bufA }
+        var written: Int64 = 0
         pair.mon.lock()
-        if (pair.closed) {
-            pair.mon.unlock()
-            return (0, Some(ErrClosedException()))
+        while (written < length) {
+            if (pair.closed) {
+                pair.mon.unlock()
+                let err = ErrClosedException()
+                if (written > 0) {
+                    return (written, Some(err))
+                }
+                return (0, Some(err))
+            }
+            let wdl = writeDeadline()
+            if (wdl > 0 && pair.nowMs() > wdl) {
+                pair.mon.unlock()
+                let err = NetTimeoutException("i/o timeout")
+                if (written > 0) {
+                    return (written, Some(err))
+                }
+                return (0, Some(err))
+            }
+            let curLen = if (isA) { pair.lenB } else { pair.lenA }
+            let space = pipeRingCap - curLen
+            if (space <= 0) {
+                if (wdl > 0) {
+                    let remain = wdl - pair.nowMs()
+                    if (remain <= 0) {
+                        pair.mon.unlock()
+                        let err = NetTimeoutException("i/o timeout")
+                        if (written > 0) {
+                            return (written, Some(err))
+                        }
+                        return (0, Some(err))
+                    }
+                    pair.cid.wait(timeout: Duration.millisecond * remain)
+                } else {
+                    pair.cid.wait()
+                }
+                continue
+            }
+            let head = if (isA) { pair.headB } else { pair.headA }
+            let tail = (head + curLen) % pipeRingCap
+            let remainW = length - written
+            let n = if (remainW < space) { remainW } else { space }
+            let first = pipeRingCap - tail
+            if (n <= first) {
+                buf[tail..(tail + n)] = buffer[(offset + written)..(offset + written + n)]
+            } else {
+                buf[tail..pipeRingCap] = buffer[(offset + written)..(offset + written + first)]
+                let rest = n - first
+                buf[0..rest] = buffer[(offset + written + first)..(offset + written + n)]
+            }
+            if (isA) {
+                pair.lenB = curLen + n
+            } else {
+                pair.lenA = curLen + n
+            }
+            written += n
+            pair.cid.notifyAll()
         }
-        let wdl = if (isA) {
-            pair.writeDeadlineA
-        } else {
-            pair.writeDeadlineB
-        }
-        if (wdl > 0 && pair.nowMs() > wdl) {
-            pair.mon.unlock()
-            return (0, Some(NetTimeoutException("i/o timeout")))
-        }
-        let copyBuf = Array<Byte>(length, repeat: 0)
-        copyBuf[0..length] = buffer[offset..(offset + length)]
-        if (isA) {
-            pair.chunksB.add(copyBuf)
-        } else {
-            pair.chunksA.add(copyBuf)
-        }
-        pair.cid.notifyAll()
         pair.mon.unlock()
-        return (length, None)
+        return (written, None)
     }
 
     public func Close(): Unit {
         // sing pipe 语义：Close 仅标记"不再有新数据"，
-        // 已缓冲的 chunk 保留可读（Read 队列优先），读尽后返回 EOF。
-        // 不可清空队列——tunnel 关闭写端时读端可能尚未读完（HTTP plain
+        // 已缓冲字节保留可读（Read 队列优先），读尽后返回 EOF。
+        // 不可清空缓冲——tunnel 关闭写端时读端可能尚未读完（HTTP plain
         // 代理 body 丢失实测，坑 234）。
         pair.mon.lock()
         pair.closed = true
@@ -208,6 +237,7 @@ class pipeEnd <: Conn {
         } else {
             pair.writeDeadlineB = t
         }
+        pair.cid.notifyAll()
         pair.mon.unlock()
     }
 }

@@ -10,6 +10,268 @@ import mutsumi_base.common.utils.{NewAnyMap, AnyMapSet, AnyMapContains, AnyMapPa
 // catch 不住，整个进程直接死。
 let maxYamlNestingDepth: Int64 = 256
 
+// FastExtractRules：顶层 `rules:` 块序列的单次流式快解析。
+// 仅在块结构极简（每项都是单行 plain scalar、无 flow/引号/锚点/块标量/嵌套/注释等）
+// 时命中：把规则逐条经字节切片直接收集进 ArrayList<String>，并把原项行替换为等长空白行
+// （保持行号不变），随后交给 YParser 只解析其余配置；未命中返回 None，由调用方无缝回退
+// 通用解析器。语义与 YParser+appendStringList 逐字等价：仅接受 safe plain scalar，其余
+// （含数值/布尔/null/keyword/带注释行）一律回退。
+public func FastExtractRules(text: String): Option<(String, ArrayList<String>)> {
+    let b = text.toArray()
+    let n = b.size
+    var rulesLineStart: Int64 = -1
+    var rulesLineEnd: Int64 = -1
+    var bal: Int64 = 0
+    var inS = false
+    var inD = false
+    var ls: Int64 = 0
+    while (ls <= n) {
+        var le = ls
+        while (le < n && b[le] != 0x0A) {
+            le += 1
+        }
+        var ce = le
+        if (ce > ls && b[ce - 1] == 0x0D) {
+            ce -= 1
+        }
+        let top = bal == 0 && !inS && !inD
+        if (top) {
+            var ind: Int64 = 0
+            while (ls + ind < ce && b[ls + ind] == 0x20) {
+                ind += 1
+            }
+            let cs = ls + ind
+            if (cs < ce) {
+                let first = b[cs]
+                let blankOrComment = first == 0x23 // '#'
+                let seqEntry = first == 0x2D && (cs + 1 == ce || b[cs + 1] == 0x20 || b[cs + 1] == 0x09)
+                if (!blankOrComment) {
+                    // 顶层 key 行（缩进 0、非序列项、非引号/flow key）
+                    var isTopKey = ind == 0 && !seqEntry
+                    if (isTopKey && (first == 0x22 || first == 0x27 || first == 0x5B || first == 0x7B)) {
+                        // 引号/flow 顶层 key 可能解码为 rules 或 Rule：保守回退
+                        return None
+                    }
+                    if (isTopKey) {
+                        // 精确匹配 `rules:` 且冒号后只有空白/CR
+                        if (ce - cs >= 6 && b[cs] == 0x72 && b[cs + 1] == 0x75 &&
+                            b[cs + 2] == 0x6C && b[cs + 3] == 0x65 &&
+                            b[cs + 4] == 0x73 && b[cs + 5] == 0x3A) {
+                            var onlyWs = true
+                            var k = cs + 6
+                            while (k < ce) {
+                                if (b[k] != 0x20 && b[k] != 0x09) {
+                                    onlyWs = false
+                                    break
+                                }
+                                k += 1
+                            }
+                            if (!onlyWs || rulesLineStart >= 0) {
+                                return None
+                            }
+                            rulesLineStart = ls
+                            rulesLineEnd = ce
+                        } else {
+                            // 找 top-level key 冒号（后跟空白或行尾）；判断是否映射到 rules 的别名
+                            var colon: Int64 = -1
+                            var i = cs
+                            while (i < ce) {
+                                if (b[i] == 0x3A) {
+                                    if (i + 1 == ce || b[i + 1] == 0x20 || b[i + 1] == 0x09) {
+                                        colon = i
+                                        break
+                                    }
+                                }
+                                i += 1
+                            }
+                            if (colon >= cs) {
+                                var ks = cs
+                                var ke = colon
+                                while (ks < ke && (b[ks] == 0x20 || b[ks] == 0x09)) { ks += 1 }
+                                while (ke > ks && (b[ke - 1] == 0x20 || b[ke - 1] == 0x09)) { ke -= 1 }
+                                if (ke - ks == 5 && b[ks] == 0x72 && b[ks + 1] == 0x75 &&
+                                    b[ks + 2] == 0x6C && b[ks + 3] == 0x65 && b[ks + 4] == 0x73) {
+                                    // key 恰为小写 rules 但不是简单 `rules:` 行 ⇒ 回退
+                                    return None
+                                }
+                                if (ke - ks == 4) {
+                                    var lowerRule = true
+                                    for (j in 0..4) {
+                                        var c = b[ks + j]
+                                        if (c >= 0x41 && c <= 0x5A) { c = c + 0x20 }
+                                        let want: Byte = if (j == 0) { 0x72 } else if (j == 1) { 0x75 } else if (j == 2) { 0x6C } else { 0x65 }
+                                        if (c != want) { lowerRule = false; break }
+                                    }
+                                    if (lowerRule) {
+                                        // Rule/rule/RULE 别名 ⇒ 可能与前缀 rules 叠加，回退
+                                        return None
+                                    }
+                                }
+                            }
+                            // 文档结束标记/多文档分隔：保守回退
+                            var tEnd = ce
+                            while (tEnd > cs && (b[tEnd - 1] == 0x20 || b[tEnd - 1] == 0x09)) { tEnd -= 1 }
+                            if (tEnd - cs == 3 && b[cs] == 0x2E && b[cs + 1] == 0x2E && b[cs + 2] == 0x2E) {
+                                return None
+                            }
+                            if (tEnd - cs == 3 && b[cs] == 0x2D && b[cs + 1] == 0x2D && b[cs + 2] == 0x2D && rulesLineStart >= 0) {
+                                return None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 更新跨行 flow/quote 状态（与 YParser.flowScanAdvance 同口径）
+        var i2 = ls
+        while (i2 < ce) {
+            let c = b[i2]
+            if (inS) {
+                if (c == 0x27) {
+                    if (i2 + 1 < ce && b[i2 + 1] == 0x27) { i2 += 2; continue }
+                    inS = false
+                }
+                i2 += 1
+                continue
+            }
+            if (inD) {
+                if (c == 0x5C) { i2 += 2; continue }
+                if (c == 0x22) { inD = false }
+                i2 += 1
+                continue
+            }
+            if (c == 0x27) { inS = true; i2 += 1; continue }
+            if (c == 0x22) { inD = true; i2 += 1; continue }
+            if (c == 0x5B || c == 0x7B) { bal += 1 }
+            else if (c == 0x5D || c == 0x7D) { bal -= 1 }
+            i2 += 1
+        }
+        if (le >= n) { break }
+        ls = le + 1
+    }
+    if (rulesLineStart < 0) {
+        return None
+    }
+    let rules = ArrayList<String>()
+    let blankRanges = ArrayList<(Int64, Int64)>()
+    var itemIndent: Int64 = -1
+    var cur = rulesLineEnd
+    if (cur < n && b[cur] == 0x0D) { cur += 1 }
+    if (cur < n && b[cur] == 0x0A) { cur += 1 } else { cur = n }
+    var ended = false
+    while (cur < n && !ended) {
+        var le = cur
+        while (le < n && b[le] != 0x0A) { le += 1 }
+        var ce = le
+        if (ce > cur && b[ce - 1] == 0x0D) { ce -= 1 }
+        var ind: Int64 = 0
+        while (cur + ind < ce && b[cur + ind] == 0x20) { ind += 1 }
+        let cs = cur + ind
+        var isEmpty = true
+        for (j in cs..ce) {
+            if (b[j] != 0x20 && b[j] != 0x09) { isEmpty = false; break }
+        }
+        if (isEmpty || (cs < ce && b[cs] == 0x23)) {
+            // 空行/整行注释：保留原样
+        } else if (cs < ce && b[cs] == 0x09) {
+            return None
+        } else if (cs < ce && b[cs] == 0x2D && (cs + 1 == ce || b[cs + 1] == 0x20)) {
+            if (itemIndent < 0) { itemIndent = ind }
+            if (ind != itemIndent) { return None }
+            // 标量区：dash 后跳空白、去尾部空白
+            var ss = cs + 1
+            while (ss < ce && (b[ss] == 0x20 || b[ss] == 0x09)) { ss += 1 }
+            var se = ce
+            while (se > ss && (b[se - 1] == 0x20 || b[se - 1] == 0x09)) { se -= 1 }
+            if (ss >= se) { return None }
+            let c0 = b[ss]
+            if (!((c0 >= 0x41 && c0 <= 0x5A) || (c0 >= 0x61 && c0 <= 0x7A))) {
+                return None
+            }
+            var ok = true
+            var j = ss
+            while (j < se) {
+                let c = b[j]
+                if (c < 0x20 || c == 0x7F ||
+                    c == 0x5B || c == 0x5D || c == 0x7B || c == 0x7D ||
+                    c == 0x22 || c == 0x27 || c == 0x26 || c == 0x2A ||
+                    c == 0x7C || c == 0x3E || c == 0x23) {
+                    ok = false
+                    break
+                }
+                if (c == 0x3A && (j + 1 == se || b[j + 1] == 0x20 || b[j + 1] == 0x09)) {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if (!ok) { return None }
+            // 排除解析成 bool/null 的关键字（忽略大小写）；其余纯字母 scalar 落 String
+            let wlen = se - ss
+            if (wlen == 4 || wlen == 5) {
+                var lc0 = b[ss]
+                var lc1 = b[ss + 1]
+                var lc2 = b[ss + 2]
+                var lc3 = b[ss + 3]
+                if (lc0 >= 0x41 && lc0 <= 0x5A) { lc0 = lc0 + 0x20 }
+                if (lc1 >= 0x41 && lc1 <= 0x5A) { lc1 = lc1 + 0x20 }
+                if (lc2 >= 0x41 && lc2 <= 0x5A) { lc2 = lc2 + 0x20 }
+                if (lc3 >= 0x41 && lc3 <= 0x5A) { lc3 = lc3 + 0x20 }
+                if (wlen == 4) {
+                    if ((lc0 == 0x74 && lc1 == 0x72 && lc2 == 0x75 && lc3 == 0x65) ||
+                        (lc0 == 0x6E && lc1 == 0x75 && lc2 == 0x6C && lc3 == 0x6C)) {
+                        return None
+                    }
+                } else {
+                    var lc4 = b[ss + 4]
+                    if (lc4 >= 0x41 && lc4 <= 0x5A) { lc4 = lc4 + 0x20 }
+                    if (lc0 == 0x66 && lc1 == 0x61 && lc2 == 0x6C && lc3 == 0x73 && lc4 == 0x65) {
+                        return None
+                    }
+                }
+            }
+            rules.add(String.fromUtf8(b[ss..se]))
+            blankRanges.add((cur, le))
+        } else {
+            if (itemIndent < 0) {
+                // rules: 后紧跟非序列项：只有顶层键才等同于 null rules
+                if (ind == 0) {
+                    ended = true
+                } else {
+                    return None
+                }
+            } else if (ind > itemIndent) {
+                return None
+            } else if (ind == itemIndent) {
+                // 同缩进但不是 '-' 项：块结束（顶层映射场景）
+                if (ind == 0) {
+                    ended = true
+                } else {
+                    return None
+                }
+            } else {
+                if (ind == 0) {
+                    ended = true
+                } else {
+                    return None
+                }
+            }
+        }
+        if (le >= n) { break }
+        cur = le + 1
+    }
+    if (rules.size == 0) {
+        return None
+    }
+    let out = b.clone()
+    for ((a, z) in blankRanges) {
+        for (i in a..z) {
+            out[i] = 0x20
+        }
+    }
+    return Some((String.fromUtf8(out), rules))
+}
+
 public func Unmarshal(text: String): Any {
     return YParser(text).parse()
 }

@@ -388,13 +388,17 @@ func snapNowLocked(st: tunnelState): RuntimeSnapshot {
 
 // ---- Tunnel 实例 ----
 
-public class TunnelImpl <: constant.Tunnel & P.Tunnel & proxydialer.Tunnel {
+public class TunnelImpl <: constant.Tunnel & P.Tunnel & proxydialer.Tunnel & constant.PlainHTTPDialer {
     public init() {
     }
 
     public func HandleTCPConn(conn: net.Conn, metadata: constant.Metadata): Unit {
         let connCtx = ConnContext(conn, metadata)
         handleTCPConn(connCtx)
+    }
+
+    public func DialPlainHTTP(srcConn: net.Conn, metadata: constant.Metadata): (Option<net.Conn>, Option<Exception>) {
+        return dialPlainHTTP(srcConn, metadata)
     }
 
     public func HandleUDPPacket(packet: constant.UDPPacket, metadata: constant.Metadata): Unit {
@@ -1710,6 +1714,80 @@ func tcpDialFtBody(ctx0: context.Context, proxy: constant.Proxy, dm: constant.Me
         peekLenHolder.len = peekBytes.size
     }
     return (Some(rc), None)
+}
+
+// dialPlainHTTP：明文 HTTP 直连拨号（跳过 peeking/sniffing，请求字节由调用方显式写入）。
+func dialPlainHTTP(srcConn: net.Conn, metadata: constant.Metadata): (Option<net.Conn>, Option<Exception>) {
+    let _ = srcConn
+    if (!metadata.Valid()) {
+        return (None, Some(Exception("metadata not valid")))
+    }
+    FixMetadata(metadata)
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(metadata)) {
+        Warnln("[AntiLoop] ${loopErr.message}")
+        return (None, Some(loopErr))
+    }
+    let hostsCache = HostsLookupCache()
+    match (preHandleMetadataWithCache(metadata, Some(hostsCache))) {
+        case Some(e) =>
+            Debugln("[Metadata PreHandle] error: ${e.message}")
+            return (None, Some(e))
+        case None =>
+            ()
+    }
+    let (proxyOpt, ruleOpt, rerr) = resolveMetadataWithCache(metadata, Some(hostsCache))
+    if (rerr.isSome()) {
+        Warnln("[Metadata] parse failed: ${rerr.getOrThrow().message}")
+        return (None, rerr)
+    }
+    if (proxyOpt.isNone()) {
+        let e = Exception("proxy not found")
+        Warnln("[Metadata] parse failed: proxy not found")
+        return (None, Some(e))
+    }
+    let proxy = proxyOpt.getOrThrow()
+    var dialMetadata = metadata
+    if (metadata.Host.size > 0) {
+        let (node, ok) = hostsCache.searchIP(metadata.Host)
+        if (ok) {
+            let (dstIp, _) = resolver.RandIP(node.getOrThrow())
+            if (!resolver.IsFakeIP(dstIp)) {
+                metadata.DstIP = dstIp
+                metadata.DNSMode = constant.DNSMode.DNSHosts
+                dialMetadata = metadata.Pure()
+            }
+        }
+    }
+    let (ctx, cancel) = context.WithTimeout(context.Background(), constant.DefaultTCPTimeout)
+    let dialMetadataFinal = dialMetadata
+    try {
+        let (remoteConnOpt, retryErr) = Retry<constant.Conn>(ctx, { ctx0: context.Context =>
+            plainDialFtBody(ctx0, proxy, dialMetadataFinal)
+        }, Some({ err: Exception =>
+            logMetadataErr(metadata, ruleOpt, proxy, err)
+        }))
+        if (retryErr.isSome()) {
+            return (None, retryErr)
+        }
+        let remoteConn = remoteConnOpt.getOrThrow()
+        logMetadata(metadata, ruleOpt, remoteConn)
+        let tracker = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata, ruleOpt, 0, 0, true)
+        return (Some(tracker), None)
+    } finally {
+        cancel()
+    }
+}
+
+func plainDialFtBody(ctx0: context.Context, proxy: constant.Proxy, dm: constant.Metadata): (Option<constant.Conn>, Option<Exception>) {
+    if (let Some(loopErr) <- CheckProxyLoopMetadata(dm)) {
+        return (None, Some(loopErr))
+    }
+    try {
+        let rc = proxy.DialContext(ctx0, dm)
+        return (Some(rc), None)
+    } catch (e: Exception) {
+        return (None, Some(e))
+    }
 }
 
 // ---- 日志 ----
