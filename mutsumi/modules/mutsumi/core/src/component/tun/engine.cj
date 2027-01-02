@@ -6,6 +6,7 @@ package mutsumi_core.component.tun
 import std.sync.Mutex
 
 import mutsumi_base.common.atomic
+import mutsumi_base.common.pool
 
 public type TunUdpHandler = (UdpDatagram) -> Option<Array<Byte>>
 
@@ -93,61 +94,67 @@ public class TunEngine {
     }
 
     func loop(): Unit {
-        let buf = Array<Byte>(65535, repeat: 0)
-        while (!this.isClosed()) {
-            let (n, err) = this.ioV.Read(buf, 0, 65535)
-            if (err.isSome()) {
-                return
-            }
-            if (n <= 0) {
-                return
-            }
-            // 零拷贝视图直传：ParseIPPacket 的地址/载荷字段均由 sliceOf 深拷贝为独立数组，
-            // TryIcmp* 亦只读 pkt 生成新回复数组，无任何切片逃逸到下一轮 Read（每包省 1 次分配+1 次整包拷贝）。
-            let pkt = buf[0..n]
-            let (parsedOpt, perr) = ParseIPPacket(pkt)
-            if (perr.isSome() || parsedOpt.isNone()) {
-                this.otherCount.fetchAdd(1)
-                continue
-            }
-            let parsed = parsedOpt.getOrThrow()
-            if (let Some(udp) <- parsed.Udp) {
-                this.udpCount.fetchAdd(1)
-                if (let Some(ur) <- this.udpRt) {
-                    ur.OnDatagram(udp)
-                } else if (let Some(up) <- this.udp) {
-                    up.OnDatagram(udp)
+        // 读缓冲走分级 SlabPool（65535 精确档）。pkt 只是切片视图，下游 ParseIPPacket /
+        // TryIcmp* 全部深拷贝成独立数组后才跨包持有，故本轮结束后归还安全。
+        let buf = pool.AcquireSlab(65535)
+        try {
+            while (!this.isClosed()) {
+                let (n, err) = this.ioV.Read(buf, 0, 65535)
+                if (err.isSome()) {
+                    return
+                }
+                if (n <= 0) {
+                    return
+                }
+                // 零拷贝视图直传：ParseIPPacket 的地址/载荷字段均由 sliceOf 深拷贝为独立数组，
+                // TryIcmp* 亦只读 pkt 生成新回复数组，无任何切片逃逸到下一轮 Read（每包省 1 次分配+1 次整包拷贝）。
+                let pkt = buf[0..n]
+                let (parsedOpt, perr) = ParseIPPacket(pkt)
+                if (perr.isSome() || parsedOpt.isNone()) {
+                    this.otherCount.fetchAdd(1)
+                    continue
+                }
+                let parsed = parsedOpt.getOrThrow()
+                if (let Some(udp) <- parsed.Udp) {
+                    this.udpCount.fetchAdd(1)
+                    if (let Some(ur) <- this.udpRt) {
+                        ur.OnDatagram(udp)
+                    } else if (let Some(up) <- this.udp) {
+                        up.OnDatagram(udp)
+                    } else {
+                        let resp = this.handler(udp)
+                        if (let Some(payload) <- resp) {
+                            let out = BuildUdpResponse(udp, payload)
+                            let (_, we) = this.ioV.Write(out, 0, out.size)
+                            if (we.isSome()) {
+                                return
+                            }
+                        }
+                    }
+                } else if (let Some(ts) <- parsed.Tcp) {
+                    this.tcpCount.fetchAdd(1)
+                    if (let Some(tr) <- this.tcpRt) {
+                        tr.OnSegment(ts)
+                    } else if (let Some(tp) <- this.tcp) {
+                        tp.OnSegment(ts)
+                    }
                 } else {
-                    let resp = this.handler(udp)
-                    if (let Some(payload) <- resp) {
-                        let out = BuildUdpResponse(udp, payload)
-                        let (_, we) = this.ioV.Write(out, 0, out.size)
+                    var icmpReply = TryIcmpEcho(pkt)
+                    if (icmpReply.isNone()) {
+                        icmpReply = TryIcmpv6Echo(pkt)
+                    }
+                    if (let Some(reply) <- icmpReply) {
+                        let (_, we) = this.ioV.Write(reply, 0, reply.size)
                         if (we.isSome()) {
                             return
                         }
+                    } else {
+                        this.otherCount.fetchAdd(1)
                     }
-                }
-            } else if (let Some(ts) <- parsed.Tcp) {
-                this.tcpCount.fetchAdd(1)
-                if (let Some(tr) <- this.tcpRt) {
-                    tr.OnSegment(ts)
-                } else if (let Some(tp) <- this.tcp) {
-                    tp.OnSegment(ts)
-                }
-            } else {
-                var icmpReply = TryIcmpEcho(pkt)
-                if (icmpReply.isNone()) {
-                    icmpReply = TryIcmpv6Echo(pkt)
-                }
-                if (let Some(reply) <- icmpReply) {
-                    let (_, we) = this.ioV.Write(reply, 0, reply.size)
-                    if (we.isSome()) {
-                        return
-                    }
-                } else {
-                    this.otherCount.fetchAdd(1)
                 }
             }
+        } finally {
+            pool.ReleaseSlab(buf)
         }
     }
 }

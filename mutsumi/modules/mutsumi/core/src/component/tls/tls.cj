@@ -28,6 +28,7 @@ import mutsumi_base.common.crypto.SHA256
 import mutsumi_base.common.io
 import mutsumi_base.common.net
 import mutsumi_base.common.netip
+import mutsumi_base.common.pool
 import mutsumi_base.common.pool.{TinySlabPool, SmallSlabPool, LargeSlabPool, RelaySlabPool,
     TinySlabSize, SmallSlabSize, LargeSlabSize, RawSlab, CopyArrayToRaw, CopyRawToArray}
 import mutsumi_core.component.ca
@@ -271,26 +272,36 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
             }
             var go = true
             while (go) {
-                let tmp = Array<Byte>(4096, repeat: 0)
-                sslMu.lock()
-                let n = try {
-                    tlsSlabCall(Int64(tmp.size), { p =>
-                        let r = unsafe { BIO_read(rbio, p, Int32(tmp.size)) }
-                        if (r > 0) {
-                            CopyRawToArray(p, tmp, 0, Int64(r))
-                        }
-                        r
-                    })
+                // 中转缓冲走分级 SlabPool（4096 精确档）；合并出的 out 是独立数组，
+                // 归还后再无任何路径读 tmp。
+                let tmp = pool.AcquireSlab(4096)
+                var n: Int32 = 0
+                var merged = out
+                try {
+                    sslMu.lock()
+                    try {
+                        n = tlsSlabCall(Int64(tmp.size), { p =>
+                            let r = unsafe { BIO_read(rbio, p, Int32(tmp.size)) }
+                            if (r > 0) {
+                                CopyRawToArray(p, tmp, 0, Int64(r))
+                            }
+                            r
+                        })
+                    } finally {
+                        sslMu.unlock()
+                    }
+                    if (n > 0) {
+                        let m = Array<Byte>(out.size + Int64(n), repeat: 0)
+                        m[0..out.size] = out[0..out.size]
+                        m[out.size..m.size] = tmp[0..Int64(n)]
+                        merged = m
+                    }
                 } finally {
-                    sslMu.unlock()
+                    pool.ReleaseSlab(tmp)
                 }
+                out = merged
                 if (n <= 0) {
                     go = false
-                } else {
-                    let merged = Array<Byte>(out.size + Int64(n), repeat: 0)
-                    merged[0..out.size] = out[0..out.size]
-                    merged[out.size..merged.size] = tmp[0..Int64(n)]
-                    out = merged
                 }
             }
         } finally {
@@ -316,14 +327,19 @@ public class TlsConn <: net.Conn & net.SlabConn & net.WithUpstream {
             var i: Int64 = 0
             while (i < 8) {
                 i += 1
-                let tmp = Array<Byte>(4096, repeat: 0)
-                sslMu.lock()
+                // tmp 只用来取档位长度（真正的读缓冲是 tlsSlabCall 的堆外块），故可安全池化。
+                let tmp = pool.AcquireSlab(4096)
                 let rc = try {
-                    tlsSlabCall(Int64(tmp.size), { p =>
-                        unsafe { SSL_read(ssl, p, Int32(tmp.size)) }
-                    })
+                    sslMu.lock()
+                    try {
+                        tlsSlabCall(Int64(tmp.size), { p =>
+                            unsafe { SSL_read(ssl, p, Int32(tmp.size)) }
+                        })
+                    } finally {
+                        sslMu.unlock()
+                    }
                 } finally {
-                    sslMu.unlock()
+                    pool.ReleaseSlab(tmp)
                 }
                 if (rc <= 0) {
                     return
@@ -1147,6 +1163,35 @@ class SslSessionPool {
             }
         }
     }
+
+    // purgeExpired：只丢已过期项，锁内摘链 + 出表，锁外 SSL_SESSION_free。
+    func purgeExpired(now: Int64): Int64 {
+        let toFree = ArrayList<CPointer<Unit>>()
+        var dropped: Int64 = 0
+        mu.lock()
+        var cur = head
+        while (true) {
+            match (cur) {
+                case None => break
+                case Some(node) =>
+                    let nxt = node.next
+                    if (node.expiresAtMs <= now) {
+                        unlink(node)
+                        let _ = map.remove(node.key)
+                        toFree.add(node.ptr)
+                        dropped += 1
+                    }
+                    cur = nxt
+            }
+        }
+        mu.unlock()
+        for (p in toFree) {
+            if (!p.isNull()) {
+                unsafe { SSL_SESSION_free(p) }
+            }
+        }
+        return dropped
+    }
 }
 
 let clientCtxPool: SslCtxPool = SslCtxPool(defaultCtxPoolMaxSize)
@@ -1169,6 +1214,12 @@ public func ResetTlsPools(): Unit {
 // 不影响共享 SSL_CTX 池）。
 public func ClearTlsSessionCache(): Unit {
     clientSessionPool.clear()
+}
+
+// PurgeExpiredTlsSessions：只丢已过期的客户端会话票证（退后台收缩钩子用），
+// 不动共享 SSL_CTX 池，也不影响仍在有效期内的复用。
+public func PurgeExpiredTlsSessions(): Int64 {
+    return clientSessionPool.purgeExpired(nowMs())
 }
 
 public func ClientCtxPoolSize(): Int64 {

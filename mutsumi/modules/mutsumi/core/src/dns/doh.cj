@@ -18,6 +18,7 @@ import mutsumi_base.common.context
 import mutsumi_base.common.dnsmsg
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool
 import mutsumi_base.common.singleflight
 import mutsumi_base.common.url
 import mutsumi_base.common.base64
@@ -81,35 +82,39 @@ public func readDoHHttp1Response(conn: net.Conn, addr: String): (Int64, Array<By
 // 额外返回 keepAlive（对端未声明 Connection: close、HTTP/1.1 帧完整且未丢弃多余字节）。
 func readDoHHttp1ResponseEx(conn: net.Conn, addr: String): (Int64, Array<Byte>, Bool, Option<Exception>) {
     let acc = ArrayList<Byte>()
-    let chunk = Array<Byte>(dohReadChunkSize, repeat: 0)
     var headerEndIdx: Int64 = -1
-
-    while (headerEndIdx < 0) {
-        let (n, rerr) = conn.Read(chunk, 0, dohReadChunkSize)
-        if (n > 0) {
-            let prevSize = acc.size
-            for (i in 0..n) {
-                acc.add(chunk[i])
-            }
-            var scan = if (prevSize >= 3) { prevSize - 3 } else { 0 }
-            let limit = acc.size - 3
-            while (scan < limit) {
-                if (acc[scan] == 13 && acc[scan + 1] == 10 && acc[scan + 2] == 13 && acc[scan + 3] == 10) {
-                    headerEndIdx = scan + 4
+    // 头部分块读缓冲走分级 SlabPool（4096 档）；只在头部扫描期间借用，出循环即归还。
+    let chunk = pool.AcquireSlab(dohReadChunkSize)
+    try {
+        while (headerEndIdx < 0) {
+            let (n, rerr) = conn.Read(chunk, 0, dohReadChunkSize)
+            if (n > 0) {
+                let prevSize = acc.size
+                for (i in 0..n) {
+                    acc.add(chunk[i])
+                }
+                var scan = if (prevSize >= 3) { prevSize - 3 } else { 0 }
+                let limit = acc.size - 3
+                while (scan < limit) {
+                    if (acc[scan] == 13 && acc[scan + 1] == 10 && acc[scan + 2] == 13 && acc[scan + 3] == 10) {
+                        headerEndIdx = scan + 4
+                        break
+                    }
+                    scan += 1
+                }
+                if (headerEndIdx >= 0) {
                     break
                 }
-                scan += 1
+                if (acc.size >= dohMaxHeaderBytes) {
+                    break
+                }
             }
-            if (headerEndIdx >= 0) {
-                break
-            }
-            if (acc.size >= dohMaxHeaderBytes) {
+            if (rerr.isSome() || n <= 0) {
                 break
             }
         }
-        if (rerr.isSome() || n <= 0) {
-            break
-        }
+    } finally {
+        pool.ReleaseSlab(chunk)
     }
 
     if (headerEndIdx < 0 || headerEndIdx > dohMaxHeaderBytes) {

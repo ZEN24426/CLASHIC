@@ -5,6 +5,7 @@ import mutsumi_base.common.context
 import mutsumi_base.common.dnsmsg
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool
 import mutsumi_base.common.sockopt
 import mutsumi_core.component.resolver
 import mutsumi_contract.constant
@@ -45,22 +46,38 @@ public class DnsUDPServer {
         this.service = service
     }
 
-    // ActivateAndServe 服务循环：读包 → 解包 → 处理 → 回写
+    // ActivateAndServe 服务循环：读包 → 解包 → 处理 → 回写。
+    // 读缓冲走分级 SlabPool（65535 精确档）：每包一次 Acquire/Release，稳态零堆分配；
+    // data 是独立拷贝，回池后不会与在飞的处理协程共享底层数组。
     public func ActivateAndServe(): Unit {
         while (true) {
-            let buf = Array<Byte>(65535, repeat: 0)
-            let (n, addr, err) = pc.ReadFrom(buf, 0, 65535)
-            if (err.isSome()) {
+            let buf = pool.AcquireSlab(65535)
+            var stop = false
+            var addrOpt: Option<net.Addr> = None
+            var data = Array<Byte>(0, repeat: 0)
+            try {
+                let (n, addr, err) = pc.ReadFrom(buf, 0, 65535)
+                if (err.isSome()) {
+                    stop = true
+                } else if (n > 0) {
+                    data = buf[0..n].toArray()
+                    addrOpt = Some(addr)
+                }
+            } finally {
+                pool.ReleaseSlab(buf)
+            }
+            if (stop) {
                 return
             }
-            if (n == 0) {
-                continue
-            }
-            let data = buf[0..n].toArray()
-            let svc = service
-            let pcRef = pc
-            spawn {
-                serveUDPPacket(svc, pcRef, addr, data)
+            match (addrOpt) {
+                case Some(a) =>
+                    let svc = service
+                    let pcRef = pc
+                    let pkt = data
+                    spawn {
+                        serveUDPPacket(svc, pcRef, a, pkt)
+                    }
+                case None => ()
             }
         }
     }

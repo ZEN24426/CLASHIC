@@ -10,7 +10,7 @@ package mutsumi_core.tunnel.statistic
 //   - TrackerInfo 的原子字段直接暴露 AtomicInt64。
 
 import std.collection.ArrayList
-import std.sync.{AtomicBool, AtomicInt64}
+import std.sync.{AtomicBool, AtomicInt64, Condition, Mutex}
 import std.time.DateTime
 
 import mutsumi_base.common.atomic
@@ -87,12 +87,57 @@ public class Manager {
     // oslimit 惰性缓存：进程物理/容器上限几乎恒定，启动后只算一次，避免每秒重复开 /proc 与 /sys。
     var memLimit: UInt64 = 0
     var memLimitReady: Bool = false
+    // 空载门闸：活跃连接数 = 0、无待结算流量、且无订阅者在读 blip 时，1s ticker
+    // 阻塞在 idleGate 上，息屏空载期间零周期唤醒；任一唤醒源到达即按需恢复。
+    private let gateMu: Mutex = Mutex()
+    private let idleGate: Condition
+    private var gatePending: Bool = false
+    private let gateWaiting: AtomicBool = AtomicBool(false)
+    private let demandUntilMs: AtomicInt64 = atomic.NewInt64(0)
+    private let gateWaits: AtomicInt64 = atomic.NewInt64(0)
 
     public init() {
+        gateMu.lock()
+        idleGate = gateMu.condition()
+        gateMu.unlock()
+    }
+
+    // 订阅者窗口：30s 内有人读过 Now()（REST/WS 流量读数）即视为活跃订阅者。
+    static let DemandWindowMs: Int64 = 30000
+
+    private func statNowMs(): Int64 {
+        return DateTime.now().toUnixTimeStamp().toMilliseconds()
+    }
+
+    // 唤醒门闸：只有 ticker 已挂起时才发券，避免活跃期堆券（否则转空闲后要空转排空）。
+    private func signalGate(): Unit {
+        if (gateWaiting.compareAndSwap(true, false)) {
+            gateMu.lock()
+            gatePending = true
+            idleGate.notifyAll()
+            gateMu.unlock()
+        }
+    }
+
+    private func hasDemand(): Bool {
+        return demandUntilMs.load() > statNowMs()
+    }
+
+    // 空载判据：无连接、无待结算流量、无订阅者。
+    public func IsIdle(): Bool {
+        return connections.Size() == 0 && uploadTemp.load() == 0 && downloadTemp.load() == 0 &&
+            !hasDemand()
+    }
+
+    // IdleGateWaits：ticker 挂上门闸的累计次数（零空转审计的机器判据：
+    // 空载期间该计数必须不增长 ⇒ 没有周期唤醒）。
+    public func IdleGateWaits(): Int64 {
+        return gateWaits.load()
     }
 
     public func Join(c: Tracker): Unit {
         connections.Store(c.ID(), c)
+        signalGate()
     }
 
     public func Leave(c: Tracker): Unit {
@@ -110,14 +155,18 @@ public class Manager {
     public func PushUploaded(size: Int64): Unit {
         uploadTemp.fetchAdd(size)
         uploadTotal.fetchAdd(size)
+        signalGate()
     }
 
     public func PushDownloaded(size: Int64): Unit {
         downloadTemp.fetchAdd(size)
         downloadTotal.fetchAdd(size)
+        signalGate()
     }
 
     public func Now(): (Int64, Int64) {
+        demandUntilMs.store(statNowMs() + Manager.DemandWindowMs)
+        signalGate()
         return (uploadBlip.load(), downloadBlip.load())
     }
 
@@ -219,11 +268,29 @@ public class Manager {
         }
     }
 
+    // handle：按需 1s 结算。空载时阻塞在 idleGate（零周期唤醒）；活跃时按秒把 temp
+    // 换进 blip，转空闲即重新挂起。
     func handle(): Unit {
         while (true) {
-            sleep(Duration.second)
-            uploadBlip.store(uploadTemp.swap(0))
-            downloadBlip.store(downloadTemp.swap(0))
+            if (IsIdle()) {
+                gateWaiting.store(true)
+                // 双重检查：挂起前若已有唤醒源到位（Join/Push/Now），直接不挂起。
+                gateMu.lock()
+                if (IsIdle() && !gatePending) {
+                    gateWaits.fetchAdd(1)
+                    idleGate.wait()
+                }
+                gatePending = false
+                gateMu.unlock()
+                gateWaiting.store(false)
+            }
+            var active = true
+            while (active) {
+                sleep(Duration.second)
+                uploadBlip.store(uploadTemp.swap(0))
+                downloadBlip.store(downloadTemp.swap(0))
+                active = !IsIdle()
+            }
         }
     }
 }

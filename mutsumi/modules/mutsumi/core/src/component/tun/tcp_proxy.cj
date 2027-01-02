@@ -10,6 +10,7 @@ import std.sync.Mutex
 import std.time.*
 
 import mutsumi_base.common.net
+import mutsumi_base.common.pool
 
 // TunTcpDialer：目标地址拨号（由集成层接到 MiaoMeng Adapter）。
 public type TunTcpDialer = (Array<Byte>, Int64) -> (Option<net.Conn>, Option<Exception>)
@@ -158,25 +159,30 @@ class TcpFlow {
     }
 
     func readLoop(c: net.Conn): Unit {
-        let buf = Array<Byte>(32768, repeat: 0)
-        while (true) {
-            let (n, re) = c.Read(buf, 0, buf.size)
-            if (n > 0) {
-                this.mux.lock()
-                if (this.closed) {
+        // 读缓冲走分级 SlabPool（32768 精确档）；buf[0..n] 视图只在本轮 send 内拷入独立 pkt。
+        let buf = pool.AcquireSlab(32768)
+        try {
+            while (true) {
+                let (n, re) = c.Read(buf, 0, buf.size)
+                if (n > 0) {
+                    this.mux.lock()
+                    if (this.closed) {
+                        this.mux.unlock()
+                        return
+                    }
+                    let seq = this.serverNext
+                    this.serverNext += n
+                    let ack = this.clientNext
+                    // 切片视图直传 send：send 内部组包已把载荷拷入独立 pkt（重传队列只持 pkt），不再中转 chunk。
+                    this.send(seq, ack, TcpFlagPSH | TcpFlagACK, buf[0..n], true)
                     this.mux.unlock()
-                    return
                 }
-                let seq = this.serverNext
-                this.serverNext += n
-                let ack = this.clientNext
-                // 切片视图直传 send：send 内部组包已把载荷拷入独立 pkt（重传队列只持 pkt），不再中转 chunk。
-                this.send(seq, ack, TcpFlagPSH | TcpFlagACK, buf[0..n], true)
-                this.mux.unlock()
+                if (re.isSome()) {
+                    break
+                }
             }
-            if (re.isSome()) {
-                break
-            }
+        } finally {
+            pool.ReleaseSlab(buf)
         }
         this.mux.lock()
         if (!this.closed) {

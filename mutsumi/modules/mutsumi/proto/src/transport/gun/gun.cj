@@ -14,6 +14,7 @@ import std.sync.Mutex
 import mutsumi_base.common.context
 import mutsumi_base.common.io
 import mutsumi_base.common.net
+import mutsumi_base.common.pool
 import mutsumi_core.component.http2
 import mutsumi_core.component.tls
 
@@ -105,10 +106,15 @@ public class GunConn <: net.Conn {
                 }
                 return (n, e)
             }
-            let head = Array<Byte>(6, repeat: 0)
-            let (_, he) = io.ReadFull(this.stream, head, 0, 6)
-            if (he.isSome()) {
-                return (0, he)
+            // 帧头只用于吞掉 6 字节（内容不解析），走分级 SlabPool 省掉每帧一次分配。
+            let head = pool.AcquireSlab(6)
+            try {
+                let (_, he) = io.ReadFull(this.stream, head, 0, 6)
+                if (he.isSome()) {
+                    return (0, he)
+                }
+            } finally {
+                pool.ReleaseSlab(head)
             }
             let (plen, pe) = readUvarint(this.stream)
             if (pe.isSome()) {
@@ -122,38 +128,43 @@ public class GunConn <: net.Conn {
     public func Write(b: Array<Byte>, offset: Int64, length: Int64): (Int64, Option<Exception>) {
         let varLen = uvarintLen(length)
         let total = 6 + varLen + length
-        let out = Array<Byte>(total, repeat: 0)
-        out[0] = 0
-        let msgLen = 1 + varLen + length
-        out[1] = UInt8((UInt32(msgLen) >> 24) & 0xff)
-        out[2] = UInt8((UInt32(msgLen) >> 16) & 0xff)
-        out[3] = UInt8((UInt32(msgLen) >> 8) & 0xff)
-        out[4] = UInt8(UInt32(msgLen) & 0xff)
-        out[5] = 0x0A
-        var pos: Int64 = 6
-        var x = length
-        while (x >= 128) {
-            out[pos] = UInt8((x & 0x7f) | 0x80)
-            x = x >> 7
+        // 组帧缓冲走分级 SlabPool：只写前 total 字节，写完即归还（每帧省一次整包拷贝分配）。
+        let out = pool.AcquireSlab(total)
+        try {
+            out[0] = 0
+            let msgLen = 1 + varLen + length
+            out[1] = UInt8((UInt32(msgLen) >> 24) & 0xff)
+            out[2] = UInt8((UInt32(msgLen) >> 16) & 0xff)
+            out[3] = UInt8((UInt32(msgLen) >> 8) & 0xff)
+            out[4] = UInt8(UInt32(msgLen) & 0xff)
+            out[5] = 0x0A
+            var pos: Int64 = 6
+            var x = length
+            while (x >= 128) {
+                out[pos] = UInt8((x & 0x7f) | 0x80)
+                x = x >> 7
+                pos += 1
+            }
+            out[pos] = UInt8(x & 0x7f)
             pos += 1
-        }
-        out[pos] = UInt8(x & 0x7f)
-        pos += 1
-        for (i in 0..length) {
-            out[pos + i] = b[offset + i]
-        }
-        var off: Int64 = 0
-        while (off < total) {
-            let (n, e) = this.stream.Write(out, off, total - off)
-            if (e.isSome()) {
-                return (0, e)
+            for (i in 0..length) {
+                out[pos + i] = b[offset + i]
             }
-            if (n <= 0) {
-                return (0, Some(Exception("gun: short write")))
+            var off: Int64 = 0
+            while (off < total) {
+                let (n, e) = this.stream.Write(out, off, total - off)
+                if (e.isSome()) {
+                    return (0, e)
+                }
+                if (n <= 0) {
+                    return (0, Some(Exception("gun: short write")))
+                }
+                off += n
             }
-            off += n
+            return (length, None)
+        } finally {
+            pool.ReleaseSlab(out)
         }
-        return (length, None)
     }
 
     public func Close(): Unit {
